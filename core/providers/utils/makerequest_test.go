@@ -886,15 +886,13 @@ func TestContextTransport_InterimResponsesSkipped(t *testing.T) {
 // timeout and cancellation contract: CloseWithError with a non-nil error
 // unblocks a Read parked on a stalled upstream and discards the connection.
 func TestContextTransport_CloseWithErrorInterruptsBlockedRead(t *testing.T) {
-	hold := make(chan struct{})
 	srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
 		if !readRequest(br) {
 			return
 		}
 		writeAll(t, conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: a\n\n\r\n")
-		<-hold // stall with the connection open
+		<-t.Context().Done() // stall with the connection open
 	})
-	defer close(hold)
 	client := BuildStreamingClient(srv.client(5 * time.Second))
 
 	req, resp := streamGet(t, client, "GET")

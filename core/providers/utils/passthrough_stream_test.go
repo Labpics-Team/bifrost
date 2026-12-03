@@ -50,15 +50,14 @@ func (b *hangupBody) Read(p []byte) (int, error) {
 // returns every post-hook call and whether the stream channel closed within the deadline.
 func runParkedPassthroughStream(t *testing.T, endsStream func([]byte) bool, hangUp bool, finalize func(*schemas.BifrostPassthroughResponse)) (finals []*schemas.BifrostPassthroughResponse, errs []*schemas.BifrostError, closed bool) {
 	t.Helper()
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
+	// Test cancellation precedes cleanup, so the server can always join its handlers.
 	srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
 		if !readRequest(br) {
 			return
 		}
 		writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
 		writeAll(t, conn, fmt.Sprintf("%x\r\n%s\r\n", len(responsesStreamBody), responsesStreamBody))
-		<-hold
+		<-t.Context().Done()
 	})
 
 	goCtx, cancel := context.WithCancel(context.Background())
