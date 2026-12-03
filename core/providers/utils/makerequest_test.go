@@ -509,20 +509,37 @@ type scriptedServer struct {
 func newScriptedServer(t *testing.T, handle func(conn net.Conn, br *bufio.Reader)) *scriptedServer {
 	t.Helper()
 	s := &scriptedServer{ln: fasthttputil.NewInmemoryListener()}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		var handlers sync.WaitGroup
+		var connections []net.Conn
+		defer func() {
+			// Stop idle reads and join all handlers before testing.T is retired.
+			for _, conn := range connections {
+				conn.Close()
+			}
+			handlers.Wait()
+		}()
 		for {
 			conn, err := s.ln.Accept()
 			if err != nil {
 				return
 			}
+			connections = append(connections, conn)
 			s.accepted.Add(1)
+			handlers.Add(1)
 			go func() {
+				defer handlers.Done()
 				defer conn.Close()
 				handle(conn, bufio.NewReader(conn))
 			}()
 		}
 	}()
-	t.Cleanup(func() { s.ln.Close() })
+	t.Cleanup(func() {
+		s.ln.Close()
+		<-done
+	})
 	return s
 }
 
@@ -612,8 +629,13 @@ func TestContextTransport_ChunkedStreamReleasesConnForReuse(t *testing.T) {
 // (non-idempotent, so fasthttp will not silently retry it) must get a fresh
 // connection and succeed.
 func TestContextTransport_TruncatedChunkedStreamReadsAsEOFAndDiscardsConn(t *testing.T) {
+	var requests atomic.Int32
 	srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
 		if !readRequest(br) {
+			return
+		}
+		if requests.Add(1) != 1 {
+			writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 			return
 		}
 		writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -640,7 +662,13 @@ func TestContextTransport_TruncatedChunkedStreamReadsAsEOFAndDiscardsConn(t *tes
 	if resp.StatusCode() != 200 {
 		t.Fatalf("second request status = %d, want 200", resp.StatusCode())
 	}
-	_ = resp.CloseBodyStream()
+	body, err = io.ReadAll(resp.BodyStream())
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("subsequent POST body = %q, err = %v", body, err)
+	}
+	if err := resp.CloseBodyStream(); err != nil {
+		t.Fatalf("CloseBodyStream: %v", err)
+	}
 	fasthttp.ReleaseRequest(req)
 	fasthttp.ReleaseResponse(resp)
 	if got := srv.accepted.Load(); got != 2 {
