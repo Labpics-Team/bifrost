@@ -127,6 +127,7 @@
       "TestOwnedStreamCancellationIsNotCleanEOF",
       "TestProviderAttemptObserverSeesEachRetryAndStreamingTeardown",
       "TestProviderAttemptObserverSeesTTFTFailureBeforeHealthyFallback",
+      "TestProviderAttemptObserverSkipsGenAITranslationRefusal",
       "TestExplicitKeySelectionExplainsNativePin",
       "TestCompleteAbandonedTraceUsesFinalTimings",
       "TestCancelledRequestExportsLateProviderTime",

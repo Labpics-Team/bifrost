@@ -559,7 +559,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 
-	if plugin.namespaceUnavailable.Load() {
+	if plugin.namespaceUnavailable.Load() || mustReachProvider(req) {
 		plugin.clearCacheState(requestID)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
@@ -569,7 +569,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// Create state up front so a reused/retried request ID never inherits stale fields.
 	state := plugin.createCacheState(requestID)
 
-	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) {
+	if plugin.isConversationHistoryThresholdExceeded(state, req) {
 		plugin.clearCacheState(requestID)
 		return req, nil, nil
 	}

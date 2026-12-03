@@ -184,12 +184,17 @@ func putPromptCacheOptions(m map[string]any, opts *schemas.PromptCacheOptions) {
 	putIfSet(m, "prompt_cache_options.comparison_response_id", opts.ComparisonResponseID)
 }
 
-// isPrewarmRequest reports a prewarm, which must reach the provider to warm its cache.
-func isPrewarmRequest(req *schemas.BifrostRequest) bool {
+// mustReachProvider reports requests whose provider-side operation cannot be replayed.
+func mustReachProvider(req *schemas.BifrostRequest) bool {
 	var opts *schemas.PromptCacheOptions
 	switch {
 	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
-		opts = req.ResponsesRequest.Params.PromptCacheOptions
+		params := req.ResponsesRequest.Params
+		// A cache hit cannot perform access-program validation or start a new run.
+		if params.AccessPrograms != nil || params.BackgroundOptions != nil || (params.Background != nil && *params.Background) {
+			return true
+		}
+		opts = params.PromptCacheOptions
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
 		opts = req.ChatRequest.Params.PromptCacheOptions
 	}

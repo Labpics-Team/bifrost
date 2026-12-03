@@ -680,6 +680,51 @@ func TestPreLLMHookSkipsCacheForPrewarm(t *testing.T) {
 	}
 }
 
+func TestResponsesThatMustReachProviderBypassSemanticCache(t *testing.T) {
+	for _, reqType := range []schemas.RequestType{schemas.ResponsesRequest, schemas.ResponsesStreamRequest} {
+		t.Run(string(reqType), func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				set  func(*schemas.ResponsesParameters)
+			}{
+				{"provider access program", func(p *schemas.ResponsesParameters) {
+					p.AccessPrograms = &schemas.AccessPrograms{Cyber: schemas.Ptr("standard")}
+				}},
+				{"background run", func(p *schemas.ResponsesParameters) {
+					p.Background = schemas.Ptr(true)
+				}},
+				{"background options", func(p *schemas.ResponsesParameters) {
+					p.BackgroundOptions = &schemas.ResponsesBackgroundOptions{CompletionWindow: schemas.Ptr("2h")}
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store := newDirectFastPathStore()
+					plugin := &Plugin{store: store, config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+					req := &schemas.BifrostRequest{RequestType: reqType, ResponsesRequest: CreateBasicResponsesRequest("Explain caching", 0.2, 200)}
+					ctx := CreateContextWithCacheKeyAndType(t, "provider-operation", CacheTypeDirect)
+					requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+
+					if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+					lookups := store.getChunkCalls
+					if lookups == 0 || plugin.getCacheState(requestID) == nil {
+						t.Fatal("ordinary Responses request did not enter caching")
+					}
+
+					tc.set(req.ResponsesRequest.Params)
+					if _, hit, err := plugin.PreLLMHook(ctx, req); err != nil || hit != nil {
+						t.Fatalf("provider operation returned cache hit=%v err=%v", hit, err)
+					}
+					if store.getChunkCalls != lookups || plugin.getCacheState(requestID) != nil {
+						t.Fatal("provider operation used the cache or left state for PostLLMHook")
+					}
+				})
+			}
+		})
+	}
+}
+
 // runDirectSearchForTest is a small helper for the unit tests that directly
 // exercise performDirectSearch. It builds the metadata + paramsHash + state
 // the way PreLLMHook would and then calls the search.

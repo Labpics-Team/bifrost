@@ -170,6 +170,10 @@ Direct-only отключает поиск по сходству embeddings, но
 на direct replay удалены. Provider prompt caching остаётся независимым механизмом
 и не изменён. Настройки описаны в [semantic caching](docs/features/semantic-caching.mdx).
 
+Responses с явным `access_programs`, `background: true` или `background_options`
+идут к провайдеру без чтения и записи кэша ответов. Шлюз передаёт провайдеру
+проверку запрошенной программы или обработку параметров фонового запуска.
+
 У [Responses extractor в 2.8.0](https://github.com/maximhq/bifrost/blob/310ffd6e4a27231083399c5f206b5ef8265f95e4/plugins/semanticcache/utils.go)
 при проверке исходников отмечены следующие ограничения, сохраняющиеся в этом срезе:
 
