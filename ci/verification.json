@@ -1,8 +1,8 @@
 {
   "upstream": {
     "repository": "https://github.com/maximhq/bifrost.git",
-    "commit": "172617bb045c6f43d697843c115e64f0155ed143",
-    "version": "2.6.0"
+    "commit": "310ffd6e4a27231083399c5f206b5ef8265f95e4",
+    "version": "2.8.0"
   },
   "required_tests": {
     "github.com/maximhq/bifrost/framework/logstore": [
@@ -127,6 +127,7 @@
       "TestOwnedStreamCancellationIsNotCleanEOF",
       "TestProviderAttemptObserverSeesEachRetryAndStreamingTeardown",
       "TestProviderAttemptObserverSeesTTFTFailureBeforeHealthyFallback",
+      "TestProviderAttemptObserverSkipsGenAITranslationRefusal",
       "TestExplicitKeySelectionExplainsNativePin",
       "TestCompleteAbandonedTraceUsesFinalTimings",
       "TestCancelledRequestExportsLateProviderTime",

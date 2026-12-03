@@ -184,6 +184,7 @@ func schemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 		UseForBatchAPI:         dbKey.UseForBatchAPI,
 		UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
 		UseOpenAIEndpoints:     dbKey.UseOpenAIEndpoints,
+		ServiceTier:            dbKey.ServiceTier,
 		AzureKeyConfig:         dbKey.AzureKeyConfig,
 		VertexKeyConfig:        dbKey.VertexKeyConfig,
 		BedrockKeyConfig:       dbKey.BedrockKeyConfig,
@@ -219,6 +220,7 @@ func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tabl
 		UseForBatchAPI:         key.UseForBatchAPI,
 		UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
 		UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
+		ServiceTier:            key.ServiceTier,
 		AzureKeyConfig:         key.AzureKeyConfig,
 		VertexKeyConfig:        key.VertexKeyConfig,
 		BedrockKeyConfig:       key.BedrockKeyConfig,
@@ -361,6 +363,9 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		RoutingChainMaxDepth:                      config.RoutingChainMaxDepth,
 		MCPExternalClientURL:                      mcpExternalURLToString(config.MCPExternalClientURL),
 		MCPClientMetadataURL:                      mcpExternalURLToString(config.MCPClientMetadataURL),
+		MCPOAuthClientName:                        config.MCPOAuthClientName,
+		MCPOAuthClientURI:                         config.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                           config.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                   mcpExternalURLToString(config.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:                config.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                      mcpExternalURLToString(config.A2AExternalClientURL),
@@ -690,6 +695,9 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		RoutingChainMaxDepth:                    dbConfig.RoutingChainMaxDepth,
 		MCPExternalClientURL:                    schemas.NewSecretVar(dbConfig.MCPExternalClientURL),
 		MCPClientMetadataURL:                    schemas.NewSecretVar(dbConfig.MCPClientMetadataURL),
+		MCPOAuthClientName:                      dbConfig.MCPOAuthClientName,
+		MCPOAuthClientURI:                       dbConfig.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                         dbConfig.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                 schemas.NewSecretVar(dbConfig.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:              dbConfig.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                    schemas.NewSecretVar(dbConfig.A2AExternalClientURL),
@@ -874,6 +882,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				UseForBatchAPI:         key.UseForBatchAPI,
 				UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
 				UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
+				ServiceTier:            key.ServiceTier,
 				AzureKeyConfig:         key.AzureKeyConfig,
 				VertexKeyConfig:        key.VertexKeyConfig,
 				BedrockKeyConfig:       key.BedrockKeyConfig,
@@ -1174,6 +1183,7 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 			UseForBatchAPI:         key.UseForBatchAPI,
 			UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
 			UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
+			ServiceTier:            key.ServiceTier,
 			AzureKeyConfig:         key.AzureKeyConfig,
 			VertexKeyConfig:        key.VertexKeyConfig,
 			BedrockKeyConfig:       key.BedrockKeyConfig,
@@ -1345,6 +1355,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 			UseForBatchAPI:         key.UseForBatchAPI,
 			UseAnthropicEndpoints:  key.UseAnthropicEndpoints,
 			UseOpenAIEndpoints:     key.UseOpenAIEndpoints,
+			ServiceTier:            key.ServiceTier,
 			AzureKeyConfig:         key.AzureKeyConfig,
 			VertexKeyConfig:        key.VertexKeyConfig,
 			BedrockKeyConfig:       key.BedrockKeyConfig,
@@ -1851,6 +1862,8 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 					DiscoveredInstructions: dbClient.DiscoveredInstructions,
 					PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 					TokenExchange:          dbClient.TokenExchange,
+					ClientCredentials:      dbClient.ClientCredentials,
+					AWSSigV4:               dbClient.AWSSigV4,
 					PendingOAuthConfig:     dbClient.PendingOAuthConfig,
 					OpenAPIConfig:          dbClient.OpenAPIConfig,
 					// ConfigHash must round-trip so config-file reconciliation
@@ -1920,6 +1933,8 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 			DiscoveredInstructions: dbClient.DiscoveredInstructions,
 			PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 			TokenExchange:          dbClient.TokenExchange,
+			ClientCredentials:      dbClient.ClientCredentials,
+			AWSSigV4:               dbClient.AWSSigV4,
 			PendingOAuthConfig:     dbClient.PendingOAuthConfig,
 			OpenAPIConfig:          dbClient.OpenAPIConfig,
 			// ConfigHash must round-trip so config-file reconciliation can
@@ -2382,6 +2397,8 @@ func (s *RDBConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) 
 		DiscoveredInstructions: dbClient.DiscoveredInstructions,
 		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 		TokenExchange:          dbClient.TokenExchange,
+		ClientCredentials:      dbClient.ClientCredentials,
+		AWSSigV4:               dbClient.AWSSigV4,
 		PendingOAuthConfig:     dbClient.PendingOAuthConfig,
 		OpenAPIConfig:          dbClient.OpenAPIConfig,
 
@@ -2589,6 +2606,8 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			// invalid for per_user_headers), leaving the client orphaned.
 			PerUserHeaderKeys:  clientConfigCopy.PerUserHeaderKeys,
 			TokenExchange:      clientConfigCopy.TokenExchange,
+			ClientCredentials:  clientConfigCopy.ClientCredentials,
+			AWSSigV4:           clientConfigCopy.AWSSigV4,
 			PendingOAuthConfig: clientConfigCopy.PendingOAuthConfig,
 			OpenAPIConfig:      clientConfigCopy.OpenAPIConfig,
 			Disabled:           clientConfigCopy.Disabled,
@@ -2609,23 +2628,22 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 	})
 }
 
-// marshalTokenExchangeJSON serialises the token_exchange block the way
-// TableMCPClient.BeforeSave does (nil -> NULL, encrypted at rest when
-// enabled — the block carries the exchange application's client_secret),
+// marshalEncryptedJSON serialises a credential-bearing block the way
+// TableMCPClient.BeforeSave does (nil -> NULL, encrypted at rest when enabled),
 // for the map-based update path that bypasses GORM hooks.
-func marshalTokenExchangeJSON(cfg *schemas.MCPTokenExchangeConfig) (*string, error) {
+func marshalEncryptedJSON[T any](cfg *T, name string) (*string, error) {
 	if cfg == nil {
 		return nil, nil
 	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal token_exchange: %w", err)
+		return nil, fmt.Errorf("failed to marshal %s: %w", name, err)
 	}
 	s := string(data)
 	if encrypt.IsEnabled() && s != "" {
 		encrypted, err := encrypt.Encrypt(s)
 		if err != nil {
-			return nil, fmt.Errorf("failed to encrypt mcp token exchange config: %w", err)
+			return nil, fmt.Errorf("failed to encrypt mcp %s config: %w", name, err)
 		}
 		s = encrypted
 	}
@@ -2824,12 +2842,26 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 		}
 		// Mirror BeforeSave for the token_exchange block: nil means
 		// "preserve" on API updates (same convention as PerUserHeaderKeys).
-		tokenExchangeJSON, tokenExchangeErr := marshalTokenExchangeJSON(clientConfig.TokenExchange)
+		tokenExchangeJSON, tokenExchangeErr := marshalEncryptedJSON(clientConfig.TokenExchange, "token exchange")
 		if tokenExchangeErr != nil {
 			return tokenExchangeErr
 		}
 		if tokenExchangeJSON != nil {
 			updates["token_exchange_json"] = tokenExchangeJSON
+		}
+		clientCredentialsJSON, clientCredentialsErr := marshalEncryptedJSON(clientConfig.ClientCredentials, "client_credentials")
+		if clientCredentialsErr != nil {
+			return clientCredentialsErr
+		}
+		if clientCredentialsJSON != nil {
+			updates["client_credentials_json"] = clientCredentialsJSON
+		}
+		awsSigV4JSON, awsSigV4Err := marshalEncryptedJSON(clientConfig.AWSSigV4, "aws_sigv4")
+		if awsSigV4Err != nil {
+			return awsSigV4Err
+		}
+		if awsSigV4JSON != nil {
+			updates["aws_sigv4_json"] = awsSigV4JSON
 		}
 		// openapi_config follows the same PATCH convention: nil preserves the
 		// stored spec and credentials, non-nil replaces both columns.
@@ -2868,6 +2900,8 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 			// Config-file mode syncs the full auth metadata, so nil here
 			// means "clear", not "preserve".
 			updates["token_exchange_json"] = tokenExchangeJSON
+			updates["client_credentials_json"] = clientCredentialsJSON
+			updates["aws_sigv4_json"] = awsSigV4JSON
 			// Mirror BeforeSave: nil → NULL; non-nil → serialised JSON,
 			// encrypted at rest (the stash can carry an inline OAuth
 			// client_secret).
@@ -4282,7 +4316,7 @@ func VirtualKeySearchTerm(search string) string {
 // alone knows about) without restating these three.
 //
 // Subqueries rather than joins: a join against teams/customers would multiply
-// rows and collide with the budget_spent sort join. The subqueries go through
+// rows. The subqueries go through
 // Model() so GORM's soft-delete scope applies and a deleted team cannot
 // resurrect its keys into the results.
 func VirtualKeySearchConditions(db *gorm.DB, search string) *gorm.DB {
@@ -4441,6 +4475,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(params.IDs) > 0 {
+		baseQuery = baseQuery.Where(queryscope.InStrings(db, "governance_virtual_keys.id", params.IDs))
+	}
 
 	// Get total count before pagination
 	var totalCount int64
@@ -4458,8 +4495,6 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 		switch params.SortBy {
 		case "name":
 			orderClause = fmt.Sprintf("governance_virtual_keys.name %s, governance_virtual_keys.id ASC", dir)
-		case "budget_spent":
-			orderClause = fmt.Sprintf("COALESCE(vk_budget_totals.total_usage, 0) %s, governance_virtual_keys.id ASC", dir)
 		case "created_at":
 			orderClause = fmt.Sprintf("governance_virtual_keys.created_at %s, governance_virtual_keys.id ASC", dir)
 		case "status":
@@ -4468,16 +4503,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	}
 
 	// Fetch with preloads and pagination
-	query := preloadVirtualKeyBaseRelations(baseQuery)
-	if params.SortBy == "budget_spent" {
-		// A virtual key can have multiple budgets (different reset intervals); take MAX so the
-		// highest-spending budget drives the sort without duplicating rows.
-		query = query.Joins(`LEFT JOIN (
-			SELECT virtual_key_id, MAX(current_usage) AS total_usage
-			FROM governance_budgets
-			WHERE virtual_key_id IS NOT NULL
-			GROUP BY virtual_key_id
-		) AS vk_budget_totals ON vk_budget_totals.virtual_key_id = governance_virtual_keys.id`)
+	query := baseQuery
+	if !params.SkipRelations {
+		query = preloadVirtualKeyBaseRelations(baseQuery)
 	}
 	// Load the requested window in chunks of at most virtualKeyInternalPageSize.
 	// Each preload (ProviderConfigs.Budgets, ProviderConfigs.Keys, ...) binds one
@@ -4800,6 +4828,15 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 		// Delete the key's relay grants the same way; a grant must not outlive its key.
 		if err := txDB.WithContext(ctx).Delete(&tables.TableVirtualKeyRelayGrant{}, "virtual_key_id = ?", id).Error; err != nil {
 			return err
+		}
+		// Warp's own virtual key setting must not outlive the key either: left behind, every Warp turn
+		// from a caller with no identity was refused until an administrator chose another key. Cleared,
+		// such a caller gets the ordinary "no credential" refusal, which names the setting. Guarded by
+		// HasTable for a store that never created Warp's table.
+		if txDB.Migrator().HasTable(&tables.TableWarpConfig{}) {
+			if err := txDB.WithContext(ctx).Model(&tables.TableWarpConfig{}).Where("virtual_key_id = ?", id).Update("virtual_key_id", "").Error; err != nil {
+				return err
+			}
 		}
 		// Delete upstream OAuth flow rows tied to this VK. No flow_mode
 		// filter needed: an admin-mode flow row never populates
@@ -9191,6 +9228,38 @@ func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfUnrenewable(ctx context.Cont
 		}
 		if current.Status != "active" || strings.TrimSpace(current.RefreshToken) != "" ||
 			current.ExpiresAt == nil || !time.Now().After(*current.ExpiresAt) {
+			return nil
+		}
+		if err := tx.Model(&tables.TableMCPOauthToken{}).Where("id = ?", tokenID).Updates(needsReauthColumns(reason)).Error; err != nil {
+			return err
+		}
+		marked = true
+		return deleteCredentialDiscovery(tx, current.AuthMode, current.UserID, current.VirtualKeyID, current.MCPClientID)
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to mark oauth token %s needs_reauth: %w", tokenID, err)
+	}
+	return marked, nil
+}
+
+// MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips an active row still holding
+// redeemedRefreshToken to 'needs_reauth', under a row lock. The comparison runs on the loaded
+// model because refresh_token is encrypted at rest. A per-user row's discovery is deleted with
+// the flip, as MarkOauthUserTokenNeedsReauthByID does.
+func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error) {
+	if tokenID == "" {
+		return false, nil
+	}
+	marked := false
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current tables.TableMCPOauthToken
+		if err := dbForUpdate(tx).Where("id = ?", tokenID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Status != "active" || current.RefreshToken != redeemedRefreshToken {
 			return nil
 		}
 		if err := tx.Model(&tables.TableMCPOauthToken{}).Where("id = ?", tokenID).Updates(needsReauthColumns(reason)).Error; err != nil {

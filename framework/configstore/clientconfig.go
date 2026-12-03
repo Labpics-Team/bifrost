@@ -151,6 +151,9 @@ type ClientConfig struct {
 	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
+	MCPOAuthClientName                      string                                `json:"mcp_oauth_client_name,omitempty"`               // client_name Bifrost presents to upstream MCP authorization servers; empty uses the default
+	MCPOAuthClientURI                       string                                `json:"mcp_oauth_client_uri,omitempty"`                // client_uri Bifrost presents; empty uses the MCP external client URL
+	MCPOAuthLogoURI                         string                                `json:"mcp_oauth_logo_uri,omitempty"`                  // logo_uri Bifrost presents; empty sends none
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                                  `json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    *schemas.SecretVar                    `json:"a2a_external_client_url,omitempty"` // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs. Supports env var syntax ("env.MY_VAR") and vault refs
@@ -581,6 +584,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			hash.Write([]byte("clientMetadataURL:val:" + c.MCPClientMetadataURL.GetValue()))
 		}
 	}
+	// Only hashed when set to avoid hash churn on existing configs that predate the fields.
+	if c.MCPOAuthClientName != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientName:", c.MCPOAuthClientName)
+	}
+	if c.MCPOAuthClientURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientURI:", c.MCPOAuthClientURI)
+	}
+	if c.MCPOAuthLogoURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthLogoURI:", c.MCPOAuthLogoURI)
+	}
 	if c.SkillsExternalClientURL != nil {
 		if c.SkillsExternalClientURL.IsFromSecret() {
 			hash.Write([]byte("skillsExternalClientURL:ref:" + c.SkillsExternalClientURL.GetRawRef()))
@@ -629,6 +642,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			} else {
 				hash.Write([]byte("oauth2IssuerURL:val:" + oc.IssuerURL.GetValue()))
 			}
+		}
+		// Each is hashed only when set, so configs without them keep their hash. The NUL
+		// ends the unframed issuer URL, which cannot hold control characters.
+		if oc.BrowserBaseURL.IsSet() {
+			writeLengthPrefixed(hash, "\x00oauth2BrowserBaseURL:", secretVarHashForm(oc.BrowserBaseURL))
+		}
+		for _, issuer := range oc.AdditionalIssuerURLs {
+			writeLengthPrefixed(hash, "\x00oauth2AdditionalIssuerURL:", secretVarHashForm(issuer))
 		}
 		hash.Write([]byte("oauth2AuthCodeTTL:" + strconv.Itoa(oc.AuthCodeTTL)))
 		hash.Write([]byte("oauth2AccessTokenTTL:" + strconv.Itoa(oc.AccessTokenTTL)))
@@ -845,6 +866,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		} else {
 			redactedConfig.Keys[i].UseOpenAIEndpoints = new(false)
 		}
+		redactedConfig.Keys[i].ServiceTier = key.ServiceTier
 
 		// Add model discovery status and error
 		redactedConfig.Keys[i].Status = key.Status
@@ -1596,6 +1618,9 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	}
 	if useAnthropicEndpoints {
 		hash.Write([]byte("useAnthropicEndpoints:true"))
+	}
+	if key.ServiceTier != nil {
+		hash.Write([]byte("serviceTier:" + string(*key.ServiceTier)))
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
@@ -2486,6 +2511,28 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		hash.Write(data)
 	}
 
+	// Same for the client_credentials block.
+	if m.ClientCredentialsJSON != nil && *m.ClientCredentialsJSON != "" {
+		hash.Write([]byte(*m.ClientCredentialsJSON))
+	} else if m.ClientCredentials != nil {
+		data, err := json.Marshal(m.ClientCredentials)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Same for the aws_sigv4 block.
+	if m.AWSSigV4JSON != nil && *m.AWSSigV4JSON != "" {
+		hash.Write([]byte(*m.AWSSigV4JSON))
+	} else if m.AWSSigV4 != nil {
+		data, err := json.Marshal(m.AWSSigV4)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
 	// Hash openapi_config so a changed spec, upstream, credential set or option
 	// in config.json drifts the hash and triggers reconciliation. The spec is
 	// hashed by content (or by its file reference when the content was not
@@ -2817,7 +2864,7 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 		hash.Write(data)
 	}
 
-	// Hash Routes in file order (the first match wins); route headers are a map, so sort keys
+	// Hash Routes in file order (order still breaks ties between equally specific routes); route headers are a map, so sort keys
 	if len(cfg.Routes) > 0 {
 		data, err := providerUtils.MarshalSorted(cfg.Routes)
 		if err != nil {
@@ -2835,6 +2882,16 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 	// Hash IgnoreUpstreamCost
 	if cfg.IgnoreUpstreamCost {
 		hash.Write([]byte("ignoreUpstreamCost"))
+	}
+
+	// Hash BodyOverrides; a map, so sort keys
+	if len(cfg.BodyOverrides) > 0 {
+		data, err := providerUtils.MarshalSorted(cfg.BodyOverrides)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("bodyOverrides:"))
+		hash.Write(data)
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -3068,6 +3125,85 @@ func ValidatePublicBaseURL(value string) error {
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(value, "#") {
 		return fmt.Errorf("must not contain userinfo, query, or fragment components")
+	}
+	return nil
+}
+
+// MaxAdditionalIssuerURLs caps oauth2_server_config.additional_issuer_urls.
+const MaxAdditionalIssuerURLs = 10
+
+// ValidateOAuth2AdditionalIssuers checks oauth2_server_config.additional_issuer_urls:
+// they need issuer_url, each is an absolute HTTP(S) base URL, and no two issuers,
+// the primary included, share a hostname, since the hostname picks the issuer.
+func ValidateOAuth2AdditionalIssuers(oc *tables.OAuth2ServerConfig) error {
+	if oc == nil || len(oc.AdditionalIssuerURLs) == 0 {
+		return nil
+	}
+	if len(oc.AdditionalIssuerURLs) > MaxAdditionalIssuerURLs {
+		return fmt.Errorf("oauth2_server_config.additional_issuer_urls allows at most %d entries", MaxAdditionalIssuerURLs)
+	}
+	primary := oc.IssuerURL.GetValue()
+	if primary == "" {
+		return fmt.Errorf("oauth2_server_config.additional_issuer_urls requires issuer_url")
+	}
+	hosts := map[string]bool{IssuerHost(primary): true}
+	for i, issuer := range oc.AdditionalIssuerURLs {
+		value := issuer.GetValue()
+		if value == "" && issuer.IsFromSecret() {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] references %s, which resolves to an empty value", i, issuer.GetRawRef())
+		}
+		if value == "" {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] is empty", i)
+		}
+		if err := ValidatePublicBaseURL(value); err != nil {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] %w", i, err)
+		}
+		// Requests are matched on the host as written, so an escape (an IPv6 zone identifier,
+		// the only one url.Parse lets through) would never match.
+		if _, rest, _ := strings.Cut(value, "://"); strings.Contains(strings.SplitN(rest, "/", 2)[0], "%") {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] host must not be percent-encoded", i)
+		}
+		host := IssuerHost(value)
+		if hosts[host] {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] repeats the hostname of another issuer", i)
+		}
+		hosts[host] = true
+	}
+	return nil
+}
+
+// IssuerHost is the lowercased host of an issuer URL, without a default port, so
+// it compares equal to the Host a request for that issuer arrives with.
+func IssuerHost(issuer string) string {
+	u, err := url.Parse(strings.TrimSpace(issuer))
+	if err != nil {
+		return ""
+	}
+	return NormalizeHost(u.Host)
+}
+
+// NormalizeHost lowercases host and drops a default port (443 or 80). The scheme
+// is left out on purpose: behind a proxy a request's scheme is not reliable.
+func NormalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.HasSuffix(host, ":443") || strings.HasSuffix(host, ":80") {
+		host = host[:strings.LastIndexByte(host, ':')]
+	}
+	return host
+}
+
+// ValidateOAuth2BrowserBaseURL checks oauth2_server_config.browser_base_url, which
+// must be an absolute HTTP(S) base URL when set, and a reference must resolve.
+func ValidateOAuth2BrowserBaseURL(oc *tables.OAuth2ServerConfig) error {
+	if oc == nil || !oc.BrowserBaseURL.IsSet() {
+		return nil
+	}
+	// The error names a reference, never what it resolves to.
+	if oc.BrowserBaseURL.IsFromSecret() && oc.BrowserBaseURL.GetValue() == "" {
+		return fmt.Errorf("oauth2_server_config.browser_base_url references %s, which resolves to an empty value", oc.BrowserBaseURL.GetRawRef())
+	}
+	if err := ValidatePublicBaseURL(oc.BrowserBaseURL.GetValue()); err != nil {
+		return fmt.Errorf("oauth2_server_config.browser_base_url %w", err)
 	}
 	return nil
 }

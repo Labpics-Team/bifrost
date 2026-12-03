@@ -470,6 +470,7 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyConnectionClosed)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamAttemptAbort)
 	ctx.ClearValue(schemas.BifrostContextKeySupportsAssistantPrefill)
 	ctx.ClearValue(schemas.BifrostContextKeyDisableStore)
@@ -480,6 +481,8 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
+	// Tools a provider dropped belong to the attempt that dropped them.
+	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the
@@ -577,11 +580,20 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawRequest)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawResponse)
 	ctx.ClearValue(schemas.BifrostContextKeyPassthroughOverridesPresent)
+	// No plugin settles an internal request's runs.
+	ctx.ClearValue(schemas.BifrostContextKeyJobAccounting)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(schemas.BifrostContextKeyLargePayloadMode)
 	ctx.ClearValue(schemas.BifrostContextKeyLargeResponseMode)
 	ctx.ClearValue(schemas.BifrostContextKeyExtraHeaders)
 	ctx.ClearValue(schemas.BifrostContextKeyPassthroughHeaders)
 	ctx.ClearValue(schemas.BifrostContextKeyURLPath)
+	// The GenAI Interactions route's decisions about the caller's own request.
+	ctx.ClearValue(schemas.BifrostContextKeyGenAITranslationRefusal)
+	ctx.ClearValue(genAIPassthroughSuspendedKey)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsAPI)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsLocation)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsProject)
 }
 
 // PrepareContextForInternalRequest marks ctx as an internal sub-request issued

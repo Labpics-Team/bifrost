@@ -173,6 +173,34 @@ func putIfSet[T any](m map[string]any, key string, v *T) {
 	}
 }
 
+// putPromptCacheOptions keys the prompt_cache_options fields that change the response.
+func putPromptCacheOptions(m map[string]any, opts *schemas.PromptCacheOptions) {
+	if opts == nil {
+		return
+	}
+	if opts.Prewarm != nil && *opts.Prewarm {
+		m["prompt_cache_options.prewarm"] = true
+	}
+	putIfSet(m, "prompt_cache_options.comparison_response_id", opts.ComparisonResponseID)
+}
+
+// mustReachProvider reports requests whose provider-side operation cannot be replayed.
+func mustReachProvider(req *schemas.BifrostRequest) bool {
+	var opts *schemas.PromptCacheOptions
+	switch {
+	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+		params := req.ResponsesRequest.Params
+		// A cache hit cannot perform access-program validation or start a new run.
+		if params.AccessPrograms != nil || params.BackgroundOptions != nil || (params.Background != nil && *params.Background) {
+			return true
+		}
+		opts = params.PromptCacheOptions
+	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
+		opts = req.ChatRequest.Params.PromptCacheOptions
+	}
+	return opts != nil && opts.Prewarm != nil && *opts.Prewarm
+}
+
 // putSortedSetIfNonEmpty writes m[key] = sortedStringSet(values) when values
 // has any entries — otherwise leaves the key absent so the resulting metadata
 // hash treats "unset" and "empty" identically.
@@ -973,6 +1001,7 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 	putIfSet(metadata, "logprobs", params.LogProbs)
 	putSortedSetIfNonEmpty(metadata, "modalities", params.Modalities)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_enabled", params.Reasoning.Enabled)
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
@@ -1033,6 +1062,7 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 	putIfSet(metadata, "max_tool_calls", params.MaxToolCalls)
 	putIfSet(metadata, "previous_response_id", params.PreviousResponseID)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
 		putIfSet(metadata, "reasoning_max_tokens", params.Reasoning.MaxTokens)

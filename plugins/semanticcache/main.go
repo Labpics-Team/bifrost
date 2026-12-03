@@ -559,7 +559,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 
-	if plugin.namespaceUnavailable.Load() {
+	if plugin.namespaceUnavailable.Load() || mustReachProvider(req) {
 		plugin.clearCacheState(requestID)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
