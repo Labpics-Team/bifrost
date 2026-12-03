@@ -89,10 +89,9 @@ URL и новые метки Prometheus эта диагностика не со�
 
 Контракты ниже изначально зафиксированы на upstream 2.5.1
 [`7cb75fb2`](https://github.com/maximhq/bifrost/tree/7cb75fb2f8276ca48d0792c857fecb67b8879e2f).
-Текущая база — upstream [2.6.0](https://github.com/maximhq/bifrost/releases/tag/transports%2Fv2.6.0),
-[`172617bb`](https://github.com/maximhq/bifrost/tree/172617bb045c6f43d697843c115e64f0155ed143),
-закреплённая в ci/verification.json. При обновлении upstream каждое отличие
-пересматривается отдельно; обязательные регрессии сохраняются.
+Текущая база закреплена в [ci/verification.json](ci/verification.json).
+При обновлении upstream каждое отличие пересматривается отдельно;
+обязательные регрессии сохраняются.
 
 | Область | Сохраняемый контракт | Исходники |
 |---|---|---|
@@ -125,8 +124,9 @@ URL и новые метки Prometheus эта диагностика не со�
 
 Причины проверяются по поведению. Например, upstream разрешает повтор после
 записи на reused connection в
-[roundtripper.go](https://github.com/maximhq/bifrost/blob/7cb75fb2f8276ca48d0792c857fecb67b8879e2f/core/providers/utils/roundtripper.go)
-после потери ответа.
+[roundtripper.go](https://github.com/maximhq/bifrost/blob/310ffd6e4a27231083399c5f206b5ef8265f95e4/core/providers/utils/roundtripper.go)
+после потери ответа. Штатное [переиспользование SSE-соединений](https://github.com/maximhq/bifrost/pull/10504)
+сохраняется после чтения полного ответа.
 Ограничение скрытого транспортного повтора отделено от настроенной политики
 повторов inference: после ошибки транспорта решение принимает штатный loop.
 
@@ -170,7 +170,7 @@ Direct-only отключает поиск по сходству embeddings, но
 на direct replay удалены. Provider prompt caching остаётся независимым механизмом
 и не изменён. Настройки описаны в [semantic caching](docs/features/semantic-caching.mdx).
 
-У [Responses extractor закреплённого upstream](https://github.com/maximhq/bifrost/blob/7cb75fb2f8276ca48d0792c857fecb67b8879e2f/plugins/semanticcache/utils.go)
+У [Responses extractor в 2.8.0](https://github.com/maximhq/bifrost/blob/310ffd6e4a27231083399c5f206b5ef8265f95e4/plugins/semanticcache/utils.go)
 при проверке исходников отмечены следующие ограничения, сохраняющиеся в этом срезе:
 
 - Структурный `tool_choice` учитывает только `name`; у `allowed_tools` без имени режим и список разрешённых tools не входят в ключ.
@@ -349,7 +349,10 @@ digest отдельным GitOps PR в
 `origin` — форк Labpics, `upstream` — `maximhq/bifrost`. Ветки `main` и `dev`,
 скопированные GitHub при создании форка, не заменяют свежий `git fetch upstream`.
 Обновление выбранного выпуска проходит PR в `labpics` вместе с обновлением базы
-в `ci/verification.json` и проверкой перечисленных контрактов.
+в `ci/verification.json` и проверкой перечисленных контрактов. Для трёхстороннего
+сравнения используй предыдущий upstream commit из manifest: очередь слияния
+объединяет изменения PR в один коммит, поэтому общий предок в Git может
+указывать на более старый выпуск.
 
 Если upstream реализует нужное поведение, локальная реализация удаляется,
 а проверка поведения сохраняется. Обновление не должно возвращать удалённые

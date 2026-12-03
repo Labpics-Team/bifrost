@@ -607,6 +607,21 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 	}
 }
 
+// setRawServiceTier writes the attempt's service tier into a raw Messages body in Anthropic's form,
+// so a key or alias tier also reaches client bytes sent as-is. A request with no tier, or a body
+// already carrying that value, is returned unchanged; a host that takes no service_tier drops it
+// afterwards in StripUnsupportedFieldsFromRawBody.
+func setRawServiceTier(jsonBody []byte, tier *schemas.BifrostServiceTier) ([]byte, error) {
+	if tier == nil {
+		return jsonBody, nil
+	}
+	want := MapBifrostServiceTierToAnthropicRequest(*tier)
+	if current := providerUtils.GetJSONField(jsonBody, "service_tier"); current.Exists() && current.String() == want {
+		return jsonBody, nil
+	}
+	return providerUtils.SetJSONField(jsonBody, "service_tier", want)
+}
+
 // StripUnsupportedFieldsFromRawBody is the raw-JSON equivalent of
 // StripUnsupportedAnthropicFields. It mutates the request body bytes using
 // sjson/gjson (preserving key order for prompt caching) so the raw-body
@@ -1709,6 +1724,65 @@ func SupportsThinkingDisplayUpdates(caps schemas.ModelCaps) bool {
 // ("disabled", "between_tools") and meaningless without a type.
 func thinkingTypeTakesBlockBinding(thinkingType string) bool {
 	return thinkingType == "adaptive" || thinkingType == "enabled"
+}
+
+// AnthropicPrefixMismatchDropBlock is the thinking.block_binding.prefix_mismatch_behavior
+// value that drops a thinking block whose prefix changed instead of rejecting the request.
+const AnthropicPrefixMismatchDropBlock = "drop_block"
+
+// ThinkingDropBlockRetry reports whether core is resending this request after a thinking
+// block was refused as "bound to a different conversation".
+func ThinkingDropBlockRetry(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	retry, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockRetry).(bool)
+	return retry
+}
+
+// applyDropBlockRetry gives the retry after a "bound to a different conversation" 400 the
+// "drop_block" binding, so the host drops only the bad block and the turn answers. It applies
+// on a thinking mode that takes the binding and a host that takes its beta, and never replaces
+// a caller's own setting. A model that thinks with no thinking object (Fable, Mythos) gets the
+// adaptive default it already ran, since the binding is refused without thinking.type. The
+// first attempt is left as the caller sent it.
+func applyDropBlockRetry(ctx *schemas.BifrostContext, req *AnthropicMessageRequest, provider schemas.ModelProvider) {
+	if req == nil || (req.Thinking != nil && (req.Thinking.BlockBinding != nil || !thinkingTypeTakesBlockBinding(req.Thinking.Type))) ||
+		!ProviderFeatures[provider].ThinkingBinding || !ThinkingDropBlockRetry(ctx) {
+		return
+	}
+	if req.Thinking == nil {
+		req.Thinking = &AnthropicThinking{Type: "adaptive"}
+	}
+	req.Thinking.BlockBinding = &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(AnthropicPrefixMismatchDropBlock)}
+}
+
+// applyRawDropBlockRetry is applyDropBlockRetry for a raw request body.
+func applyRawDropBlockRetry(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider) ([]byte, error) {
+	if !ThinkingDropBlockRetry(ctx) || !ProviderFeatures[provider].ThinkingBinding {
+		return jsonBody, nil
+	}
+	if !providerUtils.JSONFieldExists(jsonBody, "thinking") {
+		return providerUtils.SetRawJSONField(jsonBody, "thinking", []byte(`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"`+AnthropicPrefixMismatchDropBlock+`"}}`))
+	}
+	if providerUtils.JSONFieldExists(jsonBody, "thinking.block_binding") ||
+		!thinkingTypeTakesBlockBinding(providerUtils.GetJSONField(jsonBody, "thinking.type").String()) {
+		return jsonBody, nil
+	}
+	return providerUtils.SetJSONField(jsonBody, "thinking.block_binding.prefix_mismatch_behavior", AnthropicPrefixMismatchDropBlock)
+}
+
+// CallerSetThinkingBlockBinding reports whether the caller set thinking.block_binding itself:
+// on a native Anthropic Messages body, in a raw passthrough body, or in a "thinking" extra param.
+func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, extraThinking interface{}) bool {
+	if NativeThinkingBlockBinding(ctx) != nil {
+		return true
+	}
+	if len(rawBody) > 0 && providerUtils.JSONFieldExists(rawBody, "thinking.block_binding") {
+		return true
+	}
+	thinking, ok := decodeThinkingExtraParam(extraThinking)
+	return ok && thinking.BlockBinding != nil
 }
 
 // DefaultSupportsBetweenToolsThinking: Sonnet 5.5 accepts thinking:{type:"between_tools"}
@@ -3103,12 +3177,18 @@ func hasProgrammaticCaller(callers []string) bool {
 	return false
 }
 
-// StripEmptyThinkingBlocks removes thinking content blocks that would be
-// rejected by Anthropic: those with an empty "thinking" field, or those
-// with an empty "signature" field. An empty signature means the block came
-// from a non-Anthropic upstream (OpenAI never emits signatures; Anthropic
-// always does), so it is unsafe to replay to Anthropic. keepUnsigned keeps the
-// latter for upstreams that never sign their own thinking (vLLM, SGLang).
+// StripEmptyThinkingBlocks removes unsigned thinking content blocks, which
+// Anthropic would reject. An empty signature means the block came from a
+// non-Anthropic upstream (OpenAI never emits signatures; Anthropic always does),
+// so it is unsafe to replay to Anthropic. keepUnsigned keeps unsigned blocks that
+// carry thinking text, for upstreams that never sign their own thinking (vLLM,
+// SGLang); unsigned blocks with empty thinking are always stripped.
+//
+// Signed blocks are kept even with empty thinking: thinking.display "omitted"
+// (the default on Opus 4.7+ and Claude 5.x) returns "thinking": "" with the
+// reasoning only in the signature, and Anthropic expects those blocks replayed
+// unchanged. The "thinking" field must be a JSON string. Missing fields (such
+// as with a Gemini thought signature) and non-string values are stripped.
 //
 // The predicate must stay scoped to "thinking" blocks: "redacted_thinking"
 // blocks carry only an encrypted "data" payload (no thinking or signature
@@ -3140,10 +3220,13 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 		stripped := false
 		kept := make([]gjson.Result, 0, len(blocks))
 		for _, block := range blocks {
-			if block.Get("type").String() == "thinking" &&
-				(block.Get("thinking").String() == "" || (!keepUnsigned && block.Get("signature").String() == "")) {
-				stripped = true
-				continue
+			if block.Get("type").String() == "thinking" {
+				thinking := block.Get("thinking")
+				if thinking.Type != gjson.String ||
+					(block.Get("signature").String() == "" && (thinking.Str == "" || !keepUnsigned)) {
+					stripped = true
+					continue
+				}
 			}
 			kept = append(kept, block)
 		}
