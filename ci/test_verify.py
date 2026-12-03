@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import verify
 
@@ -48,6 +48,33 @@ class DeliveryWorkflowTests(unittest.TestCase):
             "  push:",
             "    branches: [labpics]",
         ])
+
+
+class CommandDispatchTests(unittest.TestCase):
+    def test_gateway_commands_and_legacy_aliases_dispatch_to_their_checks(self):
+        root = Path(verify.__file__).resolve().parents[1]
+        value = manifest()
+        commands = {
+            "workspace": ("workspace", (root,)),
+            "format": ("check_format", (root, value)),
+            "changed": ("check_changed_packages", (root, value)),
+            "unit": ("check_changed_packages", (root, value)),
+            "required": ("check_required_packages", (root, value)),
+            "test": ("check_required_packages", (root, value)),
+            "all": ("check_all", (root, value)),
+        }
+        handler_stubs = {name: DEFAULT for name, _ in commands.values()}
+        for command, (expected, args) in commands.items():
+            with (
+                self.subTest(command=command),
+                patch("sys.argv", ["verify.py", command]),
+                patch.object(verify, "load_manifest", return_value=value) as load,
+                patch.multiple(verify, **handler_stubs) as handlers,
+            ):
+                self.assertEqual(verify.main(), 0)
+                load.assert_called_once_with(root)
+                self.assertEqual([name for name, handler in handlers.items() if handler.called], [expected])
+                handlers[expected].assert_called_once_with(*args)
 
 
 class ManifestTests(unittest.TestCase):
