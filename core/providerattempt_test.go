@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,9 +40,13 @@ func (a *recordedProviderAttempt) End() {
 	}
 }
 
-type recordingProviderObserver struct{ done chan *recordedProviderAttempt }
+type recordingProviderObserver struct {
+	begin atomic.Int64
+	done  chan *recordedProviderAttempt
+}
 
 func (o *recordingProviderObserver) BeginProviderAttempt(_ *schemas.BifrostContext, info schemas.ProviderAttemptInfo) schemas.ProviderAttempt {
+	o.begin.Add(1)
 	return &recordedProviderAttempt{info: info, done: o.done}
 }
 
@@ -135,6 +140,51 @@ func TestProviderAttemptObserverSeesTTFTFailureBeforeHealthyFallback(t *testing.
 	}
 	if a := seen[schemas.Anthropic]; a == nil || !a.success || a.failure != "" {
 		t.Fatalf("healthy fallback not observed: %+v", a)
+	}
+}
+
+func TestProviderAttemptObserverSkipsGenAITranslationRefusal(t *testing.T) {
+	upstream := newScenarioUpstream(t)
+	account := scenarioAccount(upstream, map[schemas.ModelProvider][]schemas.Key{provA: {scenarioKey("a", 1)}})
+	observer := &recordingProviderObserver{done: make(chan *recordedProviderAttempt, 8)}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), ProviderAttemptObserver: observer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	for _, mode := range []string{"unary", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			const reason = "interactions fields response_format are served by gemini and vertex only"
+			ctx.SetValue(schemas.BifrostContextKeyGenAITranslationRefusal, reason)
+			request := &schemas.BifrostResponsesRequest{
+				Provider: provA, Model: "m",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				}},
+			}
+
+			var refusal *schemas.BifrostError
+			if mode == "stream" {
+				_, refusal = client.ResponsesStreamRequest(ctx, request)
+			} else {
+				_, refusal = client.ResponsesRequest(ctx, request)
+			}
+			if refusal == nil || refusal.StatusCode == nil || *refusal.StatusCode != http.StatusBadRequest ||
+				!strings.Contains(refusal.GetErrorString(), reason) {
+				t.Fatalf("expected translation refusal, got %+v", refusal)
+			}
+			if started := observer.begin.Swap(0); started != 0 {
+				t.Errorf("translation refusal started %d provider attempts", started)
+			}
+			requireHits(t, upstream, map[string]int{"sk-a": 0})
+		})
 	}
 }
 

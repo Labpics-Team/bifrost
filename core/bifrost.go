@@ -8749,14 +8749,6 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// returned to the pool via its deferred finalizer.
 		if IsStreamRequestType(req.RequestType) {
 			stream, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
-				// Arm this attempt's TTFT deadline before the provider dials: it
-				// covers the header wait and the first output chunk. The retry loop
-				// disarms and clears it once the first-chunk check settles.
-				attemptAbort := providerUtils.NewAttemptAbort(req.firstTokenTimeout)
-				if attemptAbort != nil {
-					req.Context.SetValue(schemas.BifrostContextKeyStreamAttemptAbort, attemptAbort)
-				}
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
@@ -8776,6 +8768,14 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
+				}
+				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
+				// Arm this attempt's TTFT deadline before the provider dials: it
+				// covers the header wait and the first output chunk. The retry loop
+				// disarms and clears it once the first-chunk check settles.
+				attemptAbort := providerUtils.NewAttemptAbort(req.firstTokenTimeout)
+				if attemptAbort != nil {
+					req.Context.SetValue(schemas.BifrostContextKeyStreamAttemptAbort, attemptAbort)
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
@@ -8913,12 +8913,6 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (response *schemas.BifrostResponse, responseErr *schemas.BifrostError) {
-				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
-					defer func() {
-						attempt.Observe(response, responseErr)
-						attempt.End()
-					}()
-				}
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
@@ -8939,6 +8933,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
+				}
+				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
+					defer func() {
+						attempt.Observe(response, responseErr)
+						attempt.End()
+					}()
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
