@@ -565,7 +565,6 @@ func TestBuildLargeResponseClient_HeaderDeadlineDoesNotCapBody(t *testing.T) {
 // large-response download.
 func stallingLargeServer(t *testing.T, contentLength, prelude int) *httptest.Server {
 	t.Helper()
-	hold := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprint(contentLength))
@@ -578,12 +577,10 @@ func stallingLargeServer(t *testing.T, contentLength, prelude int) *httptest.Ser
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
-		<-hold
+		<-t.Context().Done()
 	}))
-	// Cleanups run last-in first-out: release the handler before srv.Close waits
-	// for it, otherwise a test that failed while the upstream was stalled hangs.
+	// The test context is canceled before cleanup joins the handler.
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(hold) })
 	return srv
 }
 

@@ -3,6 +3,8 @@ name: Labpics verification
 on:
   pull_request:
     branches: [labpics]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [labpics]
 
