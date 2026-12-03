@@ -29,6 +29,27 @@ def git(root, *args):
     ).strip()
 
 
+class DeliveryWorkflowTests(unittest.TestCase):
+    def test_native_pr_push_and_merge_queue_share_verification(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/labpics.yml").read_text(encoding="utf-8")
+        # Inspect the top-level event declaration, not references inside jobs.
+        lines = workflow.splitlines()
+        self.assertEqual(lines.count("on:"), 1)
+        start = lines.index("on:") + 1
+        end = next((i for i in range(start, len(lines))
+                    if lines[i] and not lines[i][0].isspace()), len(lines))
+        events = [line.rstrip() for line in lines[start:end]
+                  if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(events, [
+            "  pull_request:",
+            "    branches: [labpics]",
+            "  merge_group:",
+            "    types: [checks_requested]",
+            "  push:",
+            "    branches: [labpics]",
+        ])
+
+
 class ManifestTests(unittest.TestCase):
     def test_manifest_rejects_missing_or_ambiguous_tests(self):
         variants = [
