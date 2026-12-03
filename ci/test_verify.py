@@ -417,7 +417,7 @@ class ChangedPackageTests(unittest.TestCase):
             git(root, "commit", "--quiet", "-m", "Add tests")
             self.assertEqual(git(root, "status", "--porcelain"), "")
             with patch.object(verify, "run_test_packages") as execute:
-                verify.check_unit(root, value)
+                verify.check_changed_packages(root, value)
             execute.assert_called_once()
             packages, command = execute.call_args.args[2:]
             self.assertCountEqual(packages, [
@@ -427,7 +427,7 @@ class ChangedPackageTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("-run") for arg in command))
             self.assertEqual(command, verify.short_command())
 
-    def test_untracked_new_package_is_included_in_unit_verification(self):
+    def test_untracked_new_package_is_included_in_changed_package_verification(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
             root = Path(directory).resolve()
             value = self.baseline(root, {"core/source.go": "package core\nvar Value = 1\n"})
@@ -435,7 +435,7 @@ class ChangedPackageTests(unittest.TestCase):
                 "core/new_package/new_test.go": "package new_package\nimport \"testing\"\nfunc TestNew(t *testing.T) { t.Fatal(\"must run\") }\n",
             })
             with patch.object(verify, "run_test_packages") as execute:
-                verify.check_unit(root, value)
+                verify.check_changed_packages(root, value)
             execute.assert_called_once()
             self.assertEqual(list(execute.call_args.args[2]), ["example.org/core/new_package"])
 

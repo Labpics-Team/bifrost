@@ -270,12 +270,15 @@ def run_test_packages(root, env, packages, command):
 def check_short_corpus(root, env, packages):
     if not packages:
         return
-    print(f"Testing full short corpus: {', '.join(packages)}", flush=True)
+    print(f"Gateway · Behavior of {len(packages)} changed packages", flush=True)
+    for package in packages:
+        print(f"  {package}", flush=True)
     run_test_packages(root, env, dict.fromkeys(packages, ()), short_command())
-    print(f"All {len(packages)} planned short suites passed", flush=True)
+    print(f"All {len(packages)} changed package suites passed", flush=True)
 
 
 def check_required_corpus(root, env, modules, required_tests):
+    print("Gateway · Required routing, storage and transport contracts", flush=True)
     for package, required in required_tests.items():
         module = next((name for name in sorted(modules, key=len, reverse=True)
                        if package == name or package.startswith(name + "/")), None)
@@ -293,12 +296,12 @@ def check_required_corpus(root, env, modules, required_tests):
     print("All required tests passed", flush=True)
 
 
-def check_unit(root, manifest):
+def check_changed_packages(root, manifest):
     env, modules = workspace(root)
     check_short_corpus(root, env, changed_test_packages(root, manifest, env, modules))
 
 
-def check_tests(root, manifest):
+def check_required_packages(root, manifest):
     env, modules = workspace(root)
     check_required_corpus(root, env, modules, manifest["required_tests"])
 
@@ -318,7 +321,7 @@ def check_all(root, manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("workspace", "format", "unit", "test", "all"))
+    parser.add_argument("command", choices=("workspace", "format", "changed", "required", "all", "unit", "test"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     try:
@@ -327,10 +330,10 @@ def main():
             workspace(root)
         elif args.command == "format":
             check_format(root, manifest)
-        elif args.command == "unit":
-            check_unit(root, manifest)
-        elif args.command == "test":
-            check_tests(root, manifest)
+        elif args.command in ("changed", "unit"):
+            check_changed_packages(root, manifest)
+        elif args.command in ("required", "test"):
+            check_required_packages(root, manifest)
         else:
             check_all(root, manifest)
     except (VerificationError, OSError, ValueError, subprocess.CalledProcessError) as error:
