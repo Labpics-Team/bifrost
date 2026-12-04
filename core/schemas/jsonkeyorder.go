@@ -173,7 +173,7 @@ func ReorderJSONKeys(data []byte, order []string) ([]byte, error) {
 
 	for _, key := range order {
 		val, exists := pairMap[key]
-		if !exists {
+		if !exists || emitted[key] {
 			continue
 		}
 		if !first {

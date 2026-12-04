@@ -1236,9 +1236,10 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 	}
 
 	copyParams := &ToolFunctionParameters{
-		Type:                original.Type,
-		keyOrder:            JSONKeyOrder{keys: append([]string(nil), original.keyOrder.keys...)},
-		explicitEmptyObject: original.explicitEmptyObject,
+		Type:                     original.Type,
+		keyOrder:                 JSONKeyOrder{keys: append([]string(nil), original.keyOrder.keys...)},
+		explicitEmptyObject:      original.explicitEmptyObject,
+		additionalSchemaKeywords: original.additionalSchemaKeywords, // Immutable after decoding.
 	}
 
 	if original.Description != nil {

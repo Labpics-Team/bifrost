@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -1536,6 +1537,55 @@ type listToolsResult struct {
 	skipped  []schemas.SkippedMCPTool
 }
 
+// schemaDiscovery reads the input schemas from the same replies the SDK uses
+// for pagination, protocol negotiation and tool-header validation. It exists
+// only for one synchronous ListTools invocation.
+type schemaDiscovery struct {
+	inputs map[string]json.RawMessage
+}
+
+type schemaDiscoveryKey struct{}
+
+func readToolListSchemas(ctx context.Context, next transport.Interface, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	response, err := next.SendRequest(ctx, request)
+	if err != nil || response == nil || request.Method != string(mcp.MethodToolsList) {
+		return response, err
+	}
+	if discovery, ok := ctx.Value(schemaDiscoveryKey{}).(*schemaDiscovery); ok {
+		gjson.GetBytes(response.Result, "tools").ForEach(func(_, tool gjson.Result) bool {
+			name := tool.Get("name").String()
+			if _, duplicate := discovery.inputs[name]; duplicate {
+				// No typed SDK result can identify the schema of a duplicate name.
+				discovery.inputs[name] = nil
+			} else {
+				discovery.inputs[name] = json.RawMessage(tool.Get("inputSchema").Raw)
+			}
+			return true
+		})
+	}
+	return response, nil
+}
+
+// Embed the concrete SDK types so optional protocol, lifecycle and
+// bidirectional interfaces remain visible to the SDK client.
+type schemaHTTPTransport struct{ *transport.StreamableHTTP }
+type schemaSSETransport struct{ *transport.SSE }
+type schemaStdioTransport struct{ *transport.Stdio }
+type schemaInProcessTransport struct{ *transport.InProcessTransport }
+
+func (t schemaHTTPTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	return readToolListSchemas(ctx, t.StreamableHTTP, req)
+}
+func (t schemaSSETransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	return readToolListSchemas(ctx, t.SSE, req)
+}
+func (t schemaStdioTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	return readToolListSchemas(ctx, t.Stdio, req)
+}
+func (t schemaInProcessTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	return readToolListSchemas(ctx, t.InProcessTransport, req)
+}
+
 // retrieveExternalToolsDetailed retrieves and filters tools from an external MCP server
 // without holding locks. Uses exponential backoff retry logic (5 retries, 1-30 seconds)
 // for tool retrieval. Returns the full result so the plugin gate can surface RawToolCount
@@ -1556,12 +1606,14 @@ func retrieveExternalToolsDetailed(ctx context.Context, client *client.Client, c
 	}
 
 	var toolsResponse *mcp.ListToolsResult
+	discovery := &schemaDiscovery{}
 	retryConfig := ConnectRetryConfig
 	err := ExecuteWithRetry(
 		ctx,
 		func() error {
 			var retrieveErr error
-			toolsResponse, retrieveErr = client.ListTools(ctx, listRequest)
+			discovery.inputs = make(map[string]json.RawMessage)
+			toolsResponse, retrieveErr = client.ListTools(context.WithValue(ctx, schemaDiscoveryKey{}, discovery), listRequest)
 			return retrieveErr
 		},
 		retryConfig,
@@ -1593,8 +1645,21 @@ func retrieveExternalToolsDetailed(ctx context.Context, client *client.Client, c
 			continue
 		}
 
-		// Convert MCP tool schema to Bifrost format
-		bifrostTool := convertMCPToolToBifrostSchema(&mcpTool, logger)
+		if raw, captured := discovery.inputs[mcpTool.Name]; captured {
+			if len(raw) == 0 {
+				reason := "missing schema or duplicate tool name"
+				logger.Warn("%s Skipping MCP tool %q: %s", MCPLogPrefix, mcpTool.Name, reason)
+				skipped = append(skipped, schemas.SkippedMCPTool{OriginalName: mcpTool.Name, Reason: reason})
+				continue
+			}
+			mcpTool.RawInputSchema = raw
+		}
+		bifrostTool, err := convertMCPToolToBifrostSchema(&mcpTool, logger)
+		if err != nil {
+			logger.Warn("%s Skipping MCP tool %q: %v", MCPLogPrefix, mcpTool.Name, err)
+			skipped = append(skipped, schemas.SkippedMCPTool{OriginalName: mcpTool.Name, Reason: err.Error()})
+			continue
+		}
 		// Prefix tool name with client name to make it permanent (using '-' as separator)
 		// Keep the original tool name (don't sanitize) so we can call the MCP server correctly
 		prefixedToolName := fmt.Sprintf("%s-%s", clientName, mcpTool.Name)
@@ -1755,37 +1820,10 @@ func shouldSkipToolForRequest(ctx context.Context, clientName, toolName string) 
 }
 
 // convertMCPToolToBifrostSchema converts an MCP tool definition to Bifrost format.
-func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
-	var properties *schemas.OrderedMap
-	if len(mcpTool.InputSchema.Properties) > 0 {
-		// Fix array schemas on the source map before copying to OrderedMap
-		FixArraySchemas(mcpTool.InputSchema.Properties, logger)
-
-		// mcp-go decodes properties into a Go map, so the server's key order is
-		// already lost here. Sort the keys: ranging over the map would give a
-		// different order on each tools/list sync, which changes the tool JSON
-		// sent to providers (breaking prompt caching) and the tools hash.
-		properties = schemas.OrderedMapFromMap(mcpTool.InputSchema.Properties)
-	} else {
-		// For tools with no parameters, initialize an empty properties map
-		// This is required by some providers (e.g., OpenAI) which expect
-		// object schemas to always have a properties field, even if empty
-		properties = schemas.NewOrderedMap()
-	}
-
-	// Preserve JSON Schema definitions ($defs). The MCP SDK already folds legacy
-	// "definitions" into Defs on unmarshal, so we only need to handle Defs here.
-	// Without this, any $ref pointing at #/$defs/... rides along inside Properties
-	// while the definitions it targets are dropped, leaving a dangling $ref that
-	// providers reject (e.g. Vertex Gemini returns INVALID_ARGUMENT).
-	var defs *schemas.OrderedMap
-	if len(mcpTool.InputSchema.Defs) > 0 {
-		// Normalize array schemas inside each definition, mirroring the fix applied
-		// to Properties above.
-		FixArraySchemas(mcpTool.InputSchema.Defs, logger)
-
-		// Sorted for the same reason as properties above.
-		defs = schemas.OrderedMapFromMap(mcpTool.InputSchema.Defs)
+func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) (schemas.ChatTool, error) {
+	params, err := mcpToolParameters(mcpTool, logger)
+	if err != nil {
+		return schemas.ChatTool{}, err
 	}
 
 	// Preserve MCP tool annotations if any are set.
@@ -1819,71 +1857,85 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		Function: &schemas.ChatToolFunction{
 			Name:        mcpTool.Name,
 			Description: description,
-			Parameters: &schemas.ToolFunctionParameters{
-				Type:       mcpTool.InputSchema.Type,
-				Properties: properties,
-				Required:   mcpTool.InputSchema.Required,
-				Defs:       defs,
-				OneOf:      rootComposition(mcpTool.InputSchema, "oneOf", logger),
-				AnyOf:      rootComposition(mcpTool.InputSchema, "anyOf", logger),
-				AllOf:      rootComposition(mcpTool.InputSchema, "allOf", logger),
-			},
+			Parameters:  params,
 		},
 		Annotations: annotations,
 		MCP:         toolMetadata(mcpTool),
-	}
+	}, nil
 }
 
-// rootComposition returns the root-level oneOf, anyOf or allOf of an MCP input schema, which mcp-go
-// keeps in AdditionalFields. A tagged union declares its arguments this way, so dropping it would
-// leave the tool with no parameters. Boolean members become their object forms (true as {}, false
-// as {"not": {}}), since the branches are objects; a value that is not a list of schemas is skipped.
-func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) []schemas.OrderedMap {
-	value, ok := schema.AdditionalFields[keyword]
+func mcpToolParameters(tool *mcp.Tool, logger schemas.Logger) (*schemas.ToolFunctionParameters, error) {
+	// The SDK typed form remains available for clients supplied by embedders.
+	schema := tool.RawInputSchema
+	if len(schema) == 0 {
+		var err error
+		schema, err = json.Marshal(tool.InputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("encode MCP input schema: %w", err)
+		}
+	}
+	var fields map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(schema))
+	decoder.UseNumber()
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("decode MCP input schema: %w", err)
+	}
+	if fields["type"] != "object" {
+		return nil, fmt.Errorf("MCP input schema must have type object")
+	}
+	if value, declared := fields["additionalProperties"]; declared {
+		switch value.(type) {
+		case bool, map[string]any:
+		default:
+			return nil, fmt.Errorf("additionalProperties must be either a boolean or an object")
+		}
+	}
+	fixArraySchema(fields, logger)
+	for _, name := range []string{"oneOf", "anyOf", "allOf"} {
+		if err := normalizeRootComposition(fields, name); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := schemas.MarshalSorted(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode MCP input schema: %w", err)
+	}
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(encoded, &params); err != nil {
+		return nil, fmt.Errorf("decode MCP input schema: %w", err)
+	}
+	if params.Properties == nil {
+		params.Properties = schemas.NewOrderedMap()
+	}
+	return &params, nil
+}
+
+// normalizeRootComposition keeps the upstream object form used by the
+// flattener. Boolean members become equivalent objects, and invalid branches
+// are rejected before a weaker schema could be published.
+func normalizeRootComposition(fields map[string]any, keyword string) error {
+	value, ok := fields[keyword]
 	if !ok {
 		return nil
 	}
 	items, ok := value.([]any)
-	if !ok {
-		logger.Debug("%s Ignoring root %s that is not an array", MCPLogPrefix, keyword)
-		return nil
+	if !ok || len(items) == 0 {
+		return fmt.Errorf("root %s must be a non-empty array of schemas", keyword)
 	}
-	branches := make([]schemas.OrderedMap, 0, len(items))
-	for _, item := range items {
-		var branch map[string]any
+	for i, item := range items {
 		switch member := item.(type) {
 		case bool:
-			branch = map[string]any{}
-			if !member {
-				branch["not"] = map[string]any{}
+			if member {
+				items[i] = map[string]any{}
+			} else {
+				items[i] = map[string]any{"not": map[string]any{}}
 			}
 		case map[string]any:
-			branch = member
-			fixBranchArraySchemas(branch, logger)
 		default:
-			logger.Debug("%s Ignoring root %s with a member that is not a schema", MCPLogPrefix, keyword)
-			return nil
-		}
-		// Keys sorted for the same reason as properties: a stable tool JSON and tools hash.
-		branches = append(branches, *schemas.OrderedMapFromMap(branch))
-	}
-	return branches
-}
-
-// fixBranchArraySchemas repairs array schemas in a composition branch's properties and in the
-// branches of its own oneOf, anyOf and allOf, which the flattener can merge into the root.
-func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
-	if properties, ok := branch["properties"].(map[string]any); ok {
-		FixArraySchemas(properties, logger)
-	}
-	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
-		members, _ := branch[keyword].([]any)
-		for _, member := range members {
-			if nested, ok := member.(map[string]any); ok {
-				fixBranchArraySchemas(nested, logger)
-			}
+			return fmt.Errorf("root %s member must be a schema", keyword)
 		}
 	}
+	return nil
 }
 
 // toolMetadata returns the title, icons, output schema and validated parameter-header bindings
@@ -2358,71 +2410,36 @@ func StripClientPrefix(prefixedToolName, clientName string) string {
 // Parameters:
 //   - properties: The properties map to fix
 func FixArraySchemas(properties map[string]interface{}, logger schemas.Logger) {
-	for key, value := range properties {
-		// Check if the value is a map (representing a schema object)
-		if schemaMap, ok := value.(map[string]interface{}); ok {
-			// Check if this is an array type
-			if schemaType, ok := schemaMap["type"].(string); ok && schemaType == "array" {
-				// Check if 'items' is missing
-				if _, hasItems := schemaMap["items"]; !hasItems {
-					// Add a default 'items' schema (unconstrained)
-					schemaMap["items"] = map[string]interface{}{}
-					logger.Debug("%s Fixed array schema for property '%s': added missing 'items' field", MCPLogPrefix, key)
-				}
-				// Recurse into items regardless of type (object or array)
-				if itemsMap, ok := schemaMap["items"].(map[string]interface{}); ok {
-					itemsType, _ := itemsMap["type"].(string)
-					switch itemsType {
-					case "array":
-						// Handle nested arrays (array-of-array)
-						FixArraySchemas(map[string]interface{}{"": itemsMap}, logger)
-					case "object":
-						// Recurse into object properties
-						if itemsProps, ok := itemsMap["properties"].(map[string]interface{}); ok {
-							FixArraySchemas(itemsProps, logger)
-						}
-					}
-				}
-			}
+	for _, schema := range properties {
+		fixArraySchema(schema, logger)
+	}
+}
 
-			// Recursively fix nested object properties
-			if schemaType, ok := schemaMap["type"].(string); ok && schemaType == "object" {
-				if nestedProps, ok := schemaMap["properties"].(map[string]interface{}); ok {
-					FixArraySchemas(nestedProps, logger)
-				}
+// Visit only JSON Schema subschema positions, never instance data in const,
+// enum, default or examples. Composition members need not declare a type.
+func fixArraySchema(value any, logger schemas.Logger) {
+	schema, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	if typ, _ := schema["type"].(string); typ == "array" {
+		if _, exists := schema["items"]; !exists {
+			schema["items"] = map[string]any{}
+			logger.Debug("%s Fixed array schema: added missing 'items' field", MCPLogPrefix)
+		}
+	}
+	for _, key := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"} {
+		if children, ok := schema[key].(map[string]any); ok {
+			FixArraySchemas(children, logger)
+		}
+	}
+	for _, key := range []string{"items", "additionalProperties", "additionalItems", "contains", "not", "if", "then", "else", "propertyNames", "unevaluatedItems", "unevaluatedProperties", "contentSchema", "prefixItems", "anyOf", "oneOf", "allOf"} {
+		if children, ok := schema[key].([]any); ok {
+			for _, child := range children {
+				fixArraySchema(child, logger)
 			}
-
-			// Handle anyOf, oneOf, allOf
-			for _, unionKey := range []string{"anyOf", "oneOf", "allOf"} {
-				if unionArray, ok := schemaMap[unionKey].([]interface{}); ok {
-					for _, unionItem := range unionArray {
-						if unionMap, ok := unionItem.(map[string]interface{}); ok {
-							if unionType, ok := unionMap["type"].(string); ok && unionType == "array" {
-								if _, hasItems := unionMap["items"]; !hasItems {
-									unionMap["items"] = map[string]interface{}{}
-									logger.Debug("%s Fixed array schema in %s for property '%s': added missing 'items' field", MCPLogPrefix, unionKey, key)
-								}
-								// Recurse into items regardless of type
-								if itemsMap, ok := unionMap["items"].(map[string]interface{}); ok {
-									itemsType, _ := itemsMap["type"].(string)
-									switch itemsType {
-									case "array":
-										// Handle nested arrays
-										FixArraySchemas(map[string]interface{}{"": itemsMap}, logger)
-									case "object":
-										if itemsProps, ok := itemsMap["properties"].(map[string]interface{}); ok {
-											FixArraySchemas(itemsProps, logger)
-										}
-									}
-								}
-							}
-							if nestedProps, ok := unionMap["properties"].(map[string]interface{}); ok {
-								FixArraySchemas(nestedProps, logger)
-							}
-						}
-					}
-				}
-			}
+		} else {
+			fixArraySchema(schema[key], logger)
 		}
 	}
 }

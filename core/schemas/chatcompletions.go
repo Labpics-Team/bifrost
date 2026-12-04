@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -695,7 +696,24 @@ type ToolFunctionParameters struct {
 	keyOrder JSONKeyOrder `json:"-"`
 	// explicitEmptyObject tracks a client-supplied raw {} schema.
 	explicitEmptyObject bool `json:"-"`
+
+	// JSON Schema has an open vocabulary. These raw root values are immutable after decoding.
+	additionalSchemaKeywords map[string]json.RawMessage
 }
+
+// Derive the modeled vocabulary from the schema type so a new typed field
+// can never also be carried as an opaque keyword.
+var toolFunctionParameterKeywords = func() map[string]struct{} {
+	typ := reflect.TypeFor[ToolFunctionParameters]()
+	keys := make(map[string]struct{}, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys[name] = struct{}{}
+		}
+	}
+	return keys
+}()
 
 // MarshalJSON serializes ToolFunctionParameters while preserving the original
 // top-level key order when available. A client-supplied raw `{}` stays `{}`;
@@ -705,26 +723,46 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	type Alias ToolFunctionParameters
+	var data []byte
+	var err error
 	// An empty properties beside a root oneOf/anyOf/allOf constrains nothing and reads
 	// as "no parameters" to some models (Gemini 3 calls the tool with {}), so omit it.
 	if (len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0) && (t.Properties == nil || t.Properties.Len() == 0) {
-		data, err := MarshalSorted(struct {
+		data, err = MarshalSorted(struct {
 			Alias
 			Properties *OrderedMap `json:"properties,omitempty"`
 		}{Alias: Alias(t)})
-		if err != nil {
-			return nil, err
+	} else {
+		if t.Properties == nil {
+			// Some providers expect an empty properties object even for no-argument tools.
+			t.Properties = NewOrderedMap()
 		}
-		return t.keyOrder.Apply(data)
+		data, err = MarshalSorted(Alias(t))
 	}
-	if t.Properties == nil {
-		// Initialize with an empty map (not nil values) so it marshals to {} instead of null
-		// Required by OpenAI and JSON Schema spec
-		t.Properties = &OrderedMap{values: make(map[string]interface{})}
-	}
-	data, err := MarshalSorted(Alias(t))
 	if err != nil {
 		return nil, err
+	}
+	if len(t.additionalSchemaKeywords) > 0 {
+		keywords := t.additionalSchemaKeywords
+		var copied bool
+		for name := range t.additionalSchemaKeywords {
+			if _, modeled := toolFunctionParameterKeywords[name]; modeled && gjson.GetBytes(data, name).Exists() {
+				if !copied {
+					keywords = maps.Clone(keywords)
+					copied = true
+				}
+				delete(keywords, name)
+			}
+		}
+		if len(keywords) > 0 {
+			raw, err := MarshalSorted(keywords)
+			if err != nil {
+				return nil, err
+			}
+			// The modeled object always emits "type", and the two objects have disjoint keys.
+			data = append(data[:len(data)-1], ',')
+			data = append(data, raw[1:]...)
+		}
 	}
 	return t.keyOrder.Apply(data)
 }
@@ -739,12 +777,41 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	if err := Unmarshal(data, &jsonStr); err == nil {
 		data = []byte(jsonStr)
 	}
+	var order JSONKeyOrder
+	order.Capture(data)
+	keywords := opaqueToolSchemaKeywords(data, order.keys)
+	model := data
+	for name := range keywords {
+		if _, modeled := toolFunctionParameterKeywords[name]; !modeled {
+			continue
+		}
+		var err error
+		model, err = sjson.DeleteBytes(model, name)
+		if err != nil {
+			return fmt.Errorf("read tool schema %s: %w", name, err)
+		}
+		if gjson.GetBytes(model, name).Exists() {
+			return fmt.Errorf("tool schema contains more than one %s", name)
+		}
+	}
 	type Alias ToolFunctionParameters
 	var temp Alias
-	if err := Unmarshal(data, &temp); err != nil {
+	if err := Unmarshal(model, &temp); err != nil {
 		return fmt.Errorf("failed to unmarshal ToolFunctionParameters: %w", err)
 	}
 	*t = ToolFunctionParameters(temp)
+	if raw := keywords["default"]; raw != nil && !bytes.Equal(raw, []byte("null")) {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return fmt.Errorf("read tool schema default: %w", err)
+		}
+		t.Default = normalizeSchemaNumbers(value)
+		delete(keywords, "default")
+	}
+	t.keyOrder = order
+	t.additionalSchemaKeywords = keywords
 
 	// Normalize additionalProperties: null to omitted field
 	if t.AdditionalProperties != nil &&
@@ -760,7 +827,61 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	} else {
 		t.explicitEmptyObject = false
 	}
-	t.keyOrder.Capture(data)
+	return nil
+}
+
+// Inspect raw values only when a schema uses an unmodeled key or a modeled
+// keyword whose JSON Schema domain is wider than its provider-facing type.
+func opaqueToolSchemaKeywords(data []byte, names []string) map[string]json.RawMessage {
+	for _, name := range names {
+		switch name {
+		case "enum", "items", "default", "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength":
+		default:
+			if _, modeled := toolFunctionParameterKeywords[name]; modeled {
+				continue
+			}
+		}
+		var keywords map[string]json.RawMessage
+		gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
+			_, modeled := toolFunctionParameterKeywords[key.Str]
+			keep := !modeled
+			switch key.Str {
+			case "enum":
+				if value.IsArray() {
+					keep = true // An explicit empty enum admits no value.
+					value.ForEach(func(_, member gjson.Result) bool {
+						keep = member.Type != gjson.String
+						return !keep
+					})
+				}
+			case "items":
+				keep = value.IsArray() || value.Type == gjson.True || value.Type == gjson.False
+			case "default":
+				keep = true // The annotation may contain any JSON value.
+			case "minimum", "maximum":
+				if value.Type == gjson.Number {
+					_, exact := schemaFloat64(value.Raw)
+					keep = !exact
+				}
+			case "minItems", "maxItems", "minLength", "maxLength":
+				if value.Type == gjson.Number {
+					_, err := json.Number(value.Raw).Int64()
+					if err != nil {
+						digits, exponent, valid := normalizedDecimal(value.Raw)
+						keep = valid && (digits == "" || exponent >= 0) && !strings.HasPrefix(digits, "-")
+					}
+				}
+			}
+			if keep {
+				if keywords == nil {
+					keywords = make(map[string]json.RawMessage)
+				}
+				keywords[strings.Clone(key.Str)] = json.RawMessage(value.Raw)
+			}
+			return true
+		})
+		return keywords
+	}
 	return nil
 }
 
@@ -859,7 +980,7 @@ func (t *ToolFunctionParameters) hasDefinedSchemaFields() bool {
 	if t.Minimum != nil || t.Maximum != nil {
 		return true
 	}
-	return t.Title != nil || t.Default != nil || t.Nullable != nil
+	return t.Title != nil || t.Default != nil || t.Nullable != nil || len(t.additionalSchemaKeywords) != 0
 }
 
 type AdditionalPropertiesStruct struct {

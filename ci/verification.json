@@ -85,7 +85,9 @@
       "TestOIDCTokenExchangeRedirects",
       "TestOIDCGoto",
       "TestOIDCSettings",
-      "TestPasswordLoginUsesCurrentAuthPolicy"
+      "TestPasswordLoginUsesCurrentAuthPolicy",
+      "TestMCPGateway_ListsCompleteArgumentSchema",
+      "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations": [
       "TestStreamErrorEventFramingPerRoute",
@@ -291,7 +293,10 @@
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",
-      "TestCheckToolExecutionPermitted_RechecksUnattendedApproval"
+      "TestCheckToolExecutionPermitted_RechecksUnattendedApproval",
+      "TestConvertMCPToolToBifrostSchema_RetainsRootKeywords",
+      "TestMCPDiscoveryKeepsExactSchemaConstraints",
+      "TestMCPDiscoverySkipsAmbiguousListEntries"
     ]
   }
 }

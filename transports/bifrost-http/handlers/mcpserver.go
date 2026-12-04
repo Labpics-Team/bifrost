@@ -466,8 +466,13 @@ func (h *MCPServerHandler) serverTools(availableTools []schemas.ChatTool) ([]ser
 			continue
 		}
 
-		// Capture tool name for closure
 		toolName := tool.Function.Name
+		listed, err := gatewayTool(tool)
+		if err != nil {
+			logger.Warn("[mcp-server] skipping tool %q: %v", toolName, err)
+			continue
+		}
+
 		declaresOutputSchema := tool.MCP != nil && len(tool.MCP.OutputSchema) > 0
 
 		handler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -483,7 +488,7 @@ func (h *MCPServerHandler) serverTools(availableTools []schemas.ChatTool) ([]ser
 		}
 		_, aggregateMeta := toolMeta(tool)
 		index = indexTool(index, tool, aggregateMeta)
-		tools = append(tools, server.ServerTool{Tool: gatewayTool(tool), Handler: handler})
+		tools = append(tools, server.ServerTool{Tool: listed, Handler: handler})
 	}
 	return tools, index
 }
@@ -555,14 +560,12 @@ func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
 }
 
 // gatewayTool is the MCP form of a Bifrost tool, as tools/list sends it.
-func gatewayTool(tool schemas.ChatTool) mcp.Tool {
+func gatewayTool(tool schemas.ChatTool) (mcp.Tool, error) {
 	// Convert description from *string to string
 	description := ""
 	if tool.Function.Description != nil {
 		description = *tool.Function.Description
 	}
-
-	inputSchema := convertToolFunctionParametersToMCPInputSchema(tool.Function.Parameters)
 
 	// Map Bifrost annotations back to MCP tool annotations
 	var toolAnnotation mcp.ToolAnnotation
@@ -579,14 +582,27 @@ func gatewayTool(tool schemas.ChatTool) mcp.Tool {
 	serverTool := mcp.Tool{
 		Name:        tool.Function.Name,
 		Description: description,
-		InputSchema: inputSchema,
 		Annotations: toolAnnotation,
+	}
+	if params := tool.Function.Parameters; params != nil {
+		if params.Type != "object" {
+			return mcp.Tool{}, errors.New("MCP input schema must have type object")
+		}
+		// Publish the stored schema through the SDK without projecting it
+		// again. This keeps the schema's vocabulary and its references together.
+		inputSchema, err := schemas.Marshal(params)
+		if err != nil {
+			return mcp.Tool{}, fmt.Errorf("marshal input schema: %w", err)
+		}
+		serverTool.RawInputSchema = inputSchema
+	} else {
+		serverTool.InputSchema.Type = "object"
 	}
 	if tool.MCP != nil {
 		serverTool.Title, serverTool.Icons, serverTool.RawOutputSchema = tool.MCP.Title, tool.MCP.Icons, tool.MCP.OutputSchema
 	}
 	serverTool.Meta, _ = toolMeta(tool)
-	return serverTool
+	return serverTool, nil
 }
 
 // gatewayToolResult is what /mcp answers for a tool message: the upstream's own result while no plugin
@@ -712,7 +728,12 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 			switch {
 			case perCaller.holdsTool(tool.Name):
 				if ok {
-					kept = append(kept, callersGatewayTool(available[own], aggregate))
+					listed, err := callersGatewayTool(available[own], aggregate)
+					if err != nil {
+						logger.Warn("[mcp-server] skipping caller tool %q: %v", tool.Name, err)
+						continue
+					}
+					kept = append(kept, listed)
 				}
 			case ok || !narrowed:
 				kept = append(kept, tool)
@@ -1155,63 +1176,6 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 func getVKFromRequest(ctx *fasthttp.RequestCtx) string {
 	vk, _ := lib.ResolveVirtualKeyFromHeaders(ctx)
 	return vk
-}
-
-func convertToolFunctionParametersToMCPInputSchema(params *schemas.ToolFunctionParameters) mcp.ToolInputSchema {
-	if params == nil {
-		return mcp.ToolInputSchema{
-			Type:       "object",
-			Properties: make(map[string]any),
-		}
-	}
-
-	inputSchema := mcp.ToolInputSchema{
-		Type:     params.Type,
-		Required: params.Required,
-	}
-
-	if params.Properties != nil {
-		props := make(map[string]any, params.Properties.Len())
-		params.Properties.Range(func(key string, value interface{}) bool {
-			props[key] = value
-			return true
-		})
-		inputSchema.Properties = props
-	}
-
-	if params.Defs != nil {
-		defs := make(map[string]any, params.Defs.Len())
-		params.Defs.Range(func(key string, value interface{}) bool {
-			defs[key] = value
-			return true
-		})
-		inputSchema.Defs = defs
-	} else if params.Definitions != nil {
-		defs := make(map[string]any, params.Definitions.Len())
-		params.Definitions.Range(func(key string, value interface{}) bool {
-			defs[key] = value
-			return true
-		})
-		inputSchema.Defs = defs
-	}
-
-	// A root-level oneOf/anyOf/allOf (a tagged union) carries the tool's arguments; mcp-go writes
-	// AdditionalFields back out as top-level keywords.
-	for keyword, branches := range map[string][]schemas.OrderedMap{"oneOf": params.OneOf, "anyOf": params.AnyOf, "allOf": params.AllOf} {
-		if len(branches) == 0 {
-			continue
-		}
-		if inputSchema.AdditionalFields == nil {
-			inputSchema.AdditionalFields = make(map[string]any, 1)
-		}
-		members := make([]any, len(branches))
-		for i := range branches {
-			members[i] = &branches[i]
-		}
-		inputSchema.AdditionalFields[keyword] = members
-	}
-
-	return inputSchema
 }
 
 // Streamable HTTP transport over fasthttp
