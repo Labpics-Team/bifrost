@@ -224,9 +224,9 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			request := initRequest
 			if pinned != "" {
 				request.Params.ProtocolVersion = pinned
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
+				tempClient = client.NewClient(schemaHTTPTransport{httpTransport}, manualInputRoundTrips, client.WithProtocolVersion(pinned))
 			} else {
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips)
+				tempClient = client.NewClient(schemaHTTPTransport{httpTransport}, manualInputRoundTrips)
 			}
 			if err := tempClient.Start(ctx); err != nil {
 				return err
@@ -1303,7 +1303,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
 		}
-		return sseTransport, nil
+		return schemaSSETransport{sseTransport}, nil
 	}
 	opts := []transport.StreamableHTTPCOption{transport.WithHTTPHeaders(headers)}
 	if tlsClient != nil {
@@ -1313,7 +1313,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
-	return httpTransport, nil
+	return schemaHTTPTransport{httpTransport}, nil
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -4095,9 +4095,9 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 		ConnectionURL: &url,
 	}
 	if listenOn != "" {
-		return client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
+		return client.NewClient(schemaHTTPTransport{httpTransport}, manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
 	}
-	return client.NewClient(httpTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(schemaHTTPTransport{httpTransport}, manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSTDIOConnection creates a STDIO-based MCP client connection without holding locks.
@@ -4151,7 +4151,7 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 	}
 
 	// Return nil for cmd since mark3labs/mcp-go manages the process internally
-	return client.NewClient(stdioTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(schemaStdioTransport{stdioTransport}, manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSSEConnection creates a SSE-based MCP client connection without holding locks.
@@ -4208,7 +4208,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 		Type:          config.ConnectionType,
 		ConnectionURL: &url,
 	}
-	return client.NewClient(sseTransport), connectionInfo, nil
+	return client.NewClient(schemaSSETransport{sseTransport}), connectionInfo, nil
 }
 
 // createInProcessConnection creates an in-process MCP client connection without holding locks.
@@ -4220,10 +4220,7 @@ func (m *MCPManager) createInProcessConnection(_ context.Context, config *schema
 	}
 
 	// Create in-process client directly connected to the provided server
-	inProcessClient, err := client.NewInProcessClientWithOptions(config.InProcessServer, manualInputRoundTrips)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create in-process client: %w", err)
-	}
+	inProcessClient := client.NewClient(schemaInProcessTransport{transport.NewInProcessTransport(config.InProcessServer)}, manualInputRoundTrips)
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{
@@ -4278,10 +4275,7 @@ func (m *MCPManager) createOpenAPIConnection(ctx context.Context, config *schema
 	if srv == nil {
 		return nil, nil, fmt.Errorf("%w: in-process server factory returned no server", schemas.ErrMCPOpenAPIConfigInvalid)
 	}
-	inProcessClient, err := client.NewInProcessClientWithOptions(srv, manualInputRoundTrips)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create in-process client: %w", err)
-	}
+	inProcessClient := client.NewClient(schemaInProcessTransport{transport.NewInProcessTransport(srv)}, manualInputRoundTrips)
 	connectionInfo := &schemas.MCPClientConnectionInfo{Type: config.ConnectionType}
 	if base := config.OpenAPIConfig.BaseURL; base != nil && strings.TrimSpace(*base) != "" {
 		u := strings.TrimSpace(*base)
@@ -4434,10 +4428,7 @@ func (m *MCPManager) startLocalMCPServer() error {
 	}
 
 	// Create in-process client directly connected to the server
-	inProcessClient, err := client.NewInProcessClient(m.server)
-	if err != nil {
-		return fmt.Errorf("failed to create in-process MCP client: %w", err)
-	}
+	inProcessClient := client.NewClient(schemaInProcessTransport{transport.NewInProcessTransport(m.server)})
 
 	// Update the client connection
 	clientEntry, ok := m.clientMap[BifrostMCPClientKey]
@@ -4462,7 +4453,7 @@ func (m *MCPManager) startLocalMCPServer() error {
 		},
 	}
 
-	_, err = initializeClient(ctx, inProcessClient, initRequest, "")
+	_, err := initializeClient(ctx, inProcessClient, initRequest, "")
 	if err != nil {
 		return fmt.Errorf("failed to initialize MCP client: %w", err)
 	}

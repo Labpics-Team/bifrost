@@ -744,18 +744,14 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 	}
 	if len(t.additionalSchemaKeywords) > 0 {
 		keywords := t.additionalSchemaKeywords
-		// A provider can replace an opaque enum, items or default with its typed form.
-		if (keywords["enum"] != nil && len(t.Enum) > 0) || (keywords["items"] != nil && t.Items != nil) ||
-			(keywords["default"] != nil && t.Default != nil) {
-			keywords = maps.Clone(keywords)
-			if len(t.Enum) > 0 {
-				delete(keywords, "enum")
-			}
-			if t.Items != nil {
-				delete(keywords, "items")
-			}
-			if t.Default != nil {
-				delete(keywords, "default")
+		var copied bool
+		for name := range t.additionalSchemaKeywords {
+			if _, modeled := toolFunctionParameterKeywords[name]; modeled && gjson.GetBytes(data, name).Exists() {
+				if !copied {
+					keywords = maps.Clone(keywords)
+					copied = true
+				}
+				delete(keywords, name)
 			}
 		}
 		if len(keywords) > 0 {
@@ -785,16 +781,17 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	order.Capture(data)
 	keywords := opaqueToolSchemaKeywords(data, order.keys)
 	model := data
-	for _, name := range []string{"enum", "items"} {
-		if keywords[name] != nil {
-			var err error
-			model, err = sjson.DeleteBytes(model, name)
-			if err != nil {
-				return fmt.Errorf("read tool schema %s: %w", name, err)
-			}
-			if gjson.GetBytes(model, name).Exists() {
-				return fmt.Errorf("tool schema contains more than one %s", name)
-			}
+	for name := range keywords {
+		if _, modeled := toolFunctionParameterKeywords[name]; !modeled {
+			continue
+		}
+		var err error
+		model, err = sjson.DeleteBytes(model, name)
+		if err != nil {
+			return fmt.Errorf("read tool schema %s: %w", name, err)
+		}
+		if gjson.GetBytes(model, name).Exists() {
+			return fmt.Errorf("tool schema contains more than one %s", name)
 		}
 	}
 	type Alias ToolFunctionParameters
@@ -803,6 +800,16 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("failed to unmarshal ToolFunctionParameters: %w", err)
 	}
 	*t = ToolFunctionParameters(temp)
+	if raw := keywords["default"]; raw != nil && !bytes.Equal(raw, []byte("null")) {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return fmt.Errorf("read tool schema default: %w", err)
+		}
+		t.Default = normalizeSchemaNumbers(value)
+		delete(keywords, "default")
+	}
 	t.keyOrder = order
 	t.additionalSchemaKeywords = keywords
 
@@ -827,8 +834,12 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 // keyword whose JSON Schema domain is wider than its provider-facing type.
 func opaqueToolSchemaKeywords(data []byte, names []string) map[string]json.RawMessage {
 	for _, name := range names {
-		if _, modeled := toolFunctionParameterKeywords[name]; modeled && name != "enum" && name != "items" && name != "default" {
-			continue
+		switch name {
+		case "enum", "items", "default", "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength":
+		default:
+			if _, modeled := toolFunctionParameterKeywords[name]; modeled {
+				continue
+			}
 		}
 		var keywords map[string]json.RawMessage
 		gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
@@ -846,7 +857,20 @@ func opaqueToolSchemaKeywords(data []byte, names []string) map[string]json.RawMe
 			case "items":
 				keep = value.IsArray() || value.Type == gjson.True || value.Type == gjson.False
 			case "default":
-				keep = value.Type == gjson.Null
+				keep = true // The annotation may contain any JSON value.
+			case "minimum", "maximum":
+				if value.Type == gjson.Number {
+					_, exact := schemaFloat64(value.Raw)
+					keep = !exact
+				}
+			case "minItems", "maxItems", "minLength", "maxLength":
+				if value.Type == gjson.Number {
+					_, err := json.Number(value.Raw).Int64()
+					if err != nil {
+						digits, exponent, valid := normalizedDecimal(value.Raw)
+						keep = valid && (digits == "" || exponent >= 0) && !strings.HasPrefix(digits, "-")
+					}
+				}
 			}
 			if keep {
 				if keywords == nil {

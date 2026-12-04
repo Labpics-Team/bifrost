@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func requireMCPTool(t testing.TB, tool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
@@ -365,6 +367,68 @@ func TestConvertMCPToolToBifrostSchema_RetainsRootKeywords(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, input, string(encoded))
 	})
+}
+
+func TestMCPDiscoveryKeepsExactSchemaConstraints(t *testing.T) {
+	const input = `{"type":"object","const":{"id":9007199254740993},"default":{"id":9007199254740993},"minimum":9007199254740993,"additionalProperties":{"type":"array"},"properties":{"id":{"const":9007199254740993},"small":{"maximum":1e-3},"scaled":{"maximum":1000000},"decimal":{"maximum":1.0},"modern":{"$ref":"#/$defs/ID"},"legacy":{"$ref":"#/definitions/ID"}},"$defs":{"ID":{"type":"integer"}},"definitions":{"ID":{"type":"string"}}}`
+	srv := server.NewMCPServer("schemas", "1", server.WithToolCapabilities(true), server.WithPaginationLimit(1))
+	srv.AddTool(mcp.NewToolWithRawSchema("lookup", "", []byte(input)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	srv.AddTool(mcp.NewToolWithRawSchema("invalid", "", []byte(`{"type":"object","additionalProperties":null}`)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			t.Error("discovery must not call a tool")
+			return nil, nil
+		},
+	)
+	srv.AddTool(mcp.NewToolWithRawSchema("more", "", []byte(`{"type":"object","const":{"id":9007199254740995}}`)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		},
+	)
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, defaultLogger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "schemas", Name: "schemas", AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(httpServer.URL), ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, m.AddClient(ctx, config))
+	tools := m.GetToolsForClient(ctx, "schemas")
+	require.Contains(t, tools, "schemas-lookup")
+	tool := tools["schemas-lookup"]
+	require.NotNil(t, tool.Function)
+	data, err := schemas.Marshal(tool)
+	require.NoError(t, err)
+	var restored schemas.ChatTool
+	require.NoError(t, schemas.Unmarshal(data, &restored))
+	wire, err := schemas.Marshal(restored.Function.Parameters)
+	require.NoError(t, err)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "const.id").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "default.id").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "minimum").Raw)
+	assert.Equal(t, "{}", gjson.GetBytes(wire, "additionalProperties.items").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "properties.id.const").Raw)
+	for _, key := range []string{"small", "scaled", "decimal"} {
+		property, _ := restored.Function.Parameters.Properties.Get(key)
+		nested := property.(*schemas.OrderedMap)
+		number, _ := nested.Get("maximum")
+		assert.IsType(t, float64(0), number, "typed provider projection for %s", key)
+	}
+	assert.Contains(t, string(wire), `"$defs":{"ID":{"type":"integer"}}`)
+	assert.Contains(t, string(wire), `"definitions":{"ID":{"type":"string"}}`)
+	assert.Contains(t, string(wire), `"$ref":"#/definitions/ID"`)
+	_, malformedAdvertised := tools["schemas-invalid"]
+	assert.False(t, malformedAdvertised)
+	more, err := schemas.Marshal(tools["schemas-more"])
+	require.NoError(t, err)
+	assert.Equal(t, "9007199254740995", gjson.GetBytes(more, "function.parameters.const.id").Raw)
+	assert.Equal(t, json.Number("9007199254740993"), restored.Function.Parameters.Default.(map[string]any)["id"])
+	var fractional schemas.ToolFunctionParameters
+	require.Error(t, schemas.Unmarshal([]byte(`{"type":"object","minItems":1.5}`), &fractional))
 }
 
 // TestCanAutoExecuteTool covers the allow-list check that is now the sole enforcement
