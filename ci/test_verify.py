@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import verify
 
@@ -48,6 +48,33 @@ class DeliveryWorkflowTests(unittest.TestCase):
             "  push:",
             "    branches: [labpics]",
         ])
+
+
+class CommandDispatchTests(unittest.TestCase):
+    def test_gateway_commands_and_legacy_aliases_dispatch_to_their_checks(self):
+        root = Path(verify.__file__).resolve().parents[1]
+        value = manifest()
+        commands = {
+            "workspace": ("workspace", (root,)),
+            "format": ("check_format", (root, value)),
+            "changed": ("check_changed_packages", (root, value)),
+            "unit": ("check_changed_packages", (root, value)),
+            "required": ("check_required_packages", (root, value)),
+            "test": ("check_required_packages", (root, value)),
+            "all": ("check_all", (root, value)),
+        }
+        handler_stubs = {name: DEFAULT for name, _ in commands.values()}
+        for command, (expected, args) in commands.items():
+            with (
+                self.subTest(command=command),
+                patch("sys.argv", ["verify.py", command]),
+                patch.object(verify, "load_manifest", return_value=value) as load,
+                patch.multiple(verify, **handler_stubs) as handlers,
+            ):
+                self.assertEqual(verify.main(), 0)
+                load.assert_called_once_with(root)
+                self.assertEqual([name for name, handler in handlers.items() if handler.called], [expected])
+                handlers[expected].assert_called_once_with(*args)
 
 
 class ManifestTests(unittest.TestCase):
@@ -417,7 +444,7 @@ class ChangedPackageTests(unittest.TestCase):
             git(root, "commit", "--quiet", "-m", "Add tests")
             self.assertEqual(git(root, "status", "--porcelain"), "")
             with patch.object(verify, "run_test_packages") as execute:
-                verify.check_unit(root, value)
+                verify.check_changed_packages(root, value)
             execute.assert_called_once()
             packages, command = execute.call_args.args[2:]
             self.assertCountEqual(packages, [
@@ -427,7 +454,7 @@ class ChangedPackageTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("-run") for arg in command))
             self.assertEqual(command, verify.short_command())
 
-    def test_untracked_new_package_is_included_in_unit_verification(self):
+    def test_untracked_new_package_is_included_in_changed_package_verification(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
             root = Path(directory).resolve()
             value = self.baseline(root, {"core/source.go": "package core\nvar Value = 1\n"})
@@ -435,7 +462,7 @@ class ChangedPackageTests(unittest.TestCase):
                 "core/new_package/new_test.go": "package new_package\nimport \"testing\"\nfunc TestNew(t *testing.T) { t.Fatal(\"must run\") }\n",
             })
             with patch.object(verify, "run_test_packages") as execute:
-                verify.check_unit(root, value)
+                verify.check_changed_packages(root, value)
             execute.assert_called_once()
             self.assertEqual(list(execute.call_args.args[2]), ["example.org/core/new_package"])
 

@@ -1,4 +1,4 @@
-name: Labpics verification
+name: Gateway verification
 
 on:
   pull_request:
@@ -67,7 +67,7 @@ jobs:
                       raise
                   time.sleep(1)
           PY
-      - name: Verify the workspace, formatting, short suites and required tests
+      - name: Gateway · Local modules, routing, storage and transport behavior
         env:
           QDRANT_PORT: ${{ job.services.qdrant.ports['6334'] }}
         run: |
