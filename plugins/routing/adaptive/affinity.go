@@ -2,6 +2,7 @@ package adaptive
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -18,12 +19,18 @@ type adaptiveAffinity struct {
 }
 
 func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) []schemas.Route {
-	if !a.Enabled() || !supportsRequest(ctx) || requested.Provider != "" || len(chain) < 2 {
+	if ctx == nil || requested.Provider != "" || len(chain) < 2 {
+		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
+	}
+	adaptive := a.Enabled() && supportsRequest(ctx)
+	access := routingAccess(ctx)
+	allowed := ctx.RoutingAllowedProviders(access == nil)
+	if !adaptive && access == nil && allowed == nil {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
 	// The next real request that can check a due provider belongs to that
 	// check, not to the previous session binding.
-	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && lease.Provider == chain[0].Provider && lease.Model == chain[0].Model {
+	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && adaptive && lease.Provider == chain[0].Provider && lease.Model == chain[0].Model {
 		a.mu.Lock()
 		current := a.reservationCurrentLocked(lease, a.now())
 		a.mu.Unlock()
@@ -41,8 +48,17 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		if i == 0 {
 			continue
 		}
-		d := a.direction(ctx, route.Provider, route.Model, route.KeyID)
-		if d.known && d.score == 0 {
+		excluded := allowed != nil && !slices.Contains(allowed, route.Provider)
+		if !excluded {
+			if adaptive {
+				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
+				excluded = d.denied || (d.known && d.score == 0)
+			} else {
+				_, _, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
+				excluded = !permitted
+			}
+		}
+		if excluded {
 			if eligible == nil {
 				eligible = make([]schemas.Route, 0, len(chain)-1)
 				eligible = append(eligible, chain[:i]...)

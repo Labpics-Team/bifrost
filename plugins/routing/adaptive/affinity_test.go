@@ -78,6 +78,60 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	}
 }
 
+func TestAdaptiveNativeAffinityDoesNotPromoteADeniedFallback(t *testing.T) {
+	c, _ := providerController()
+	kv, err := kvstore.New(kvstore.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kv.Close()
+	ctx := accessForDirections(t, schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}})
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "revoked-route")
+	requested := schemas.Route{Model: "m"}
+	allowed := schemas.Route{Provider: "p2", Model: "m"}
+	denied := schemas.Route{Provider: "p1", Model: "m"}
+	binding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m")
+	if err := kv.SetWithTTL(binding, bifrost.RouteStateValue(denied), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+	got := affinity.ResolveRoute(ctx, requested, []schemas.Route{allowed, denied})
+	if len(got) != 2 || got[0] != allowed || got[1] != denied {
+		t.Fatalf("denied route promoted or explicit fallback altered: %+v", got)
+	}
+}
+
+func TestAdaptiveNativeAffinityDoesNotPromoteARoutingRestrictedFallback(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		c, _ := providerController()
+		c.enabled.Store(enabled)
+		kv, err := kvstore.New(kvstore.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := accessForDirections(t,
+			schemas.ProviderPermit{Provider: "p1", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+			schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+		)
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{"p2"})
+		ctx.SetValue(schemas.BifrostContextKeySessionID, "restricted-route")
+		requested := schemas.Route{Model: "m"}
+		primary := schemas.Route{Provider: "p2", Model: "m"}
+		fallback := schemas.Route{Provider: "p1", Model: "m"}
+		binding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m")
+		if err := kv.SetWithTTL(binding, bifrost.RouteStateValue(fallback), time.Hour); err != nil {
+			kv.Close()
+			t.Fatal(err)
+		}
+		affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+		got := affinity.ResolveRoute(ctx, requested, []schemas.Route{primary, fallback})
+		kv.Close()
+		if len(got) != 2 || got[0] != primary || got[1] != fallback {
+			t.Errorf("restricted route promoted or explicit fallback altered (adaptive=%v): %+v", enabled, got)
+		}
+	}
+}
+
 func TestAdaptiveNativeAffinityKeepsHealthyBindingAfterFiltering(t *testing.T) {
 	for _, adaptiveProviders := range []bool{true, false} {
 		c, _ := providerController()

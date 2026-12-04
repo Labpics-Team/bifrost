@@ -3,6 +3,7 @@ package adaptive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -186,6 +187,46 @@ func TestAdaptiveManualReleaseFencesOldCompletion(t *testing.T) {
 	a.End()
 	if len(c.conditions) != 0 {
 		t.Fatal("a completion from before release recreated the condition")
+	}
+}
+
+func TestAdaptiveReleaseConditionKeepsOtherHolds(t *testing.T) {
+	ctx := context.Background()
+	c, _ := providerController()
+	store := newSettingsStore(t)
+	attachStore(t, c, store)
+	observe(c, "p1", "scoped", "a", responseError(429))
+	observe(c, "p1", "other", "a", responseError(401))
+	scoped, whole := routeID{"p1", "scoped", "a"}, routeID{"p1", "", "a"}
+	modelHold, wideHold := c.conditions[scoped], c.conditions[whole]
+	if modelHold == nil || wideHold == nil || modelHold.ID == wideHold.ID {
+		t.Fatalf("fixture needs simultaneous holds, got %v and %v", modelHold, wideHold)
+	}
+	detail, err := c.GetIncident(ctx, wideHold.IncidentID, "", 25)
+	if err != nil || detail.ConditionID != wideHold.ID {
+		t.Fatalf("incident did not expose its exact condition: %v / %v", detail.ConditionID, err)
+	}
+	if err := c.ReleaseCondition(ctx, wideHold.ID); err != nil {
+		t.Fatal(err)
+	}
+	if c.conditions[whole] != nil || c.conditions[scoped] != modelHold || c.routes[scoped].Recovering {
+		t.Fatal("releasing a whole-key condition disturbed the independent model hold")
+	}
+	observe(c, "p1", "other", "a", responseError(401))
+	replacement := c.conditions[whole]
+	if replacement == nil || replacement.ID == wideHold.ID {
+		t.Fatal("fixture did not replace the condition")
+	}
+	if err := c.ReleaseCondition(ctx, wideHold.ID); !errors.Is(err, ErrHoldChanged) || c.conditions[whole] != replacement {
+		t.Fatalf("a stale release removed the replacement: %v", err)
+	}
+	reloaded, _ := providerController()
+	attachStore(t, reloaded, store)
+	if err := reloaded.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.conditions[scoped]; got == nil || got.ID != modelHold.ID {
+		t.Fatalf("model hold did not survive durable reopening: %v", got)
 	}
 }
 

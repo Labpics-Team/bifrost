@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"time"
 
@@ -303,12 +304,32 @@ func (c *Controller) retryReset(ctx context.Context, scope routeID, generation u
 	})
 }
 
+var ErrHoldChanged = errors.New("held condition changed")
+
 func (c *Controller) Release(ctx context.Context, provider schemas.ModelProvider, keyID, model string) error {
-	return c.transition(ctx, func() transition {
+	return c.release(ctx, provider, keyID, model, "")
+}
+
+// ReleaseCondition releases only the condition shown to the operator. Its
+// identity is checked again under the lifecycle writer before committing.
+func (c *Controller) ReleaseCondition(ctx context.Context, conditionID string) error {
+	if conditionID == "" {
+		return ErrHoldChanged
+	}
+	return c.release(ctx, "", "", "", conditionID)
+}
+
+func (c *Controller) release(ctx context.Context, provider schemas.ModelProvider, keyID, model, conditionID string) error {
+	var matched bool
+	err := c.transition(ctx, func() transition {
 		t := transition{}
 		now := c.now()
 		for id, h := range c.conditions {
-			if provider != "" && (id.Provider != provider || id.KeyID != keyID || model != "" && id.Model != model) {
+			if conditionID != "" {
+				if h.ID != conditionID {
+					continue
+				}
+			} else if provider != "" && (id.Provider != provider || id.KeyID != keyID || model != "" && id.Model != model) {
 				continue
 			}
 			t.remove = append(t.remove, h)
@@ -317,12 +338,22 @@ func (c *Controller) Release(ctx context.Context, provider schemas.ModelProvider
 				t.incidents = append(t.incidents, i)
 				t.events = append(t.events, incidentEvent(i, "manual_release", "", "An operator released the hold; real requests must establish recovery.", now))
 			}
+			if conditionID != "" {
+				break
+			}
 		}
+		matched = len(t.remove) != 0
 		t.publish = func() {
-			c.forgetReleasedLocked(provider, keyID, model)
+			if conditionID == "" {
+				c.forgetReleasedLocked(provider, keyID, model)
+			}
 			for _, h := range t.remove {
+				delete(c.releasedHolds, h.routeID)
 				for id, r := range c.routes {
 					if id.Provider == h.Provider && id.KeyID == h.KeyID && (h.Model == "" || id.Model == h.Model) {
+						if conditionID != "" && c.holdLocked(id, now) != nil {
+							continue
+						}
 						r.Recovering = true
 						r.Recoveries = 0
 						r.Consecutive = 0
@@ -333,4 +364,8 @@ func (c *Controller) Release(ctx context.Context, provider schemas.ModelProvider
 		}
 		return t
 	})
+	if err == nil && conditionID != "" && !matched {
+		return ErrHoldChanged
+	}
+	return err
 }

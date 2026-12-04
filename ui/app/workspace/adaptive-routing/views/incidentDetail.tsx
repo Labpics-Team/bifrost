@@ -26,7 +26,17 @@ function isLaterUpdate(next: string, previous: string) {
 	return fraction(next) > fraction(previous);
 }
 
-export function IncidentDetail({ id, live, close }: { id: string; live: boolean; close: () => void }) {
+export function IncidentDetail({
+	id,
+	live,
+	close,
+	returnFocus,
+}: {
+	id: string;
+	live: boolean;
+	close: () => void;
+	returnFocus?: HTMLElement | null;
+}) {
 	const { t } = useTranslation("observability");
 	const locale = useLocale();
 	const [cursors, setCursors] = useState([""]);
@@ -67,7 +77,15 @@ export function IncidentDetail({ id, live, close }: { id: string; live: boolean;
 				if (!open) close();
 			}}
 		>
-			<SheetContent className="w-[calc(100%-1rem)] gap-0 overflow-hidden p-0" data-testid="adaptive-incident-detail">
+			<SheetContent
+				className="w-[calc(100%-1rem)] gap-0 overflow-hidden p-0"
+				data-testid="adaptive-incident-detail"
+				onCloseAutoFocus={(event) => {
+					if (!returnFocus?.isConnected) return;
+					event.preventDefault();
+					returnFocus.focus();
+				}}
+			>
 				<div className="border-b p-4">
 					<SheetHeader headerClassName="mb-2">
 						<SheetTitle>{t("adaptiveRouting.incidentDetails")}</SheetTitle>
@@ -88,12 +106,8 @@ export function IncidentDetail({ id, live, close }: { id: string; live: boolean;
 								<p className="text-muted-foreground text-sm">
 									<IncidentAction incident={incident} />
 								</p>
-								{!incident.closed_at && incident.state === "held" && incident.key_id && (
-									<ReleaseHoldButton
-										provider={incident.provider}
-										keyId={incident.key_id}
-										model={incident.scope === "key_model" ? incident.model : undefined}
-									/>
+								{!incident.closed_at && incident.state === "held" && detail?.condition_id && (
+									<ReleaseHoldButton conditionId={detail.condition_id} modelScoped={incident.scope === "key_model"} />
 								)}
 								<dl className="grid grid-cols-2 gap-4 text-sm">
 									{(

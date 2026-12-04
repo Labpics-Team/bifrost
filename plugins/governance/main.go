@@ -540,8 +540,14 @@ func (p *GovernancePlugin) LoadBalanceProvider(ctx *schemas.BifrostContext, req 
 		}
 	}
 
+	allowed := ctx.RoutingAllowedProviders(false)
 	eligible := make([]schemas.ProviderCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
+		if allowed != nil && !slices.Contains(allowed, schemas.ModelProvider(candidate.Provider)) {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo,
+				fmt.Sprintf("Provider %s excluded by the routing allowlist", candidate.Provider))
+			continue
+		}
 		// Whether a candidate can be afforded right now is the store's answer, because the store
 		// owns what pays for it. Load balancing passes the candidate and does not need to know
 		// whether a key, a team or something else is funding it.
@@ -686,7 +692,7 @@ func candidateExclusionReason(decision Decision, err error) string {
 
 // PublishRoutingAllowlist records, for downstream routing layers, which of the providers the
 // request may reach permit modelStr. It is a coarse provider gate
-// (BifrostContextKeyRoutingAllowedProviders) layered on top of the model catalog checks those
+// (BifrostContextKeyGovernanceRoutingAllowedProviders) layered on top of the model catalog checks those
 // layers already run: its purpose is to stop a later routing layer (load balancing,
 // model-catalog resolution) from selecting a provider the request may not use for this model,
 // even when governance itself couldn't pick one. An empty slice means "no provider is permitted"
@@ -707,7 +713,7 @@ func (p *GovernancePlugin) PublishRoutingAllowlist(ctx *schemas.BifrostContext, 
 		// with no grant is refused by evaluation, which is the place to say so.
 		return
 	}
-	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, modelProviders(access.GrantedProvidersForModel(modelStr)))
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, modelProviders(access.GrantedProvidersForModel(modelStr)))
 }
 
 // namedProjectNothingScoped reports whether the request named a project and ended up scoped by

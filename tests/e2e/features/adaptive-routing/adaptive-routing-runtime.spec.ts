@@ -78,7 +78,12 @@ test('real requests produce durable incidents and native request logs across res
 
   await page.request.post(`${fixtureURL}/_fixture/mode`, { data: { failure: 0 } })
   await page.goto(`${gateway}/workspace/adaptive-routing`)
-  await page.getByRole('row').filter({ hasText: 'Failure key' }).getByTestId('adaptive-routing-release').click()
+  const timeline = page.getByTestId('adaptive-routing-history')
+  await expect(timeline.getByTestId('adaptive-routing-history-incident').filter({ hasText: 'Failure key' })).toBeVisible()
+  await page.getByTestId('adaptive-routing-group').filter({ hasText: 'test-model' }).click()
+  await expect(page.getByTestId('adaptive-routing-key').filter({ hasText: 'Failure key' })).toContainText('Held')
+  await page.screenshot({ path: testInfo.outputPath('native-adaptive-dashboard.png'), fullPage: true, animations: 'disabled' })
+  await page.getByTestId('adaptive-routing-key').filter({ hasText: 'Failure key' }).getByTestId('adaptive-routing-release').click()
   await expect(page.getByText('Hold released. The next request can use this key.', { exact: true })).toBeVisible()
   // Pin these real checks so acceptance does not depend on a random traffic share.
   for (let index = 0; index < 8; index++) {

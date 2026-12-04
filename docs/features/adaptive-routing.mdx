@@ -86,12 +86,19 @@ With adaptive key selection on, errors have the strongest influence, then
 first-response latency relative to eligible peers and current load. Static key
 weights apply when adaptive key selection is off, including normal native
 session-key affinity; transient health alone does not override that mode. Both modes skip held managed
-keys; an all-held pool still sends a real request rather than manufacturing a
-gateway failure. Cancellation and caller faults do not reduce key health. Long
+keys. When every eligible key is held, one real request can check the key with
+the soonest deadline. In a mixed pool, temporarily unhealthy keys without a hold
+can receive fallback traffic before any held key is checked early. Cancellation
+and caller faults do not reduce key health. Long
 successful streams measure the first response, not the duration of generation.
 
 For an unnamed request the highest-scored provider is selected, with usable
 alternatives ordered by score. Keys within a provider are selected by weight.
+Routing evaluates the grant and key pool for the actual provider and model of
+each direction. The model catalog resolves provider-specific names for inferred
+routes. A redirect keeps a compatible explicit fallback on its own model and
+places the former primary after its alternatives. An explicit key or direct
+credential remains bound to the originating provider.
 
 A transient failure excludes a key for a short cooldown. When that wait ends,
 the key returns to Recovering with a reduced ordinary traffic share, without
@@ -109,8 +116,9 @@ alternative. One active admission lease limits priority checks; healthy fallback
 remain available.
 
 After five minutes an unreported check can be replaced. Its old physical request
-may still be running, but its late outcome cannot override the newer check;
-ordinary requests keep contributing their own outcomes.
+may still be running. Its late outcome releases only the in-flight count;
+health measurements, the hold and incident evidence belong to the newer
+check. Ordinary requests keep contributing their own outcomes.
 
 When adaptive key selection is off, a non-held recovery check reserves only the
 provider and model. Configured weights and native key affinity still choose the
@@ -209,6 +217,15 @@ check. A process lost mid-check leaves the existing durable hold unchanged.
 
 Incidents use server-side filters, ordering and cursor pagination through
 `GET /api/adaptive-routing/incidents` and `GET /api/adaptive-routing/incidents/{id}`.
+The dashboard shows an incident's actual interval, clipped to its selected time
+window. Use `overlap=true` with `from` and `to` to include incidents open during
+any part of the window. The default filter uses opening time. Cursors bind the
+mode and its filters. Current observations are grouped by provider and model.
+An active key or hold probe lease appears as a check in progress. Provider
+probes in static key mode do not identify a key before dispatch. A due hold
+without a lease remains eligible for a real check. The dashboard releases the
+specific `condition_id` it displays. The API returns 409 if that condition
+has since changed, and other holds on the same key remain in effect.
 A one-hour gap in recovery traffic is **Waiting for traffic**, not a recovery.
 Key/provider removal ends the old observation as **No longer observed**;
 `closed_at` records that end, while `resolved_at` is set only for confirmed

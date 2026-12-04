@@ -3926,6 +3926,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	s.Client.SetMCPInProcessServerFactory(openAPIFactory)
 	if c := s.Config.AdaptiveRouter; c != nil && s.Config.ModelCatalog != nil {
 		c.SetCatalog(s.Config.ModelCatalog.GetProvidersForModel, account.GetKeysForProvider, s.Client.KeySupportsModel, func(p schemas.ModelProvider) bool { return isKeylessProvider(p, s.Config) })
+		c.SetModelRefiner(s.Config.ModelCatalog.RefineModelForProvider)
 		c.SetProviderExists(func(p schemas.ModelProvider) bool { _, err := s.Config.GetProviderConfigRaw(p); return err == nil })
 		if err := c.Restore(ctx); err != nil {
 			s.Client.Shutdown()

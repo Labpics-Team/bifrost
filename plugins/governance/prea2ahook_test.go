@@ -168,7 +168,7 @@ func TestDefaultAgentPermitDoesNotRestrictLLMRouting(t *testing.T) {
 	assert.Nil(t, access)
 
 	p.PublishRoutingAllowlist(ctx, "gpt-4o")
-	assert.Nil(t, ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders))
+	assert.Nil(t, ctx.RoutingAllowedProviders(true))
 
 	requireA2AAllowed(t, p, ctx, operationReq("alpha"))
 	assert.Nil(t, ctx.Grant().Access(), "A2A-only default access must not mutate shared request access")

@@ -328,7 +328,7 @@ func setIncidentLifecycleState(i *Incident, state string, now time.Time) {
 	}
 }
 
-func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID, force bool) bool {
+func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID) bool {
 	// A lease is disposable admission state, not a durable lifecycle transition.
 	// Skip an optional check while a transition is in progress; healthy traffic
 	// never queues behind that writer. Persist the actual check with its outcome.
@@ -340,16 +340,21 @@ func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID, f
 	defer c.mu.Unlock()
 	now := c.now()
 	h := c.holdLocked(id, now)
-	if h == nil || h.ProbeUntil.After(now) || (!force && h.HoldUntil.After(now)) {
+	if h == nil || h.ProbeUntil.After(now) || h.HoldUntil.After(now) {
 		return false
 	}
+	c.admitConditionLocked(ctx, id, h, now)
+	return true
+}
+
+// The caller holds both locks and has established that no check is active.
+func (c *Controller) admitConditionLocked(ctx *schemas.BifrostContext, id routeID, h *condition, now time.Time) {
 	copy := *h
 	c.probeSequence++
 	copy.ProbeID = c.probeSequence
 	copy.ProbeUntil = now.Add(5 * time.Minute)
 	c.conditions[h.routeID] = &copy
 	c.setProbeReservationLocked(ctx, probeReservation{routeID: id, conditionID: h.ID, token: copy.ProbeID})
-	return true
 }
 
 func requestID(ctx *schemas.BifrostContext) string {
@@ -359,8 +364,17 @@ func requestID(ctx *schemas.BifrostContext) string {
 
 func (c *Controller) attemptCurrentLocked(a *attempt) bool {
 	r := a.route
-	return c.routes[r.routeID] == r && c.keyStates[routeID{Provider: r.Provider, KeyID: r.KeyID}] == a.key && a.key.epoch == a.keyEpoch && r.Epoch == a.modelEpoch && c.providerRevisions[r.Provider] == a.providerRevision &&
-		(a.probeID == 0 || a.holdID != "" || r.ProbeID == a.probeID)
+	if c.routes[r.routeID] != r || c.keyStates[routeID{Provider: r.Provider, KeyID: r.KeyID}] != a.key ||
+		a.key.epoch != a.keyEpoch || r.Epoch != a.modelEpoch || c.providerRevisions[r.Provider] != a.providerRevision {
+		return false
+	}
+	if a.probeID == 0 {
+		return true
+	}
+	if a.holdID == "" {
+		return r.ProbeID == a.probeID
+	}
+	return c.reservationCurrentLocked(probeReservation{routeID: r.routeID, conditionID: a.holdID, token: a.probeID}, c.now())
 }
 
 func (c *Controller) releaseCompletedLeaseLocked(a *attempt) {
@@ -387,6 +401,11 @@ func followAttemptTransition(t transition, a *attempt) transition {
 		}
 		a.keyEpoch = a.key.epoch
 		a.modelEpoch = a.route.Epoch
+		if a.holdID != "" {
+			// This transition consumed the held check's lease. Its subsequent
+			// diagnostics belong to the epochs just published.
+			a.probeID = 0
+		}
 	}
 	return t
 }

@@ -177,11 +177,13 @@ export default function IncidentsView() {
 		sort: parseAsStringLiteral(INCIDENT_SORTS).withDefault("newest"),
 		from: parseAsSafeString.withDefault(""),
 		to: parseAsSafeString.withDefault(""),
+		overlap: parseAsBoolean.withDefault(false),
 		live: parseAsBoolean.withDefault(true),
 		incident: parseAsSafeString.withDefault(""),
 	});
 	const config = useGetAdaptiveRoutingConfigQuery();
 	const status = useGetAdaptiveRoutingStatusQuery(undefined, { pollingInterval: filters.live ? 5000 : 0, skipPollingIfUnfocused: true });
+	const incompleteOverlap = filters.overlap && (!filters.from || !filters.to);
 	const queryFilters: AdaptiveRoutingIncidentQuery = {
 		q: filters.q || undefined,
 		provider: filters.provider || undefined,
@@ -192,6 +194,7 @@ export default function IncidentsView() {
 		sort: filters.sort,
 		from: filters.from || undefined,
 		to: filters.to || undefined,
+		overlap: filters.overlap || undefined,
 	};
 	// Native datetime inputs display the user's local time; the API receives RFC3339.
 	const localDate = (value: string) => {
@@ -291,7 +294,7 @@ export default function IncidentsView() {
 				</label>
 				{(["from", "to"] as const).map((key) => (
 					<label key={key} className="min-w-48 flex-1 space-y-1 text-xs">
-						<span className="text-muted-foreground">{t(`adaptiveRouting.filterFields.${key}`)}</span>
+						<span className="text-muted-foreground">{t(`adaptiveRouting.filterFields.${filters.overlap ? "overlap_" : ""}${key}`)}</span>
 						<Input
 							type="datetime-local"
 							value={localDate(filters[key])}
@@ -300,6 +303,18 @@ export default function IncidentsView() {
 						/>
 					</label>
 				))}
+				{filters.overlap && (
+					<div className="flex basis-full flex-wrap items-center justify-between gap-2">
+						{incompleteOverlap && (
+							<p className="text-muted-foreground text-sm" role="status">
+								{t("adaptiveRouting.overlapIncomplete")}
+							</p>
+						)}
+						<Button variant="ghost" size="sm" className="ms-auto" onClick={() => void setFilters({ overlap: false, from: "", to: "" })}>
+							{t("adaptiveRouting.clearOverlap")}
+						</Button>
+					</div>
+				)}
 			</div>
 			{status.data?.persistence && !status.data.persistence.healthy && (
 				<Alert variant="destructive">
@@ -311,12 +326,14 @@ export default function IncidentsView() {
 					<AlertDescription>{t("adaptiveRouting.historyDisabled")}</AlertDescription>
 				</Alert>
 			)}
-			<IncidentTable
-				key={JSON.stringify(queryFilters)}
-				filters={queryFilters}
-				live={filters.live}
-				onSelect={(incident) => void setFilters({ incident })}
-			/>
+			{!incompleteOverlap && (
+				<IncidentTable
+					key={JSON.stringify(queryFilters)}
+					filters={queryFilters}
+					live={filters.live}
+					onSelect={(incident) => void setFilters({ incident })}
+				/>
+			)}
 			{filters.incident && (
 				<IncidentDetail key={filters.incident} id={filters.incident} live={filters.live} close={() => void setFilters({ incident: "" })} />
 			)}

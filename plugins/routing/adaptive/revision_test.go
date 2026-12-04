@@ -473,6 +473,63 @@ func TestAdaptiveSupersededTransientProbeCannotChangeHealth(t *testing.T) {
 	}
 }
 
+func TestAdaptiveSupersededHeldProbeCannotChangeHealth(t *testing.T) {
+	for _, refusal := range []int{401, 429} {
+		for _, cancelled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("refusal=%d/current-cancelled=%t", refusal, cancelled), func(t *testing.T) {
+				c, now := providerController()
+				observe(c, "p1", "m", "a", responseError(refusal))
+				id := routeID{"p1", "m", "a"}
+				beginCheck := func(request string) schemas.ProviderAttempt {
+					t.Helper()
+					ctx := testContext()
+					ctx.SetValue(schemas.BifrostContextKeyRequestID, request)
+					key, err := c.SelectKey(ctx, testKeys, id.Provider, id.Model)
+					if err != nil || key.ID != id.KeyID {
+						t.Fatalf("due key was not selected: %s %v", key.ID, err)
+					}
+					a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: id.Provider, Model: id.Model, KeyID: id.KeyID})
+					if a == nil {
+						t.Fatal("selected check was not observed")
+					}
+					return a
+				}
+				*now = c.holdLocked(id, *now).HoldUntil.Add(time.Second)
+				old := beginCheck("old-check")
+				*now = c.holdLocked(id, *now).ProbeUntil.Add(time.Second)
+				current := beginCheck("current-check")
+				if cancelled {
+					current.End()
+				}
+				defer current.End()
+
+				before := *c.routes[id]
+				before.Inflight-- // The obsolete physical request still has to finish.
+				hold := *c.holdLocked(id, *now)
+				incident := c.incidentLocked(hold.routeID)
+				revision := c.revision
+				*now = now.Add(time.Second)
+				old.Observe(&schemas.BifrostResponse{}, nil)
+				old.End()
+				if after := *c.routes[id]; after != before {
+					t.Fatalf("superseded check changed observations: before=%+v after=%+v", before, after)
+				}
+				if h := c.holdLocked(id, *now); h == nil || *h != hold || c.revision != revision ||
+					!reflect.DeepEqual(c.incidentLocked(hold.routeID), incident) {
+					t.Fatal("superseded check changed the current hold, lease or incident")
+				}
+				if !cancelled {
+					current.Observe(&schemas.BifrostResponse{}, nil)
+					current.End()
+					if got := c.Status()[0]; got.State != "recovering" || got.Samples != before.Samples+1 {
+						t.Fatalf("current successful check did not settle: %+v", got)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestAdaptiveDelayedProbeAdmissionKeepsSelectedGeneration(t *testing.T) {
 	for _, refusal := range []int{401, 503} {
 		for _, currentStatus := range []int{0, 200, refusal} {

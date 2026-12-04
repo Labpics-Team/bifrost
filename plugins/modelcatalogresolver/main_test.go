@@ -64,6 +64,7 @@ func TestResolveProviderFromCatalog(t *testing.T) {
 		integration    string
 		azureSDK       bool
 		allowed        []schemas.ModelProvider
+		governance     []schemas.ModelProvider
 		wantSelected   schemas.ModelProvider
 		wantCandidates []schemas.ModelProvider
 		wantLog        string
@@ -138,6 +139,25 @@ func TestResolveProviderFromCatalog(t *testing.T) {
 			allowed: []schemas.ModelProvider{schemas.Gemini},
 			wantLog: "provider allowlist [gemini] excluded all of them",
 		},
+		{
+			name:           "an independent restriction intersects the governance projection",
+			model:          "shared-model",
+			allowed:        []schemas.ModelProvider{schemas.OpenAI, schemas.Azure},
+			governance:     []schemas.ModelProvider{schemas.Azure, schemas.Anthropic},
+			wantSelected:   schemas.Azure,
+			wantCandidates: []schemas.ModelProvider{schemas.Azure},
+		},
+		{
+			name:       "an empty governance projection permits no inferred provider",
+			model:      "shared-model",
+			governance: []schemas.ModelProvider{},
+		},
+		{
+			name:       "an empty independent list cannot be widened by governance",
+			model:      "shared-model",
+			allowed:    []schemas.ModelProvider{},
+			governance: []schemas.ModelProvider{schemas.Azure},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestContext()
@@ -149,6 +169,9 @@ func TestResolveProviderFromCatalog(t *testing.T) {
 			}
 			if tc.allowed != nil {
 				ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, tc.allowed)
+			}
+			if tc.governance != nil {
+				ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, tc.governance)
 			}
 			selected, candidates := ResolveProviderFromCatalog(ctx, testCatalog(), tc.model)
 			if selected != tc.wantSelected {
@@ -300,6 +323,7 @@ func TestKeySelectionBypass(t *testing.T) {
 		skip           bool
 		integration    string
 		allowed        []schemas.ModelProvider
+		governance     []schemas.ModelProvider
 		wantSelected   schemas.ModelProvider
 		wantCandidates []schemas.ModelProvider
 	}{
@@ -368,6 +392,23 @@ func TestKeySelectionBypass(t *testing.T) {
 			wantSelected:   schemas.Anthropic,
 			wantCandidates: everyCandidate,
 		},
+		{
+			name:        "the governance projection blocks a bypass allowed by the independent restriction",
+			model:       "claude-sonnet-4-6",
+			skip:        true,
+			integration: "anthropic",
+			allowed:     []schemas.ModelProvider{schemas.Anthropic},
+			governance:  []schemas.ModelProvider{schemas.Bedrock},
+		},
+		{
+			name:         "both restrictions permit a bypass",
+			model:        "claude-sonnet-4-6",
+			skip:         true,
+			integration:  "anthropic",
+			allowed:      []schemas.ModelProvider{schemas.Anthropic},
+			governance:   []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock},
+			wantSelected: schemas.Anthropic,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestContext()
@@ -379,6 +420,9 @@ func TestKeySelectionBypass(t *testing.T) {
 			}
 			if tc.allowed != nil {
 				ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, tc.allowed)
+			}
+			if tc.governance != nil {
+				ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, tc.governance)
 			}
 			selected, candidates := ResolveProviderFromCatalog(ctx, testCatalog(), tc.model)
 			if selected != tc.wantSelected {

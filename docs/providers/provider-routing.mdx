@@ -888,15 +888,15 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### Routing allowlist enforcement
 
-When a Virtual Key has `provider_configs`, the routing plugin publishes the VK's allowed-provider set to the request context (`BifrostContextKeyRoutingAllowedProviders`) after routing rules run. Two things act on it:
+When a Virtual Key has `provider_configs`, the routing plugin publishes the VK's allowed-provider projection for the routed model to the request context (`BifrostContextKeyGovernanceRoutingAllowedProviders`) after routing rules run. Two things act on it:
 
-1. **Picking a provider:** Enterprise Adaptive Routing and the model-catalog-resolver intersect their catalog candidates with the allowlist before picking a provider, and their routing-engine logs say which candidates were excluded and why. Core itself never reads the allowlist.
+1. **Picking a provider:** The model-catalog resolver applies the governance projection before picking a provider. Adaptive Routing uses the exact grant for each candidate's provider and model when available, falling back to the projection otherwise. Both apply any independent provider restriction. Core itself never reads the allowlist.
 
 2. **Refusing an attempt:** governance checks every attempt, the primary and each fallback, against the virtual key. An attempt on a provider the VK does not allow fails with `403` (`provider_blocked`, `Provider '<provider>' is not allowed for virtual key '<name>'`), and a model it does not allow with `403` (`model_blocked`). Disallowed fallbacks are not filtered out of the chain: each one is tried and refused in turn, and when every attempt fails the primary's error is returned.
 
 A user request for `model: "anthropic/claude-3"` against a VK that allows only `[openai, azure]` is therefore refused with `403` even though the user provided an explicit prefix. A bare model that no allowed provider serves leaves the provider unset, and core answers `400` ("could not auto resolve a provider for the request, please specify a provider explicitly").
 
-Custom routing plugins can set the same context key to constrain downstream routing for any reason, such as geo restrictions, A/B test cohorts or tier-based gating. It narrows which providers the routing layers after it may pick; setting it to an empty slice means they pick none. It does not refuse a provider already set on the request, so a plugin that must block a provider has to refuse the request itself.
+Custom routing plugins can set `BifrostContextKeyRoutingAllowedProviders` independently of the governance projection to constrain downstream routing for any reason, such as geo restrictions, A/B test cohorts or tier-based gating. It narrows which providers the routing layers after it may pick; setting it to an empty slice means they pick none. It does not refuse a provider already set on the request, so a plugin that must block a provider has to refuse the request itself.
 
 ---
 

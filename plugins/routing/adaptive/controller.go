@@ -50,19 +50,23 @@ type route struct {
 }
 
 type RouteStatus struct {
-	Provider     schemas.ModelProvider `json:"provider"`
-	Model        string                `json:"model"`
-	KeyID        string                `json:"key_id"`
-	KeyName      string                `json:"key_name"`
-	State        string                `json:"state"`
-	Score        float64               `json:"score"`
-	Samples      uint64                `json:"samples"`
-	ErrorRate    float64               `json:"error_rate"`
-	LatencyMS    float64               `json:"latency_ms"`
-	Inflight     int                   `json:"inflight"`
-	LastSeen     time.Time             `json:"last_seen"`
-	HoldUntil    *time.Time            `json:"hold_until,omitempty"`
-	FailureClass schemas.FailureClass  `json:"failure_class,omitempty"`
+	Provider        schemas.ModelProvider `json:"provider"`
+	Model           string                `json:"model"`
+	KeyID           string                `json:"key_id"`
+	KeyName         string                `json:"key_name"`
+	State           string                `json:"state"`
+	Score           float64               `json:"score"`
+	Samples         uint64                `json:"samples"`
+	ErrorRate       float64               `json:"error_rate"`
+	LatencyMS       float64               `json:"latency_ms"`
+	Inflight        int                   `json:"inflight"`
+	LastSeen        time.Time             `json:"last_seen"`
+	HoldUntil       *time.Time            `json:"hold_until,omitempty"`
+	FailureClass    schemas.FailureClass  `json:"failure_class,omitempty"`
+	CheckInProgress bool                  `json:"check_in_progress,omitempty"`
+	IncidentID      string                `json:"incident_id,omitempty"`
+	HoldScope       string                `json:"hold_scope,omitempty"`
+	ConditionID     string                `json:"condition_id,omitempty"`
 }
 
 // Controller keeps bounded telemetry separately from durable unresolved conditions.
@@ -95,6 +99,7 @@ type Controller struct {
 	now                func() time.Time
 	keys               func(context.Context, schemas.ModelProvider) ([]schemas.Key, error)
 	providers          func(string) []schemas.ModelProvider
+	refineModel        func(schemas.ModelProvider, string) (string, error)
 	supports           func(schemas.ModelProvider, schemas.Key, string) bool
 }
 
@@ -217,7 +222,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	}
 	c.mu.Unlock()
 	for _, id := range due {
-		if c.reserveCondition(ctx, id, false) {
+		if c.reserveCondition(ctx, id) {
 			for _, key := range keys {
 				if key.ID == id.KeyID {
 					return key, nil
@@ -257,11 +262,60 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		}
 		return c.keyWeightLocked(id, now, baseline)
 	}
+	selected := weightedKeyIndex(keys, weight)
+	if selected < 0 && adaptive {
+		// If transient failures exhaust adaptive weight, try the configured
+		// weights without including a key that the provider refused.
+		adaptive = false
+		selected = weightedKeyIndex(keys, weight)
+	}
+	if selected < 0 {
+		var earliest *condition
+		unheld := 0
+		for i, key := range keys {
+			h := c.holdLocked(routeID{provider, model, key.ID}, now)
+			if h == nil {
+				unheld++
+				if rand.IntN(unheld) == 0 {
+					selected = i
+				}
+			} else if unheld == 0 && (earliest == nil || h.HoldUntil.Before(earliest.HoldUntil)) {
+				earliest = h
+				selected = i
+			}
+		}
+		if unheld != 0 {
+			c.mu.Unlock()
+			return keys[selected], nil
+		}
+		// Hold membership and early admission use the same snapshot. Never
+		// wait for the lifecycle writer while selecting a key.
+		id := routeID{provider, model, keys[selected].ID}
+		if !earliest.ProbeUntil.After(now) && c.lifeMu.TryLock() {
+			c.admitConditionLocked(ctx, id, earliest, now)
+			c.lifeMu.Unlock()
+		}
+		c.mu.Unlock()
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, "Every eligible key is held; native fail-open sends a real attempt.")
+		return keys[selected], nil
+	}
+	key := keys[selected]
+	c.mu.Unlock()
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Selected key %s for %s/%s by %s; held keys were skipped.", key.Name, provider, model, map[bool]string{true: "observed health, relative latency and load", false: "configured weight"}[adaptive]))
+	return key, nil
+}
+
+// weightedKeyIndex excludes zero-weight keys even if a float draw rounds to
+// the end of the total. It returns -1 when no key has positive weight.
+func weightedKeyIndex(keys []schemas.Key, weight func(schemas.Key) float64) int {
 	total, maxWeight := 0.0, 0.0
 	for _, key := range keys {
 		w := weight(key)
 		total += w
 		maxWeight = max(maxWeight, w)
+	}
+	if total == 0 {
+		return -1
 	}
 	scale := 1.0
 	if math.IsInf(total, 1) {
@@ -271,48 +325,20 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			total += weight(key) * scale
 		}
 	}
-	if total == 0 {
-		if !adaptive {
-			count, selected := 0, 0
-			for i, key := range keys {
-				if c.holdLocked(routeID{provider, model, key.ID}, now) == nil {
-					count++
-					if rand.IntN(count) == 0 {
-						selected = i
-					}
-				}
-			}
-			if count > 0 {
-				c.mu.Unlock()
-				return keys[selected], nil
-			}
-		}
-		selected := 0
-		var earliest time.Time
-		for i, key := range keys {
-			if h := c.holdLocked(routeID{provider, model, key.ID}, now); h != nil && (earliest.IsZero() || h.HoldUntil.Before(earliest)) {
-				earliest = h.HoldUntil
-				selected = i
-			}
-		}
-		c.mu.Unlock()
-		c.reserveCondition(ctx, routeID{provider, model, keys[selected].ID}, true)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, "Every eligible key is unavailable; native fail-open sends a real attempt.")
-		return keys[selected], nil
-	}
 	draw := rand.Float64() * total
-	selected := len(keys) - 1
+	selected := -1
 	for i, key := range keys {
-		draw -= weight(key) * scale
+		w := weight(key) * scale
+		if w == 0 {
+			continue
+		}
+		selected = i
+		draw -= w
 		if draw < 0 {
-			selected = i
 			break
 		}
 	}
-	key := keys[selected]
-	c.mu.Unlock()
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Selected key %s for %s/%s by %s; held keys were skipped.", key.Name, provider, model, map[bool]string{true: "observed health, relative latency and load", false: "configured weight"}[adaptive]))
-	return key, nil
+	return selected
 }
 
 // BeginProviderAttempt observes actual provider calls, including retries and
@@ -615,11 +641,27 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 func (c *Controller) statusLocked(r *route, now time.Time, baseline float64) RouteStatus {
 	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now, baseline), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
 	if h := c.holdLocked(r.routeID, now); h != nil {
-		until := h.HoldUntil
-		status.HoldUntil = &until
-		status.FailureClass = h.HoldClass
+		status.applyHold(h, now)
+	} else {
+		status.CheckInProgress = r.ProbeID != 0 && r.ProbeUntil.After(now)
+		if incident := c.incidents[r.routeID]; incident != nil {
+			status.IncidentID = incident.ID
+		}
 	}
 	return status
+}
+
+func (status *RouteStatus) applyHold(h *condition, now time.Time) {
+	until := h.HoldUntil
+	status.HoldUntil = &until
+	status.FailureClass = h.HoldClass
+	status.CheckInProgress = h.ProbeID != 0 && h.ProbeUntil.After(now)
+	status.IncidentID = h.IncidentID
+	status.ConditionID = h.ID
+	status.HoldScope = "key"
+	if h.Model != "" {
+		status.HoldScope = "key_model"
+	}
 }
 
 func (c *Controller) Status() []RouteStatus {
@@ -647,8 +689,9 @@ func (c *Controller) Status() []RouteStatus {
 	}
 	for id, h := range c.conditions {
 		if !seen[id] {
-			until := h.HoldUntil
-			result = append(result, RouteStatus{Provider: id.Provider, Model: id.Model, KeyID: id.KeyID, KeyName: h.KeyName, State: "held", HoldUntil: &until, FailureClass: h.HoldClass, LastSeen: h.HeldAt})
+			status := RouteStatus{Provider: id.Provider, Model: id.Model, KeyID: id.KeyID, KeyName: h.KeyName, State: "held", LastSeen: h.HeldAt}
+			status.applyHold(h, now)
+			result = append(result, status)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {

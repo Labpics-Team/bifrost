@@ -35,7 +35,7 @@ test.beforeEach(async ({ page }) => {
     if (path === '/api/session/is-auth-enabled') return route.fulfill({ json: {
       is_auth_enabled: true, has_valid_token: true, auth_type: 'password',
     } })
-    if (path === '/api/version') return route.fulfill({ json: 'v2.5.1' })
+    if (path === '/api/version') return route.fulfill({ json: 'v2.8.0' })
     if (path === '/api/providers') return route.fulfill({ json: { providers: [] } })
     if (path === '/api/plugins') return route.fulfill({ json: { plugins: [] } })
     if (path === '/api/adaptive-routing/config') return route.fulfill({ json: initialConfig })
@@ -165,9 +165,170 @@ test('a failed settings save retains the draft and a successful retry adopts the
   await expect(page.getByTestId('adaptive-routing-settings').getByRole('alert')).toHaveCount(0)
 })
 
+test('dashboard groups live keys and opens an overlapping incident on the selected period', async ({ page }, testInfo) => {
+  const now = Date.parse('2026-12-04T14:00:00Z')
+  await page.clock.setFixedTime(now)
+  const iso = (time: number) => new Date(time).toISOString()
+  const hour = 60 * 60 * 1000
+  const calls: URLSearchParams[] = []
+  const rows = [
+    { ...heldIncident, model: 'frontier-reasoning', key_id: 'account', key_name: 'Account key',
+      state: 'held', hold_until: iso(now - 10_000), hold_scope: 'key', condition_id: 'account-condition', incident_id: heldIncident.id },
+    { ...heldIncident, model: 'frontier-reasoning', key_id: 'limited', key_name: 'Model key',
+      state: 'held', hold_until: iso(now - 10_000), hold_scope: 'key_model', check_in_progress: true },
+    { ...heldIncident, model: 'frontier-reasoning', key_id: 'previous', key_name: 'Backup key',
+      state: 'failed', failure_class: 'transient' },
+    { ...heldIncident, model: 'small', key_id: '', key_name: '', state: 'unknown', failure_class: '' },
+  ].map((row, index) => ({
+    ...row, score: 0, samples: index === 3 ? 0 : 7, error_rate: 0.5, latency_ms: 132, inflight: 0,
+  }))
+  const beforeWindow: AdaptiveRoutingIncident = {
+    ...heldIncident,
+    key_name: 'Account hold',
+    opened_at: iso(now - 48 * hour),
+    updated_at: iso(now - hour),
+    last_seen: iso(now - hour),
+    closed_at: iso(now - 3 * hour),
+    status: 'resolved',
+  }
+  await page.route('**/api/adaptive-routing/status', route => route.fulfill({
+    json: { enabled: true, routes: rows, persistence: { healthy: true } },
+  }))
+  await page.route('**/api/adaptive-routing/incidents?*', route => {
+    calls.push(new URL(route.request().url()).searchParams)
+    return route.fulfill({ json: { incidents: [beforeWindow], total: 9, next_cursor: 'next' } })
+  })
+  await page.route('**/api/adaptive-routing/incidents/held-incident?*', route => route.fulfill({
+    json: { incident: beforeWindow, events: [] },
+  }))
+  await page.goto('/workspace/adaptive-routing?live=false')
+  const overview = page.getByTestId('adaptive-routing-table')
+  const group = overview.getByTestId('adaptive-routing-group').filter({ hasText: 'frontier-reasoning' })
+  await expect(overview.getByTestId('adaptive-routing-group')).toHaveCount(2)
+  await expect(group).toContainText('2 Held')
+  await expect(group).toContainText('1 Failed')
+  await expect(overview.getByTestId('adaptive-routing-key')).toHaveCount(0)
+  await group.focus()
+  await group.press('Enter')
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Account key' })).toContainText('Eligible for a live check')
+  await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Model key' })).toContainText('Checking with live traffic')
+  await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Backup key' })).toContainText('Failed')
+  await expect(overview.getByTestId('adaptive-routing-group').filter({ hasText: 'small' })).toContainText('Unobserved')
+
+  const timeline = page.getByTestId('adaptive-routing-history')
+  const span = timeline.getByTestId('adaptive-routing-incident-span')
+  await expect(timeline.getByRole('button')).toContainText('Account hold')
+  await expect(page.getByText('1 of 9 incidents')).toBeVisible()
+  expect(calls.at(-1)?.get('overlap')).toBe('true')
+  expect(calls.at(-1)?.get('from')).toBe(iso(now - 24 * hour))
+  await expect.poll(() => span.evaluate(element => element.getBoundingClientRect().left - element.parentElement!.getBoundingClientRect().left)).toBeLessThanOrEqual(1)
+  await page.getByRole('combobox', { name: 'Time range' }).click()
+  await page.getByRole('option', { name: 'Last 6 hours', exact: true }).click()
+  await expect.poll(() => calls.at(-1)?.get('from')).toBe(iso(now - 6 * hour))
+  await expect.poll(() => span.evaluate(element => (element as HTMLElement).style.insetInlineEnd)).toBe('50%')
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.getByTestId('adaptive-routing-all-incidents')).toHaveAttribute('href', /overlap=true/)
+  const metricColumns = await overview.getByTestId('adaptive-routing-key').locator('dl').evaluateAll(elements =>
+    elements.map(element => element.getBoundingClientRect().left))
+  expect(new Set(metricColumns).size).toBe(1)
+
+  await page.screenshot({ path: testInfo.outputPath('adaptive-dashboard-desktop.png'), fullPage: true, animations: 'disabled' })
+  await timeline.getByRole('button').click()
+  const detail = page.getByTestId('adaptive-incident-detail')
+  await expect(detail).toContainText('Resolved')
+  await expect(page).toHaveURL(/incident=held-incident/)
+  await page.keyboard.press('Escape')
+  await expect(detail).toHaveCount(0)
+  await expect(timeline.getByRole('button')).toBeFocused()
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Account key' }).getByRole('button', { name: 'Incident details' }).click()
+  await expect(detail).toContainText('Resolved')
+  await page.keyboard.press('Escape')
+  await expect(detail).toHaveCount(0)
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy()
+  await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Account key' }).getByTestId('adaptive-routing-release')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('adaptive-dashboard-mobile.png'), fullPage: true, animations: 'disabled' })
+})
+
+test('live refresh keeps the focused incident and its original bounds until the next page arrives', async ({ page }) => {
+  const now = Date.parse('2026-12-04T14:00:00Z')
+  await page.clock.install({ time: now })
+  const at = (offset: number) => new Date(now + offset).toISOString()
+  const incident = { ...heldIncident, opened_at: at(-3_600_000), updated_at: at(-3_600_000), last_seen: at(-3_600_000) }
+  let initialEnd = ''
+  let nextBounds: URLSearchParams | undefined
+  let resolveNext!: () => void
+  const releaseNext = new Promise<void>((resolve) => { resolveNext = resolve })
+  await page.route('**/api/adaptive-routing/status', route => route.fulfill({ json: {
+    enabled: true, routes: [], persistence: { healthy: true },
+  } }))
+  await page.route('**/api/adaptive-routing/incidents?*', async route => {
+    const bounds = new URL(route.request().url()).searchParams
+    const end = bounds.get('to')!
+    if (!initialEnd) initialEnd = end
+    if (end !== initialEnd) {
+      nextBounds = bounds
+      await releaseNext
+    }
+    return route.fulfill({ json: { incidents: [incident], total: 1 } })
+  })
+  await page.goto('/workspace/adaptive-routing')
+  const history = page.getByTestId('adaptive-routing-history')
+  const row = history.getByTestId('adaptive-routing-history-incident')
+  const end = history.locator('time').last()
+  const viewAll = page.getByTestId('adaptive-routing-all-incidents')
+  await expect(row).toBeVisible()
+  await row.focus()
+  const initialHref = await viewAll.getAttribute('href')
+  try {
+    await page.clock.fastForward(61_000)
+    await expect.poll(() => nextBounds?.get('to')).toBeTruthy()
+    await expect(row).toBeFocused()
+    await expect(end).toHaveAttribute('datetime', initialEnd)
+    await expect(viewAll).toHaveAttribute('href', initialHref!)
+  } finally {
+    resolveNext()
+  }
+  await expect(end).toHaveAttribute('datetime', nextBounds!.get('to')!)
+  await expect(viewAll).not.toHaveAttribute('href', initialHref!)
+  await expect(row).toBeFocused()
+})
+
+test('incident list keeps the overlap date mode when a bound is cleared or edited', async ({ page }) => {
+  const calls: URLSearchParams[] = []
+  await page.route('**/api/adaptive-routing/incidents?*', route => {
+    calls.push(new URL(route.request().url()).searchParams)
+    return route.fulfill({ json: { incidents: [heldIncident], total: 1 } })
+  })
+  await page.goto('/workspace/adaptive-routing/incidents?live=false&overlap=true&from=2026-12-04T10%3A00%3A00Z&to=2026-12-04T14%3A00%3A00Z')
+  const start = page.getByLabel('Overlapping from', { exact: true })
+  const end = page.getByLabel('Overlapping to', { exact: true })
+  await expect(start).toBeVisible()
+  await expect(end).toBeVisible()
+  await expect.poll(() => calls.at(-1)?.get('overlap')).toBe('true')
+  const initialCount = calls.length
+  const fromField = await start.inputValue()
+  await start.fill('')
+  await expect(page.getByText('Choose both dates to show incidents overlapping this period.')).toBeVisible()
+  await expect(page.getByTestId('adaptive-incidents-table')).toHaveCount(0)
+  expect(calls).toHaveLength(initialCount)
+  await start.fill(fromField)
+  await expect(page.getByTestId('adaptive-incidents-table')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Clear period' })).toBeVisible()
+  await page.getByRole('button', { name: 'Clear period' }).click()
+  await expect(page.getByLabel('Opened from', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('Opened to', { exact: true })).toBeVisible()
+  await expect.poll(() => calls.at(-1)?.get('overlap')).toBeNull()
+  expect(calls.at(-1)?.get('from')).toBeNull()
+  expect(calls.at(-1)?.get('to')).toBeNull()
+})
+
 test('route refresh clamps a removed page and a later polling failure retains the observed rows', async ({ page }) => {
   const routes = Array.from({ length: 26 }, (_, index) => ({
-    provider: 'openai', key_id: `key-${index}`, key_name: `Route ${index}`, model: 'test-model',
+    provider: 'openai', key_id: `key-${index}`, key_name: `Key ${index}`, model: `Route ${index}`,
     state: 'healthy', score: 100, samples: 1, error_rate: 0, latency_ms: 40, inflight: 0,
     last_seen: '2026-11-21T10:00:00Z',
   }))
@@ -247,7 +408,7 @@ test('cached event pages cannot restore older incident metadata after recovery',
     const cursor = new URL(route.request().url()).searchParams.get('cursor') ?? ''
     requestedCursors.push(cursor)
     return route.fulfill({ json: {
-      incident: cursor ? recovered : held,
+      incident: cursor ? recovered : held, condition_id: cursor ? undefined : 'cached-active-condition',
       events: [{ id: cursor || 'first', kind: 'provider_note', timestamp: held.opened_at, message: cursor ? 'Second event page' : 'First event page' }],
       next_cursor: cursor ? undefined : 'page-two',
     } })
@@ -301,20 +462,22 @@ test('release respects whole-key and model-scoped holds', async ({ page, dashboa
   const writes: unknown[] = []
   const common = { state: 'held', score: 0, samples: 1, error_rate: 1, latency_ms: 40, inflight: 0, last_seen: new Date().toISOString() }
   await page.route('**/api/adaptive-routing/status', (route) => route.fulfill({ json: { enabled: true, routes: [
-    { ...common, provider: 'openai', key_id: 'account-key', key_name: 'Account key', model: 'a', failure_class: 'credential' },
-    { ...common, provider: 'openai', key_id: 'limited-key', key_name: 'Model key', model: 'b', failure_class: 'model_access' },
+    { ...common, provider: 'openai', key_id: 'account-key', key_name: 'Account key', model: 'a', failure_class: 'credential', hold_scope: 'key', condition_id: 'active-whole-key-condition' },
+    { ...common, provider: 'openai', key_id: 'limited-key', key_name: 'Model key', model: 'b', failure_class: 'model_access', hold_scope: 'key_model', condition_id: 'active-model-condition' },
   ] } }))
   await page.route('**/api/adaptive-routing/conditions/clear', (route) => {
     writes.push(route.request().postDataJSON())
     return route.fulfill({ json: {} })
   })
   await page.goto('/workspace/adaptive-routing')
-  await page.getByRole('row').filter({ hasText: 'Account key' }).getByTestId('adaptive-routing-release').click()
+  await page.getByTestId('adaptive-routing-group').filter({ hasText: /OpenAI\s*a/ }).click()
+  await page.getByTestId('adaptive-routing-key').filter({ hasText: 'Account key' }).getByTestId('adaptive-routing-release').click()
   await dashboardPage.waitForSuccessToast('Hold released. The next request can use this key.')
-  await page.getByRole('row').filter({ hasText: 'Model key' }).getByTestId('adaptive-routing-release').click()
+  await page.getByTestId('adaptive-routing-group').filter({ hasText: /OpenAI\s*b/ }).click()
+  await page.getByTestId('adaptive-routing-key').filter({ hasText: 'Model key' }).getByTestId('adaptive-routing-release').click()
   await expect.poll(() => writes.length).toBe(2)
   expect(writes).toEqual([
-    { provider: 'openai', key_id: 'account-key' },
-    { provider: 'openai', key_id: 'limited-key', model: 'b' },
+    { condition_id: 'active-whole-key-condition' },
+    { condition_id: 'active-model-condition' },
   ])
 })

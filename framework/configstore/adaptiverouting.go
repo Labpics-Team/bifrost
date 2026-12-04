@@ -32,6 +32,7 @@ type IncidentQuery struct {
 	Provider, Model, KeyID, Status, Scope, Search, Sort, Cursor string
 	From, To                                                    time.Time
 	Limit                                                       int
+	Overlap                                                     bool `json:",omitempty"` // Match the incident lifetime against the complete window.
 }
 
 type IncidentPage struct {
@@ -290,6 +291,9 @@ func normalizeIncidentQuery(q IncidentQuery) (IncidentQuery, error) {
 	default:
 		return q, ErrInvalidIncidentQuery
 	}
+	if q.Overlap && (q.From.IsZero() || q.To.IsZero()) {
+		return q, ErrInvalidIncidentQuery
+	}
 	if !q.From.IsZero() && !q.To.IsZero() && q.From.After(q.To) {
 		return q, ErrInvalidIncidentQuery
 	}
@@ -311,7 +315,9 @@ func incidentFilters(db *gorm.DB, q IncidentQuery) *gorm.DB {
 			db = db.Where(f[0]+" = ?", f[1])
 		}
 	}
-	if !q.From.IsZero() {
+	if q.Overlap {
+		db = db.Where("(closed_ns IS NULL OR closed_ns >= ?)", q.From.UnixNano())
+	} else if !q.From.IsZero() {
 		db = db.Where("opened_ns >= ?", q.From.UnixNano())
 	}
 	if !q.To.IsZero() {
