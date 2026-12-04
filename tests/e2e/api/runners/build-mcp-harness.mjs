@@ -8703,6 +8703,48 @@ const INF82 = folder("INF-82 A root-level union reaches /mcp clients and models 
   deleteClient("INF-82", "inf-82-alpha"),
 ]);
 
+// ================================================================ closed and open MCP argument objects
+
+const ARGUMENT_OBJECT = { type: "object", properties: { server: { type: "string" } }, required: ["server"] };
+const ARGUMENT_SCHEMAS = [
+  { name: "closed", inputSchema: { ...ARGUMENT_OBJECT, additionalProperties: false } },
+  { name: "open", inputSchema: { ...ARGUMENT_OBJECT, additionalProperties: true } },
+  { name: "map", inputSchema: { ...ARGUMENT_OBJECT, additionalProperties: { type: "integer" } } },
+  { name: "unspecified", inputSchema: ARGUMENT_OBJECT },
+  { name: "invalid", inputSchema: { ...ARGUMENT_OBJECT, additionalProperties: 42 } },
+];
+const argumentSchemasStayIntact = (definitions, schemaField) => A.custom("root additionalProperties is preserved and the malformed tool is skipped", [
+  ...definitions,
+  "var byName = {};",
+  `defs.forEach(function (tool) { byName[tool.name] = tool.${schemaField}; });`,
+  `pm.expect(byName['schema-closed'], JSON.stringify(byName)).to.deep.include(${lit(ARGUMENT_SCHEMAS[0].inputSchema)});`,
+  "pm.expect(byName['schema-open']).to.have.property('additionalProperties', true);",
+  "pm.expect(byName['schema-map']).to.have.deep.property('additionalProperties', { type: 'integer' });",
+  "pm.expect(byName['schema-unspecified']).to.be.an('object').and.not.have.property('additionalProperties');",
+  "pm.expect(byName).to.not.have.property('schema-invalid');",
+]);
+const INF83 = folder("INF-83 Root additionalProperties reaches native MCP and model requests", `Setup: schema serves a closed argument object, an explicitly open object, a schema for extra properties, an unspecified policy and an invalid value; ${LLM_TEXT}.`, [
+  ...serveTools("INF-83", "schema", ARGUMENT_SCHEMAS, "the argument schema variations"),
+  createClient("INF-83", httpClient("inf-83-schema", "schema", "schema", { tools_to_execute: ["*"] }), "setup: register the schema client"),
+  getClient("INF-83", "inf-83-schema", "the source stays healthy with only valid tools", [
+    clientState("healthy"), toolNamesAre(["closed", "map", "open", "unspecified"]),
+  ]),
+  list("INF-83", "/mcp lists the valid schemas", "/mcp", [], [
+    A.status(200), argumentSchemasStayIntact(["var defs = pm.response.json().result.tools;"], "inputSchema"),
+  ]),
+  llmScript("INF-83", "inf83-chat", TEXT_OK),
+  infChat("INF-83", "Chat Completions declares the valid MCP tools", "inf83-chat", [A.status(200)]),
+  llmCaptured("INF-83", "Chat Completions forwards the argument schemas", "inf83-chat", [
+    reqCount(1), argumentSchemasStayIntact([REQS, "var defs = reqs[0].json.tools.map(function (tool) { return tool.function; });"], "parameters"),
+  ]),
+  llmScript("INF-83", "inf83-responses", TEXT_OK),
+  infResponses("INF-83", "Responses declares the valid MCP tools", "inf83-responses", [A.status(200)]),
+  llmCaptured("INF-83", "Responses forwards the argument schemas", "inf83-responses", [
+    reqCount(1), argumentSchemasStayIntact([REQS, "var defs = reqs[0].json.tools;"], "parameters"),
+  ]),
+  deleteClient("INF-83", "inf-83-schema"),
+]);
+
 // ================================================================ client metadata documents
 
 // Bifrost signs in with its client metadata document only from a public HTTPS address. These tests point
@@ -14164,7 +14206,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),

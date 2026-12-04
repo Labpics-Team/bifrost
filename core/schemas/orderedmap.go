@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -116,6 +118,71 @@ func (om *OrderedMap) Len() int {
 		return 0
 	}
 	return len(om.keys)
+}
+
+// normalizeSchemaNumbers converts an owned decoded JSON value without
+// changing its maps or rounding numbers that need their original lexeme.
+func normalizeSchemaNumbers(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if f, exact := schemaFloat64(v.String()); exact {
+			return f
+		}
+	case map[string]any:
+		for k, member := range v {
+			v[k] = normalizeSchemaNumbers(member)
+		}
+	case []any:
+		for i, member := range v {
+			v[i] = normalizeSchemaNumbers(member)
+		}
+	}
+	return value
+}
+
+// schemaFloat64 preserves the numeric type used by typed provider adapters
+// whenever converting to float64 would emit the same decimal value.
+func schemaFloat64(raw string) (float64, bool) {
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, false
+	}
+	var scratch [32]byte
+	roundTrip := string(strconv.AppendFloat(scratch[:0], f, 'g', -1, 64))
+	if roundTrip == raw {
+		return f, true
+	}
+	digits, exponent, valid := normalizedDecimal(raw)
+	roundedDigits, roundedExponent, _ := normalizedDecimal(roundTrip)
+	return f, valid && digits == roundedDigits && exponent == roundedExponent
+}
+
+func normalizedDecimal(raw string) (digits string, exponent int, valid bool) {
+	if i := strings.IndexAny(raw, "eE"); i >= 0 {
+		value, err := strconv.ParseInt(raw[i+1:], 10, 32)
+		if err != nil {
+			return "", 0, false
+		}
+		exponent, raw = int(value), raw[:i]
+	}
+	signed := strings.HasPrefix(raw, "-")
+	if signed {
+		raw = raw[1:]
+	}
+	if i := strings.IndexByte(raw, '.'); i >= 0 {
+		exponent -= len(raw) - i - 1
+		raw = raw[:i] + raw[i+1:]
+	}
+	raw = strings.TrimLeft(raw, "0")
+	if raw == "" {
+		return "", 0, true
+	}
+	digits = strings.TrimRight(raw, "0")
+	exponent += len(raw) - len(digits)
+	if signed {
+		digits = "-" + digits
+	}
+	return digits, exponent, true
 }
 
 // Keys returns the keys in insertion order. The returned slice is a copy.
@@ -370,6 +437,7 @@ func (om *OrderedMap) UnmarshalJSON(data []byte) error {
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 
 	// Read opening brace
 	t, err := dec.Token()
@@ -736,11 +804,12 @@ func decodeOrderedValue(dec *json.Decoder) (interface{}, error) {
 	case nil:
 		return nil, nil
 	case json.Number:
-		f, err := v.Float64()
-		if err != nil {
-			return v.String(), nil
+		// Keep existing float64 values when they can be emitted exactly as
+		// received. Retain the number token if float64 would change its value.
+		if f, exact := schemaFloat64(v.String()); exact {
+			return f, nil
 		}
-		return f, nil
+		return v, nil
 	default:
 		return v, nil
 	}

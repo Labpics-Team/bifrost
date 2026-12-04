@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -19,7 +21,15 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func requireMCPTool(t testing.TB, tool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
+	t.Helper()
+	converted, err := convertMCPToolToBifrostSchema(tool, logger)
+	require.NoError(t, err)
+	return converted
+}
 
 // TestConvertMCPToolToBifrostSchema_EmptyParameters tests that tools with no parameters
 // get an empty properties map instead of nil, which is required by some providers like OpenAI
@@ -36,7 +46,7 @@ func TestConvertMCPToolToBifrostSchema_EmptyParameters(t *testing.T) {
 	}
 
 	// Convert the tool
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 
 	// Verify the function was created
 	if bifrostTool.Function == nil {
@@ -85,7 +95,7 @@ func TestConvertMCPToolToBifrostSchema_WithAnnotations(t *testing.T) {
 		},
 	}
 
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 
 	// Annotations must be on ChatTool, not buried in Function
 	require.NotNil(t, bifrostTool.Annotations, "Annotations should be set on ChatTool")
@@ -120,7 +130,7 @@ func TestConvertMCPToolToBifrostSchema_NilAnnotationsWhenAllZero(t *testing.T) {
 		Annotations: mcp.ToolAnnotation{}, // All zero values — Title empty, all hints nil
 	}
 
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 
 	assert.Nil(t, bifrostTool.Annotations,
 		"Annotations should be nil when all MCP annotation fields are zero")
@@ -149,7 +159,7 @@ func TestConvertMCPToolToBifrostSchema_WithParameters(t *testing.T) {
 	}
 
 	// Convert the tool
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 
 	// Verify the function was created
 	if bifrostTool.Function == nil {
@@ -209,7 +219,7 @@ func TestConvertMCPToolToBifrostSchema_PreservesDefs(t *testing.T) {
 		},
 	}
 
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 	require.NotNil(t, bifrostTool.Function)
 	require.NotNil(t, bifrostTool.Function.Parameters)
 	require.NotNil(t, bifrostTool.Function.Parameters.Defs, "$defs must be preserved on conversion")
@@ -240,7 +250,7 @@ func TestConvertMCPToolToBifrostSchema_PreservesRootComposition(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(`{"name": "fetch_report", "description": "Fetch a report.",
 				"inputSchema": {"type": "object", "`+keyword+`": `+fetchReportBranches+`}}`), &mcpTool))
 
-			params := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters
+			params := requireMCPTool(t, &mcpTool, defaultLogger).Function.Parameters
 			require.NotNil(t, params)
 
 			data, err := json.Marshal(params)
@@ -257,7 +267,7 @@ func TestConvertMCPToolToBifrostSchema_PreservesRootComposition(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"name": "rec", "inputSchema": {"type": "object",
 			"allOf": [true, {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}],
 			"oneOf": [false, {"type": "object"}]}}`), &mcpTool))
-		data, err := json.Marshal(convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters)
+		data, err := json.Marshal(requireMCPTool(t, &mcpTool, defaultLogger).Function.Parameters)
 		require.NoError(t, err)
 		var got map[string]any
 		require.NoError(t, json.Unmarshal(data, &got))
@@ -272,7 +282,7 @@ func TestConvertMCPToolToBifrostSchema_PreservesRootComposition(t *testing.T) {
 		var mcpTool mcp.Tool
 		require.NoError(t, json.Unmarshal([]byte(`{"name": "tagged", "inputSchema": {"type": "object", "oneOf": [
 			{"allOf": [{"type": "object", "properties": {"tags": {"type": "array"}}}]}]}}`), &mcpTool))
-		data, err := json.Marshal(convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters)
+		data, err := json.Marshal(requireMCPTool(t, &mcpTool, defaultLogger).Function.Parameters)
 		require.NoError(t, err)
 		assert.Contains(t, string(data), `"tags":{"items":{},"type":"array"}`)
 	})
@@ -280,10 +290,192 @@ func TestConvertMCPToolToBifrostSchema_PreservesRootComposition(t *testing.T) {
 	t.Run("a malformed composition is skipped", func(t *testing.T) {
 		var mcpTool mcp.Tool
 		require.NoError(t, json.Unmarshal([]byte(`{"name": "odd", "inputSchema": {"type": "object", "oneOf": "not-a-list"}}`), &mcpTool))
-		params := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters
-		require.NotNil(t, params)
-		assert.Empty(t, params.OneOf)
+		tool, err := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger)
+		require.ErrorContains(t, err, "root oneOf")
+		assert.Nil(t, tool.Function)
 	})
+}
+
+func TestConvertMCPToolToBifrostSchema_RetainsRootKeywords(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		additional string
+	}{
+		{"absent", ""},
+		{"false", `,"additionalProperties":false`},
+		{"true", `,"additionalProperties":true`},
+		{"schema", `,"additionalProperties":{"type":"string","maxLength":12}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mcpTool mcp.Tool
+			input := `{"type":"object","properties":{"server":{"type":"string"}},"required":["server"]` + tc.additional + `}`
+			require.NoError(t, json.Unmarshal([]byte(`{"name":"describe","inputSchema":`+input+`}`), &mcpTool))
+			converted := requireMCPTool(t, &mcpTool, defaultLogger)
+			encoded, err := schemas.Marshal(converted.Function.Parameters)
+			require.NoError(t, err)
+			assert.JSONEq(t, input, string(encoded))
+		})
+	}
+
+	t.Run("valid shapes beyond typed provider fields", func(t *testing.T) {
+		input := `{"type":"object","properties":{},"enum":[{"mode":"one"}],"items":true,"default":null}`
+		var mcpTool mcp.Tool
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"choose_mode","inputSchema":`+input+`}`), &mcpTool))
+		converted := requireMCPTool(t, &mcpTool, defaultLogger)
+		stored, err := schemas.Marshal(converted)
+		require.NoError(t, err)
+		var restored schemas.ChatTool
+		require.NoError(t, schemas.Unmarshal(stored, &restored))
+		params := schemas.DeepCopyToolFunctionParameters(restored.Function.Parameters).Normalized()
+		encoded, err := schemas.Marshal(params)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(encoded))
+	})
+
+	t.Run("opaque items do not hide a typed enum", func(t *testing.T) {
+		var params schemas.ToolFunctionParameters
+		require.NoError(t, schemas.Unmarshal([]byte(`{"type":"object","items":true,"enum":["a","b"]}`), &params))
+		assert.Equal(t, []string{"a", "b"}, params.Enum)
+	})
+
+	for _, enum := range []string{`[null]`, `[]`} {
+		t.Run("enum "+enum, func(t *testing.T) {
+			var params schemas.ToolFunctionParameters
+			input := `{"type":"object","properties":{},"enum":` + enum + `}`
+			require.NoError(t, schemas.Unmarshal([]byte(input), &params))
+			wire, err := schemas.Marshal(params)
+			require.NoError(t, err)
+			assert.JSONEq(t, input, string(wire))
+		})
+	}
+
+	t.Run("ambiguous enum is rejected", func(t *testing.T) {
+		var params schemas.ToolFunctionParameters
+		input := `{"type":"object","enum":["a"],"enum":[null]}`
+		require.ErrorContains(t, schemas.Unmarshal([]byte(input), &params), "more than one enum")
+	})
+
+	t.Run("union without root properties", func(t *testing.T) {
+		var mcpTool mcp.Tool
+		input := `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","anyOf":[{"required":["query"]}],"unevaluatedProperties":false,"dependentRequired":{"site":["query"]}}`
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"search","inputSchema":`+input+`}`), &mcpTool))
+		converted := requireMCPTool(t, &mcpTool, defaultLogger)
+		stored, err := schemas.Marshal(converted)
+		require.NoError(t, err)
+		var restored schemas.ChatTool
+		require.NoError(t, schemas.Unmarshal(stored, &restored))
+		encoded, err := schemas.Marshal(restored.Function.Parameters)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(encoded))
+	})
+}
+
+func TestMCPDiscoveryKeepsExactSchemaConstraints(t *testing.T) {
+	const input = `{"type":"object","const":{"id":9007199254740993},"default":{"id":9007199254740993},"minimum":9007199254740993,"additionalProperties":{"type":"array"},"properties":{"id":{"const":9007199254740993},"small":{"maximum":1e-3},"scaled":{"maximum":1000000},"decimal":{"maximum":1.0},"modern":{"$ref":"#/$defs/ID"},"legacy":{"$ref":"#/definitions/ID"}},"$defs":{"ID":{"type":"integer"}},"definitions":{"ID":{"type":"string"}}}`
+	srv := server.NewMCPServer("schemas", "1", server.WithToolCapabilities(true), server.WithPaginationLimit(1))
+	srv.AddTool(mcp.NewToolWithRawSchema("lookup", "", []byte(input)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	srv.AddTool(mcp.NewToolWithRawSchema("invalid", "", []byte(`{"type":"object","additionalProperties":null}`)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			t.Error("discovery must not call a tool")
+			return nil, nil
+		},
+	)
+	srv.AddTool(mcp.NewToolWithRawSchema("more", "", []byte(`{"type":"object","const":{"id":9007199254740995}}`)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		},
+	)
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, defaultLogger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "schemas", Name: "schemas", AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(httpServer.URL), ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, m.AddClient(ctx, config))
+	tools := m.GetToolsForClient(ctx, "schemas")
+	require.Contains(t, tools, "schemas-lookup")
+	tool := tools["schemas-lookup"]
+	require.NotNil(t, tool.Function)
+	data, err := schemas.Marshal(tool)
+	require.NoError(t, err)
+	var restored schemas.ChatTool
+	require.NoError(t, schemas.Unmarshal(data, &restored))
+	wire, err := schemas.Marshal(restored.Function.Parameters)
+	require.NoError(t, err)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "const.id").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "default.id").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "minimum").Raw)
+	assert.Equal(t, "{}", gjson.GetBytes(wire, "additionalProperties.items").Raw)
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(wire, "properties.id.const").Raw)
+	for _, key := range []string{"small", "scaled", "decimal"} {
+		property, _ := restored.Function.Parameters.Properties.Get(key)
+		nested := property.(*schemas.OrderedMap)
+		number, _ := nested.Get("maximum")
+		assert.IsType(t, float64(0), number, "typed provider projection for %s", key)
+	}
+	assert.Contains(t, string(wire), `"$defs":{"ID":{"type":"integer"}}`)
+	assert.Contains(t, string(wire), `"definitions":{"ID":{"type":"string"}}`)
+	assert.Contains(t, string(wire), `"$ref":"#/definitions/ID"`)
+	_, malformedAdvertised := tools["schemas-invalid"]
+	assert.False(t, malformedAdvertised)
+	more, err := schemas.Marshal(tools["schemas-more"])
+	require.NoError(t, err)
+	assert.Equal(t, "9007199254740995", gjson.GetBytes(more, "function.parameters.const.id").Raw)
+	assert.Equal(t, json.Number("9007199254740993"), restored.Function.Parameters.Default.(map[string]any)["id"])
+	var fractional schemas.ToolFunctionParameters
+	require.Error(t, schemas.Unmarshal([]byte(`{"type":"object","minItems":1.5}`), &fractional))
+}
+
+func TestMCPDiscoverySkipsAmbiguousListEntries(t *testing.T) {
+	base := server.NewStreamableHTTPServer(server.NewMCPServer("schemas", "1", server.WithToolCapabilities(true)))
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if gjson.GetBytes(body, "method").String() == string(mcp.MethodToolsList) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"valid","inputSchema":{"type":"object"}},{"name":"missing"},{"name":"repeated","inputSchema":{"type":"object","additionalProperties":false}},{"name":"repeated","inputSchema":{"type":"object","additionalProperties":true}}]}}`, gjson.GetBytes(body, "id").Raw)
+				return
+			}
+			req.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		base.ServeHTTP(w, req)
+	}))
+	t.Cleanup(httpServer.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, defaultLogger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	tr, err := m.newVerifyTransport(&schemas.MCPClientConfig{ConnectionType: schemas.MCPConnectionTypeHTTP}, httpServer.URL, nil)
+	require.NoError(t, err)
+	conn := client.NewClient(tr)
+	require.NoError(t, conn.Start(ctx))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = initializeClient(ctx, conn, mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+		ClientInfo:      mcp.Implementation{Name: "test", Version: "1"},
+	}}, "")
+	require.NoError(t, err)
+	result, err := retrieveExternalToolsDetailed(ctx, conn, "upstream", defaultLogger)
+	require.NoError(t, err)
+	require.Equal(t, 4, result.rawCount)
+	require.Len(t, result.tools, 1)
+	require.Contains(t, result.tools, "upstream-valid")
+	var names []string
+	for _, skipped := range result.skipped {
+		names = append(names, skipped.OriginalName)
+		assert.Equal(t, "missing schema or duplicate tool name", skipped.Reason)
+	}
+	assert.ElementsMatch(t, []string{"missing", "repeated", "repeated"}, names)
 }
 
 // TestCanAutoExecuteTool covers the allow-list check that is now the sole enforcement
@@ -1359,13 +1551,13 @@ func TestConvertMCPToolToBifrostSchema_MissingDescription(t *testing.T) {
 		InputSchema: mcp.ToolInputSchema{Type: "object"},
 	}
 
-	bifrostTool := convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool := requireMCPTool(t, mcpTool, defaultLogger)
 
 	require.NotNil(t, bifrostTool.Function)
 	assert.Nil(t, bifrostTool.Function.Description, "missing MCP description must not become an empty string")
 
 	mcpTool.Description = "Search the web"
-	bifrostTool = convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
+	bifrostTool = requireMCPTool(t, mcpTool, defaultLogger)
 	require.NotNil(t, bifrostTool.Function.Description)
 	assert.Equal(t, "Search the web", *bifrostTool.Function.Description)
 }
@@ -1433,7 +1625,7 @@ func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	assert.True(t, *nestedMeta.HasParamHeaders)
 	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"filter", "tenant"}, Header: "Tenant"}}, nestedMeta.ParamHeaderBindings)
 
-	converted := convertMCPToolToBifrostSchema(&top, defaultLogger)
+	converted := requireMCPTool(t, &top, defaultLogger)
 	require.NotNil(t, converted.MCP)
 	require.NotNil(t, converted.MCP.HasParamHeaders)
 	assert.True(t, *converted.MCP.HasParamHeaders)
@@ -1809,7 +2001,7 @@ func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
 			},
 		},
 	}
-	chatTool := convertMCPToolToBifrostSchema(&rawTool, defaultLogger)
+	chatTool := requireMCPTool(t, &rawTool, defaultLogger)
 	require.NotNil(t, chatTool.MCP)
 	require.True(t, *chatTool.MCP.HasParamHeaders)
 	require.Len(t, chatTool.MCP.ParamHeaderBindings, 4)
