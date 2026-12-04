@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -429,6 +430,52 @@ func TestMCPDiscoveryKeepsExactSchemaConstraints(t *testing.T) {
 	assert.Equal(t, json.Number("9007199254740993"), restored.Function.Parameters.Default.(map[string]any)["id"])
 	var fractional schemas.ToolFunctionParameters
 	require.Error(t, schemas.Unmarshal([]byte(`{"type":"object","minItems":1.5}`), &fractional))
+}
+
+func TestMCPDiscoverySkipsAmbiguousListEntries(t *testing.T) {
+	base := server.NewStreamableHTTPServer(server.NewMCPServer("schemas", "1", server.WithToolCapabilities(true)))
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if gjson.GetBytes(body, "method").String() == string(mcp.MethodToolsList) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"valid","inputSchema":{"type":"object"}},{"name":"missing"},{"name":"repeated","inputSchema":{"type":"object","additionalProperties":false}},{"name":"repeated","inputSchema":{"type":"object","additionalProperties":true}}]}}`, gjson.GetBytes(body, "id").Raw)
+				return
+			}
+			req.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		base.ServeHTTP(w, req)
+	}))
+	t.Cleanup(httpServer.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, defaultLogger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	tr, err := m.newVerifyTransport(&schemas.MCPClientConfig{ConnectionType: schemas.MCPConnectionTypeHTTP}, httpServer.URL, nil)
+	require.NoError(t, err)
+	conn := client.NewClient(tr)
+	require.NoError(t, conn.Start(ctx))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = initializeClient(ctx, conn, mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+		ClientInfo:      mcp.Implementation{Name: "test", Version: "1"},
+	}}, "")
+	require.NoError(t, err)
+	result, err := retrieveExternalToolsDetailed(ctx, conn, "upstream", defaultLogger)
+	require.NoError(t, err)
+	require.Equal(t, 4, result.rawCount)
+	require.Len(t, result.tools, 1)
+	require.Contains(t, result.tools, "upstream-valid")
+	var names []string
+	for _, skipped := range result.skipped {
+		names = append(names, skipped.OriginalName)
+		assert.Equal(t, "missing schema or duplicate tool name", skipped.Reason)
+	}
+	assert.ElementsMatch(t, []string{"missing", "repeated", "repeated"}, names)
 }
 
 // TestCanAutoExecuteTool covers the allow-list check that is now the sole enforcement

@@ -295,7 +295,8 @@
       "TestStreamingMCPDeclarationOwnership",
       "TestCheckToolExecutionPermitted_RechecksUnattendedApproval",
       "TestConvertMCPToolToBifrostSchema_RetainsRootKeywords",
-      "TestMCPDiscoveryKeepsExactSchemaConstraints"
+      "TestMCPDiscoveryKeepsExactSchemaConstraints",
+      "TestMCPDiscoverySkipsAmbiguousListEntries"
     ]
   }
 }
