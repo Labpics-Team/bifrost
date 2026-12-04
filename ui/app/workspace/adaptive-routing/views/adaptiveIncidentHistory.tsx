@@ -172,12 +172,12 @@ export function AdaptiveIncidentHistory({
 					{t("adaptiveRouting.historyTitle")}
 				</h2>
 				<Select value={range} onValueChange={(value) => setRange(value as HistoryRange)}>
-					<SelectTrigger className="h-8 w-auto" aria-label={t("adaptiveRouting.historyRange")}>
+					<SelectTrigger data-testid="adaptive-history-range" className="h-8 w-auto" aria-label={t("adaptiveRouting.historyRange")}>
 						<SelectValue />
 					</SelectTrigger>
 					<SelectContent>
 						{historyRanges.map((range) => (
-							<SelectItem value={range} key={range}>
+							<SelectItem value={range} key={range} data-testid={`adaptive-history-range-${range}`}>
 								{t(`adaptiveRouting.historyRanges.${range}`)}
 							</SelectItem>
 						))}

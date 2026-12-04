@@ -54,8 +54,9 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
 				excluded = d.denied || (d.known && d.score == 0)
 			} else {
-				_, _, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
-				excluded = !permitted
+				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
+				hasNoSelectableKey := restricted && len(keys) == 0 && (a.keyless == nil || !a.keyless(route.Provider))
+				excluded = !permitted || hasNoSelectableKey
 			}
 		}
 		if excluded {

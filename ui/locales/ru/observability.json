@@ -61,7 +61,7 @@
 			"7d": "Последние 7 дней"
 		},
 		"historyEmpty": "За этот период инцидентов нет.",
-		"historyCount": "{{shown}} из {{total}} инцидентов",
+		"historyCount": "Показано {{shown}} из {{total}}",
 		"historyOpen": "Инцидент продолжается",
 		"observedKeyCount": "Наблюдаемые ключи ({{formatted}})",
 		"keyless": "Без ключа API",
