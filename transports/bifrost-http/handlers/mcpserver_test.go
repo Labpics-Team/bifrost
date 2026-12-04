@@ -35,75 +35,6 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-func TestConvertToolFunctionParametersToMCPInputSchemaPreservesDefs(t *testing.T) {
-	params := &schemas.ToolFunctionParameters{
-		Type: "object",
-		Properties: schemas.NewOrderedMapFromPairs(
-			schemas.KV("preferences", map[string]any{"$ref": "#/$defs/Preferences"}),
-		),
-		Required: []string{"preferences"},
-		Defs: schemas.NewOrderedMapFromPairs(
-			schemas.KV("Preferences", map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"startHour": map[string]any{"type": "string"},
-				},
-			}),
-		),
-	}
-
-	inputSchema := convertToolFunctionParametersToMCPInputSchema(params)
-
-	require.Contains(t, inputSchema.Defs, "Preferences")
-	data, err := json.Marshal(inputSchema)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), `"$defs"`)
-	assert.Contains(t, string(data), `"$ref":"#/$defs/Preferences"`)
-}
-
-func TestConvertToolFunctionParametersToMCPInputSchemaPreservesLegacyDefinitionsAsDefs(t *testing.T) {
-	params := &schemas.ToolFunctionParameters{
-		Type: "object",
-		Properties: schemas.NewOrderedMapFromPairs(
-			schemas.KV("preferences", map[string]any{"$ref": "#/$defs/Preferences"}),
-		),
-		Definitions: schemas.NewOrderedMapFromPairs(
-			schemas.KV("Preferences", map[string]any{"type": "object"}),
-		),
-	}
-
-	inputSchema := convertToolFunctionParametersToMCPInputSchema(params)
-
-	require.Contains(t, inputSchema.Defs, "Preferences")
-	data, err := json.Marshal(inputSchema)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), `"$defs"`)
-}
-
-// A tool whose arguments are a root-level union must be re-listed on /mcp as its server declared
-// it, or clients connected through Bifrost see a tool with no parameters.
-func TestConvertToolFunctionParametersToMCPInputSchemaPreservesRootComposition(t *testing.T) {
-	const branches = `[
-		{"type":"object","properties":{"kind":{"type":"string","const":"sales"},"region":{"type":"string"}},"required":["kind"]},
-		{"type":"object","properties":{"kind":{"type":"string","const":"inventory"},"warehouse":{"type":"string"}},"required":["kind"]}
-	]`
-	var want []any
-	require.NoError(t, json.Unmarshal([]byte(branches), &want))
-
-	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
-		t.Run(keyword, func(t *testing.T) {
-			var params schemas.ToolFunctionParameters
-			require.NoError(t, schemas.Unmarshal([]byte(`{"type":"object","properties":{},"`+keyword+`":`+branches+`}`), &params))
-
-			data, err := json.Marshal(convertToolFunctionParametersToMCPInputSchema(&params))
-			require.NoError(t, err)
-			var got map[string]any
-			require.NoError(t, json.Unmarshal(data, &got))
-			assert.Equal(t, want, got[keyword], "the %s branches must be re-listed unchanged", keyword)
-		})
-	}
-}
-
 // Forwarding upstream MCP `instructions` on the gateway's own initialize response.
 
 // fakeInstructionsToolManager reports a fixed aggregate and records the context it was asked
@@ -402,20 +333,142 @@ func (e *echoToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.Ch
 }
 
 // startGateway serves h's routes on a loopback listener and returns its base URL.
-func startGateway(t testing.TB, h *MCPServerHandler) string {
+func startGateway(t testing.TB, h *MCPServerHandler, middlewares ...schemas.BifrostHTTPMiddleware) string {
 	t.Helper()
 	// A short heartbeat lets an abandoned stream end quickly, so Shutdown never waits out 15s.
 	previous := sseHeartbeatInterval
 	sseHeartbeatInterval = 20 * time.Millisecond
 	t.Cleanup(func() { sseHeartbeatInterval = previous })
 	r := router.New()
-	h.RegisterRoutes(r)
+	h.RegisterRoutes(r, middlewares...)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := &fasthttp.Server{Handler: r.Handler}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	return "http://" + ln.Addr().String()
+}
+
+type schemaListToolManager struct {
+	fakeInstructionsToolManager
+	tools []schemas.ChatTool
+}
+
+func (m *schemaListToolManager) GetAvailableMCPTools(context.Context) []schemas.ChatTool {
+	return m.tools
+}
+
+func TestMCPGateway_ListsCompleteArgumentSchema(t *testing.T) {
+	cases := []struct{ name, args string }{
+		{"schema-nil", ""},
+		{"schema-absent", `{"type":"object","properties":{"query":{"type":"string"}}}`},
+		{"schema-closed", `{"type":"object","properties":{"query":{"type":"string","x-mcp-header":"Query"}},"additionalProperties":false}`},
+		{"schema-open", `{"type":"object","additionalProperties":true}`},
+		{"schema-dictionary", `{"type":"object","additionalProperties":{"type":"integer"}}`},
+		{"schema-union", `{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"$ref":"#/$defs/Search"}],"$defs":{"Search":{"type":"object","required":["query"],"properties":{"query":{"type":"string"}}}},"unevaluatedProperties":false}`},
+		{"schema-legacy", `{"type":"object","properties":{"query":{"$ref":"#/definitions/Query"}},"definitions":{"Query":{"type":"string"}}}`},
+	}
+	const branches = `[
+		{"type":"object","properties":{"kind":{"const":"sales"},"region":{"type":"string"}},"required":["kind"]},
+		{"type":"object","properties":{"kind":{"const":"inventory"},"warehouse":{"type":"string"}},"required":["kind"]}
+	]`
+	for _, keyword := range []string{"oneOf", "allOf"} {
+		cases = append(cases, struct{ name, args string }{"schema-" + keyword, `{"type":"object","` + keyword + `":` + branches + `}`})
+	}
+	tm := &schemaListToolManager{}
+	for _, tc := range cases {
+		var params *schemas.ToolFunctionParameters
+		if tc.args != "" {
+			params = &schemas.ToolFunctionParameters{}
+			require.NoError(t, schemas.Unmarshal([]byte(tc.args), params))
+		}
+		tm.tools = append(tm.tools, schemas.ChatTool{
+			Type:     schemas.ChatToolTypeFunction,
+			Function: &schemas.ChatToolFunction{Name: tc.name, Parameters: params},
+		})
+	}
+	tm.tools = append(tm.tools, schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:       "schema-unserializable",
+			Parameters: &schemas.ToolFunctionParameters{Type: "object", Default: make(chan struct{})},
+		},
+	})
+
+	tm.tools = append(tm.tools, schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:       "schema-non-object",
+			Parameters: &schemas.ToolFunctionParameters{Type: "array"},
+		},
+	})
+
+	tm.tools = append(tm.tools, schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "schema-integer",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.NewOrderedMapFromPairs(schemas.KV("id", map[string]any{
+					"type": "integer", "const": int64(9007199254740993),
+				})),
+			},
+		},
+	})
+	h, err := NewMCPServerHandler(context.Background(), &lib.Config{ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil, nil)
+	require.NoError(t, err)
+	registered := h.server().GetTool("schema-closed")
+	require.NotNil(t, registered)
+	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"query"}, Header: "Query"}}, mcp.ExtractParamHeaderBindings(&registered.Tool))
+
+	listed := listGatewayToolSchemas(t, startGateway(t, h)+"/mcp", "")
+	assert.Equal(t, "9007199254740993", listed["schema-integer"].Get("properties.id.const").Raw)
+
+	assert.NotContains(t, listed, "schema-unserializable", "one broken schema must not advertise an unconstrained tool")
+	assert.NotContains(t, listed, "schema-non-object", "native input schemas describe JSON objects")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := listed[tc.name]
+			require.True(t, got.IsObject(), "%s schema missing or invalid: %s", tc.name, got.Raw)
+			if tc.args == "" {
+				assert.JSONEq(t, `{"type":"object","properties":{},"required":[]}`, got.Raw)
+				return
+			}
+			fields := got.Map()
+			for key, expected := range gjson.Parse(tc.args).Map() {
+				if actual, ok := fields[key]; assert.True(t, ok, "%s: %s", key, got.Raw) {
+					assert.JSONEq(t, expected.Raw, actual.Raw, key)
+				}
+			}
+			if !gjson.Get(tc.args, "additionalProperties").Exists() {
+				assert.False(t, got.Get("additionalProperties").Exists(), got.Raw)
+			}
+		})
+	}
+}
+
+func listGatewayToolSchemas(t *testing.T, url, caller string) map[string]gjson.Result {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("MCP-Protocol-Version", mcp.ProtocolVersion20250618)
+	if caller != "" {
+		req.Header.Set("X-Test-Caller", caller)
+	}
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(data))
+	require.False(t, gjson.GetBytes(data, "error").Exists(), string(data))
+	listed := make(map[string]gjson.Result)
+	for _, tool := range gjson.GetBytes(data, "result.tools").Array() {
+		listed[tool.Get("name").String()] = tool.Get("inputSchema")
+	}
+
+	return listed
 }
 
 func newGatewayHandler(t testing.TB) *MCPServerHandler {
@@ -1652,8 +1705,9 @@ func (p *perCallerToolManager) GetAvailableMCPTools(ctx context.Context) []schem
 			Name:        name,
 			Description: schemas.Ptr(description),
 			Parameters: &schemas.ToolFunctionParameters{
-				Type:       "object",
-				Properties: schemas.NewOrderedMapFromPairs(schemas.KV(callerOf(ctx)+"_query", map[string]any{"type": "string"})),
+				Type:                 "object",
+				Properties:           schemas.NewOrderedMapFromPairs(schemas.KV(callerOf(ctx)+"_query", map[string]any{"type": "string"})),
+				AdditionalProperties: &schemas.AdditionalPropertiesStruct{AdditionalPropertiesBool: schemas.Ptr(callerOf(ctx) == "bob")},
 			},
 		}}
 		if outputSchema {
@@ -1896,11 +1950,39 @@ func TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools(t *testing.T) {
 	assert.Contains(t, bob["notes-search"].InputSchema.Properties, "bob_query")
 
 	assert.Equal(t, []string{"gw-echo", "notes-connect"}, toolNamesOf(listedTools(t, h, callerContext("carol"))), "a caller with no discovery is offered connect")
+	t.Run("http", func(t *testing.T) {
+		stampCaller := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+			return func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue(schemas.BifrostContextKeyUserID, string(ctx.Request.Header.Peek("X-Test-Caller")))
+				next(ctx)
+			}
+		}
+		url := startGateway(t, h, stampCaller) + "/mcp"
+		alice := listGatewayToolSchemas(t, url, "alice")["notes-search"]
+		bob := listGatewayToolSchemas(t, url, "bob")["notes-search"]
+		require.True(t, alice.Get("properties.alice_query").Exists(), alice.Raw)
+		require.True(t, bob.Get("properties.bob_query").Exists(), bob.Raw)
+		assert.Equal(t, "false", alice.Get("additionalProperties").Raw)
+		assert.Equal(t, "true", bob.Get("additionalProperties").Raw)
+	})
+
 	assert.Equal(t, []string{"gw-echo"}, toolNamesOf(listedTools(t, h, callerContext(""))), "a request naming no caller sees no per-caller tool")
 
 	narrowed := callerContext("alice")
 	narrowed.SetValue(schemas.MCPContextKeyIncludeTools, []string{"gw-echo"})
 	assert.Equal(t, []string{"gw-echo"}, toolNamesOf(listedTools(t, h, narrowed)), "a narrowed request stays narrowed")
+}
+
+func BenchmarkMCPGateway_PerCallerToolsList(b *testing.B) {
+	h, _, _ := newPerCallerGatewayHandler(b)
+	ctx := callerContext("alice")
+	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := json.Marshal(h.server().HandleMessage(ctx, request)); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // A per-caller tool runs as the caller who calls it, its result shaped by that caller's own tool.

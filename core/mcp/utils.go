@@ -1593,8 +1593,12 @@ func retrieveExternalToolsDetailed(ctx context.Context, client *client.Client, c
 			continue
 		}
 
-		// Convert MCP tool schema to Bifrost format
-		bifrostTool := convertMCPToolToBifrostSchema(&mcpTool, logger)
+		bifrostTool, err := convertMCPToolToBifrostSchema(&mcpTool, logger)
+		if err != nil {
+			logger.Warn("%s Skipping MCP tool %q: %v", MCPLogPrefix, mcpTool.Name, err)
+			skipped = append(skipped, schemas.SkippedMCPTool{OriginalName: mcpTool.Name, Reason: err.Error()})
+			continue
+		}
 		// Prefix tool name with client name to make it permanent (using '-' as separator)
 		// Keep the original tool name (don't sanitize) so we can call the MCP server correctly
 		prefixedToolName := fmt.Sprintf("%s-%s", clientName, mcpTool.Name)
@@ -1755,37 +1759,20 @@ func shouldSkipToolForRequest(ctx context.Context, clientName, toolName string) 
 }
 
 // convertMCPToolToBifrostSchema converts an MCP tool definition to Bifrost format.
-func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
-	var properties *schemas.OrderedMap
-	if len(mcpTool.InputSchema.Properties) > 0 {
-		// Fix array schemas on the source map before copying to OrderedMap
-		FixArraySchemas(mcpTool.InputSchema.Properties, logger)
-
-		// mcp-go decodes properties into a Go map, so the server's key order is
-		// already lost here. Sort the keys: ranging over the map would give a
-		// different order on each tools/list sync, which changes the tool JSON
-		// sent to providers (breaking prompt caching) and the tools hash.
-		properties = schemas.OrderedMapFromMap(mcpTool.InputSchema.Properties)
-	} else {
-		// For tools with no parameters, initialize an empty properties map
-		// This is required by some providers (e.g., OpenAI) which expect
-		// object schemas to always have a properties field, even if empty
-		properties = schemas.NewOrderedMap()
+func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) (schemas.ChatTool, error) {
+	input := mcpTool.InputSchema
+	if len(mcpTool.RawInputSchema) != 0 {
+		input = mcp.ToolInputSchema{}
+		if err := json.Unmarshal(mcpTool.RawInputSchema, &input); err != nil {
+			return schemas.ChatTool{}, fmt.Errorf("decode MCP input schema: %w", err)
+		}
 	}
-
-	// Preserve JSON Schema definitions ($defs). The MCP SDK already folds legacy
-	// "definitions" into Defs on unmarshal, so we only need to handle Defs here.
-	// Without this, any $ref pointing at #/$defs/... rides along inside Properties
-	// while the definitions it targets are dropped, leaving a dangling $ref that
-	// providers reject (e.g. Vertex Gemini returns INVALID_ARGUMENT).
-	var defs *schemas.OrderedMap
-	if len(mcpTool.InputSchema.Defs) > 0 {
-		// Normalize array schemas inside each definition, mirroring the fix applied
-		// to Properties above.
-		FixArraySchemas(mcpTool.InputSchema.Defs, logger)
-
-		// Sorted for the same reason as properties above.
-		defs = schemas.OrderedMapFromMap(mcpTool.InputSchema.Defs)
+	if input.Type != "object" {
+		return schemas.ChatTool{}, fmt.Errorf("MCP input schema must have type object")
+	}
+	params, err := mcpToolParameters(input, logger)
+	if err != nil {
+		return schemas.ChatTool{}, err
 	}
 
 	// Preserve MCP tool annotations if any are set.
@@ -1819,34 +1806,80 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		Function: &schemas.ChatToolFunction{
 			Name:        mcpTool.Name,
 			Description: description,
-			Parameters: &schemas.ToolFunctionParameters{
-				Type:       mcpTool.InputSchema.Type,
-				Properties: properties,
-				Required:   mcpTool.InputSchema.Required,
-				Defs:       defs,
-				OneOf:      rootComposition(mcpTool.InputSchema, "oneOf", logger),
-				AnyOf:      rootComposition(mcpTool.InputSchema, "anyOf", logger),
-				AllOf:      rootComposition(mcpTool.InputSchema, "allOf", logger),
-			},
+			Parameters:  params,
 		},
 		Annotations: annotations,
 		MCP:         toolMetadata(mcpTool),
+	}, nil
+}
+
+func mcpToolParameters(input mcp.ToolInputSchema, logger schemas.Logger) (*schemas.ToolFunctionParameters, error) {
+	params := &schemas.ToolFunctionParameters{}
+	compositions := []struct {
+		name     string
+		branches *[]schemas.OrderedMap
+	}{
+		{"oneOf", &params.OneOf}, {"anyOf", &params.AnyOf}, {"allOf", &params.AllOf},
 	}
+	if len(input.AdditionalFields) != 0 || input.AdditionalProperties != nil {
+		// The SDK separates additionalProperties and places other schema keywords
+		// in AdditionalFields. The native composition parser still owns unions.
+		keywords := maps.Clone(input.AdditionalFields)
+		if keywords == nil {
+			keywords = make(map[string]any, 1)
+		}
+		for _, composition := range compositions {
+			delete(keywords, composition.name)
+		}
+		if input.AdditionalProperties != nil {
+			keywords["additionalProperties"] = input.AdditionalProperties
+		}
+		if len(keywords) > 0 {
+			data, err := schemas.MarshalSorted(keywords)
+			if err != nil {
+				return nil, fmt.Errorf("encode MCP schema keywords: %w", err)
+			}
+			if err := schemas.Unmarshal(data, params); err != nil {
+				return nil, fmt.Errorf("decode MCP schema keywords: %w", err)
+			}
+		}
+	}
+
+	params.Type = input.Type
+	params.Required = input.Required
+	// Keep the native repair and canonical property/definition order across discovery refreshes.
+	FixArraySchemas(input.Properties, logger)
+	params.Properties = schemas.OrderedMapFromMap(input.Properties)
+	if params.Properties == nil {
+		params.Properties = schemas.NewOrderedMap()
+	}
+	if len(input.Defs) > 0 {
+		FixArraySchemas(input.Defs, logger)
+		params.Defs = schemas.OrderedMapFromMap(input.Defs)
+	}
+	for _, composition := range compositions {
+		branches, err := rootComposition(input, composition.name, logger)
+		if err != nil {
+			return nil, err
+		}
+		*composition.branches = branches
+	}
+	return params, nil
 }
 
 // rootComposition returns the root-level oneOf, anyOf or allOf of an MCP input schema, which mcp-go
 // keeps in AdditionalFields. A tagged union declares its arguments this way, so dropping it would
 // leave the tool with no parameters. Boolean members become their object forms (true as {}, false
-// as {"not": {}}), since the branches are objects; a value that is not a list of schemas is skipped.
-func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) []schemas.OrderedMap {
+// as {"not": {}}), since the branches are objects. Rejecting a malformed
+// composition avoids advertising the tool after dropping its constraints.
+func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) ([]schemas.OrderedMap, error) {
 	value, ok := schema.AdditionalFields[keyword]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	items, ok := value.([]any)
-	if !ok {
-		logger.Debug("%s Ignoring root %s that is not an array", MCPLogPrefix, keyword)
-		return nil
+	if !ok || len(items) == 0 {
+		return nil, fmt.Errorf("root %s must be a non-empty array of schemas", keyword)
 	}
 	branches := make([]schemas.OrderedMap, 0, len(items))
 	for _, item := range items {
@@ -1861,13 +1894,12 @@ func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.
 			branch = member
 			fixBranchArraySchemas(branch, logger)
 		default:
-			logger.Debug("%s Ignoring root %s with a member that is not a schema", MCPLogPrefix, keyword)
-			return nil
+			return nil, fmt.Errorf("root %s member must be a schema", keyword)
 		}
 		// Keys sorted for the same reason as properties: a stable tool JSON and tools hash.
 		branches = append(branches, *schemas.OrderedMapFromMap(branch))
 	}
-	return branches
+	return branches, nil
 }
 
 // fixBranchArraySchemas repairs array schemas in a composition branch's properties and in the
