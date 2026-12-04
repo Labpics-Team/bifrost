@@ -155,11 +155,9 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 // schemas.OpenAI when Azure is in the candidate list — the openai-format converters no
 // longer apply this default inline.
 //
-// When BifrostContextKeyRoutingAllowedProviders is set on ctx by an earlier plugin (e.g.,
-// governance VK config), the candidate list is intersected with the allowlist before
-// selection — emitting routing-engine logs visible to callers when the allowlist prunes
-// candidates. Side effect: routing-engine logs are written to ctx when allowlist filtering
-// is applied (nil ctx skips logging).
+// Earlier plugins can constrain provider selection independently of governance's
+// projection for the routed model. The resolver applies both restrictions and
+// records any exclusions in the routing trail.
 //
 // A key-selection-bypass request (BifrostContextKeySkipKeySelection) that the catalog leaves
 // unresolved is pinned to the integration's canonical provider, with no candidates. A zero-key
@@ -204,7 +202,7 @@ func keySelectionBypassProvider(ctx *schemas.BifrostContext) schemas.ModelProvid
 	if provider == "" {
 		return ""
 	}
-	if allowed, ok := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider); ok && !slices.Contains(allowed, provider) {
+	if allowed := ctx.RoutingAllowedProviders(true); allowed != nil && !slices.Contains(allowed, provider) {
 		return ""
 	}
 	return provider
@@ -239,22 +237,14 @@ func resolveFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.Model
 
 	var integrationType string
 	var isAzureUser bool
-	var allowed []schemas.ModelProvider
-	allowlistSet := false
 	if ctx != nil {
 		integrationType, _ = ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
 		isAzureUser, _ = ctx.Value(schemas.BifrostContextKeyIsAzureUserAgent).(bool)
-		allowed, allowlistSet = ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
 	}
 
-	// Respect the routing-allowlist set by an earlier plugin (e.g., governance VK config):
-	// intersect catalog candidates with the allowlist so the resolver does not pick a provider
-	// the VK disallows when no earlier routing plugin set req.Provider. Core does not check the
-	// allowlist; governance's PreLLMHook refuses a disallowed provider on every routed LLM
-	// attempt, so pruning here is what keeps the pick valid. Emit observability logs for both the
-	// partial-prune and all-pruned cases, so the pruning is visible in routing engine logs when it
-	// fires.
-	if allowlistSet {
+	// The catalog may choose only from the intersection. An explicit direction
+	// and each fallback still go through governance's attempt-level checks.
+	if allowed := ctx.RoutingAllowedProviders(true); allowed != nil {
 		preFilterCount := len(providers)
 		preFilterStrs := make([]string, preFilterCount)
 		for i, prov := range providers {

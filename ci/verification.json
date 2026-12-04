@@ -86,6 +86,8 @@
       "TestOIDCGoto",
       "TestOIDCSettings",
       "TestPasswordLoginUsesCurrentAuthPolicy",
+      "TestAdaptiveIncidentAPIReadsDurableLifecycle",
+      "TestAdaptiveReleaseRejectsAmbiguousCondition",
       "TestMCPGateway_ListsCompleteArgumentSchema",
       "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools"
     ],
@@ -169,7 +171,8 @@
       "TestRateLimitFeedbackResolver",
       "TestRateLimitFeedbackRefusal",
       "TestRateLimitFeedbackAdmission",
-      "TestRateLimitFeedbackFutureAnchor"
+      "TestRateLimitFeedbackFutureAnchor",
+      "TestLoadBalanceProvider_RespectsPublishedRoutingConstraint"
     ],
     "github.com/maximhq/bifrost/plugins/routing": [
       "TestRoutingModelsLiveDeclaration",
@@ -206,6 +209,7 @@
       "TestAdaptiveStoreConcurrentMutationHasOneWinner",
       "TestAdaptiveStoreRecoversCommittedLifecycleAfterCrash",
       "TestAdaptiveStoreQueriesAndRetention",
+      "TestAdaptiveStoreIncidentWindowUsesLifetime",
       "TestAdaptiveStoreRejectsBrokenIncidentLinks",
       "TestAdaptiveStoreClosureWithoutRecovery",
       "TestAdaptiveNativeConfigDurability"
@@ -271,6 +275,7 @@
       "TestAdaptiveManualReleaseFencesOldCompletion",
       "TestAdaptiveDurableIncidentLifecycle",
       "TestAdaptiveFailedReleaseKeepsCommittedHold",
+      "TestAdaptiveReleaseConditionKeepsOtherHolds",
       "TestAdaptiveSQLiteWaitDoesNotBlockHealthyTraffic",
       "TestAdaptiveDueKeyCheckDoesNotBlockHealthyTraffic",
       "TestAdaptiveDueProviderCheckDoesNotBlockHealthyTraffic",
@@ -289,7 +294,20 @@
       "TestAdaptiveProviderDueCheckIsReservedAcrossRequests",
       "TestAdaptiveProviderRecoversFromTransientFailureOnRealTraffic",
       "TestAdaptivePruningFollowsNativeNamedProviderSettings",
-      "TestAdaptiveKeylessProviderUsesObservedHealth"
+      "TestAdaptiveKeylessProviderUsesObservedHealth",
+      "TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool",
+      "TestAdaptiveStatusDistinguishesDueFromActiveCheck",
+      "TestAdaptiveSupersededHeldProbeCannotChangeHealth",
+      "TestAdaptiveRedirectUsesAllowedFallbackOnItsOwnModel",
+      "TestAdaptiveDirectionHealthOnlyUsesGrantedKeys",
+      "TestAdaptiveRedirectKeepsFormerDirectionLast",
+      "TestAdaptiveGeneratedDirectionUsesCatalogModelForHealthAndDispatch",
+      "TestAdaptiveGeneratedDirectionUsesExactAccessOverCoarseAllowlist",
+      "TestAdaptiveNativeAffinityDoesNotPromoteADeniedFallback",
+      "TestAdaptiveDeniedNamedProviderDoesNotGainAnInferredFallback",
+      "TestAdaptiveRoutingDoesNotIgnoreAnIndependentProviderRestriction",
+      "TestAdaptiveNativeAffinityDoesNotPromoteARoutingRestrictedFallback",
+      "TestAdaptiveNativeAffinitySkipsAnEmptyKeyGrant"
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",

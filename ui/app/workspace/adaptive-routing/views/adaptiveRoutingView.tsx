@@ -1,11 +1,10 @@
 import PageTitle, { PageTagBadge, type PageTagTone } from "@/components/pageTitle";
-import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { type ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { useLocale } from "@/lib/i18n/useLocale";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
@@ -13,253 +12,317 @@ import { useGetAdaptiveRoutingStatusQuery } from "@/lib/store/apis/adaptiveRouti
 import { type AdaptiveRouteStatus, ROUTE_STATES, type RouteState } from "@/lib/types/adaptiveRouting";
 import { withBasePath } from "@/lib/utils/basePath";
 import { Link } from "@tanstack/react-router";
-import { type ColumnDef, flexRender, getCoreRowModel, getPaginationRowModel, useReactTable } from "@tanstack/react-table";
-import { Activity, ChevronLeft, ChevronRight, FileText, RefreshCw, Settings2 } from "lucide-react";
-import { createSerializer, parseAsBoolean, parseAsInteger, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { useEffect, useMemo } from "react";
+import { Activity, ChevronDown, ChevronLeft, ChevronRight, FileText, PanelRightOpen, RefreshCw, Settings2 } from "lucide-react";
+import { createSerializer, parseAsBoolean, parseAsStringLiteral, useQueryStates } from "nuqs";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { RoutingQueryState } from "./routingQueryState";
-import { ReleaseHoldButton } from "./releaseHoldButton";
+import { AdaptiveIncidentHistory, historyRanges } from "./adaptiveIncidentHistory";
+import { IncidentDetail } from "./incidentDetail";
 import { IncidentCause } from "./incidentDisplay";
+import { ReleaseHoldButton } from "./releaseHoldButton";
+import { RoutingQueryState } from "./routingQueryState";
 
 const stateTones: Record<RouteState, PageTagTone> = {
 	unknown: "neutral",
 	healthy: "success",
 	degraded: "warning",
-	held: "danger",
+	held: "warning",
 	failed: "danger",
 	recovering: "info",
 };
-const serializeLogs = createSerializer({
+const groupStates = ["failed", "held", "recovering", "degraded", "healthy", "unknown"] as const satisfies readonly RouteState[];
+const livePageSize = 25;
+const emptyRoutes: AdaptiveRouteStatus[] = [];
+const encodeLogFilters = createSerializer({
 	providers: parseAsSafeArrayOf,
 	models: parseAsSafeArrayOf,
 	selected_key_ids: parseAsSafeArrayOf,
-	start_time: parseAsInteger,
-	end_time: parseAsInteger,
-	period: parseAsString,
 });
-const emptyRoutes: AdaptiveRouteStatus[] = [];
-type RouteRow = AdaptiveRouteStatus;
 
-function logsHref(row?: RouteRow) {
+function logsHref(row: AdaptiveRouteStatus) {
 	return withBasePath(
-		serializeLogs(
-			"/workspace/logs",
-			row
-				? {
-						providers: [row.provider],
-						models: row.model ? [row.model] : [],
-						selected_key_ids: row.key_id ? [row.key_id] : [],
-					}
-				: {},
-		),
+		encodeLogFilters("/workspace/logs", {
+			providers: [row.provider],
+			models: row.model ? [row.model] : [],
+			selected_key_ids: row.key_id ? [row.key_id] : [],
+		}),
 	);
 }
 
-function RouteActions({ row }: { row: RouteRow }) {
+function RouteKey({ row, now, openIncident }: { row: AdaptiveRouteStatus; now: number; openIncident: (id: string) => void }) {
 	const { t } = useTranslation("observability");
-	const keyWide = !row.model || row.failure_class === "credential" || row.failure_class === "quota";
+	const locale = useLocale();
+	const observed = row.samples > 0;
+	const label = row.key_name || row.key_id || t("adaptiveRouting.keyless");
+	const dueAt = row.hold_until ? Date.parse(row.hold_until) : NaN;
+	const isHeld = row.state === "held";
+	const status = row.check_in_progress
+		? t("adaptiveRouting.checking")
+		: row.state === "unknown"
+			? t("adaptiveRouting.unobserved")
+			: t(`adaptiveRouting.states.${row.state}`);
+	const hold =
+		!isHeld || row.check_in_progress || !Number.isFinite(dueAt)
+			? undefined
+			: dueAt <= now
+				? t("adaptiveRouting.checkEligible")
+				: t("adaptiveRouting.checkAfter", { time: new Date(dueAt).toLocaleString(locale) });
+	const number = (value: number, maximumFractionDigits = 0) => value.toLocaleString(locale, { maximumFractionDigits });
+	const missing = t("labels.nA");
+	const metrics = [
+		["score", observed ? number(row.score, 1) : missing],
+		["errorRate", observed ? row.error_rate.toLocaleString(locale, { style: "percent", maximumFractionDigits: 1 }) : missing],
+		["firstResponse", observed && row.latency_ms > 0 ? t("adaptiveRouting.milliseconds", { value: number(row.latency_ms) }) : missing],
+		["inflight", number(row.inflight)],
+		["samples", number(row.samples)],
+		["lastSeen", row.last_seen && !row.last_seen.startsWith("0001-") ? new Date(row.last_seen).toLocaleString(locale) : missing],
+	] as const;
+
 	return (
-		<div className="flex justify-end gap-2">
-			{row.state === "held" && <ReleaseHoldButton provider={row.provider} keyId={row.key_id} model={keyWide ? undefined : row.model} />}
-			<Button asChild variant="ghost">
-				<a href={logsHref(row)} aria-label={t("adaptiveRouting.viewLogs")} title={t("adaptiveRouting.viewLogs")}>
-					<FileText className="size-4" />
-				</a>
-			</Button>
-		</div>
+		<li
+			className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 py-2 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,2.4fr)_11rem] lg:items-center"
+			data-testid="adaptive-routing-key"
+		>
+			<div className="min-w-0">
+				<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+					<span className="truncate text-sm font-medium" title={row.key_id || undefined}>
+						{label}
+					</span>
+					<PageTagBadge tag={{ label: status, tone: row.check_in_progress ? "info" : stateTones[row.state] }} />
+				</div>
+				{(row.failure_class || hold) && (
+					<div className="text-muted-foreground mt-1 flex flex-wrap gap-x-2 text-xs">
+						{row.failure_class && (
+							<span>
+								<IncidentCause cause={row.failure_class} />
+							</span>
+						)}
+						{hold && <span>{hold}</span>}
+					</div>
+				)}
+			</div>
+			<div className="col-start-2 row-start-1 flex items-center justify-end gap-0.5 lg:col-start-3">
+				{isHeld && row.condition_id && <ReleaseHoldButton conditionId={row.condition_id} modelScoped={row.hold_scope === "key_model"} />}
+				{row.incident_id && (
+					<Button
+						type="button"
+						variant="ghost"
+						size="icon"
+						className="size-8"
+						aria-label={t("adaptiveRouting.incidentDetails")}
+						title={t("adaptiveRouting.incidentDetails")}
+						onClick={() => openIncident(row.incident_id!)}
+					>
+						<PanelRightOpen className="size-4" />
+					</Button>
+				)}
+				<Button asChild variant="ghost" size="icon" className="size-8">
+					<a href={logsHref(row)} aria-label={t("adaptiveRouting.viewLogs")} title={t("adaptiveRouting.viewLogs")}>
+						<FileText className="size-4" />
+					</a>
+				</Button>
+			</div>
+			<dl className="col-span-2 grid grid-cols-3 gap-x-3 gap-y-2 text-xs lg:col-span-1 lg:col-start-2 lg:row-start-1 lg:grid-cols-[repeat(5,minmax(0,1fr))_minmax(0,1.65fr)]">
+				{metrics.map(([id, value]) => (
+					<div key={id} className="min-w-0">
+						<dt className="text-muted-foreground leading-snug">{t(`adaptiveRouting.${id}`)}</dt>
+						<dd className="mt-0.5 font-medium break-words tabular-nums">{value}</dd>
+					</div>
+				))}
+			</dl>
+		</li>
+	);
+}
+
+function RouteGroup({
+	rows,
+	expanded,
+	now,
+	toggle,
+	openIncident,
+}: {
+	rows: AdaptiveRouteStatus[];
+	expanded: boolean;
+	now: number;
+	toggle: () => void;
+	openIncident: (id: string) => void;
+}) {
+	const { t } = useTranslation("observability");
+	const locale = useLocale();
+	const region = useId();
+	const first = rows[0];
+	const states = new Map<RouteState, number>();
+	for (const row of rows) states.set(row.state, (states.get(row.state) ?? 0) + 1);
+	const keyed = rows.filter((row) => row.key_id).length;
+	return (
+		<li>
+			<button
+				type="button"
+				aria-expanded={expanded}
+				aria-controls={region}
+				onClick={toggle}
+				data-testid="adaptive-routing-group"
+				className="hover:bg-muted/35 focus-visible:ring-ring grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1 p-3 text-left focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center"
+			>
+				{expanded ? (
+					<ChevronDown className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
+				) : (
+					<ChevronRight className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
+				)}
+				<span className="grid min-w-0 gap-y-0.5 text-sm sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-2">
+					<span className="flex min-w-0 items-center gap-1.5 font-medium" title={first.provider}>
+						<RenderProviderIcon provider={first.provider as ProviderIconType} size="xs" className="size-4 shrink-0" />
+						<span className="truncate">{getProviderLabel(first.provider)}</span>
+					</span>
+					<span className="text-muted-foreground truncate" title={first.model || undefined}>
+						{first.model || t("labels.allModels")}
+					</span>
+				</span>
+				<span className="col-start-2 flex flex-wrap items-center gap-1.5 sm:col-start-3 sm:justify-end">
+					{keyed > 0 && (
+						<span className="text-muted-foreground me-1 text-xs">
+							{t("adaptiveRouting.observedKeyCount", { formatted: keyed.toLocaleString(locale) })}
+						</span>
+					)}
+					{groupStates.flatMap((state) => {
+						const count = states.get(state);
+						return count
+							? [
+									<PageTagBadge
+										key={state}
+										tag={{
+											label: `${count.toLocaleString(locale)} ${state === "unknown" ? t("adaptiveRouting.unobserved") : t(`adaptiveRouting.states.${state}`)}`,
+											tone: stateTones[state],
+										}}
+									/>,
+								]
+							: [];
+					})}
+				</span>
+			</button>
+			<ul id={region} hidden={!expanded} className="bg-muted/20 divide-y border-t px-3 ps-6 sm:ps-9">
+				{expanded && rows.map((row) => <RouteKey key={row.key_id} row={row} now={now} openIncident={openIncident} />)}
+			</ul>
+		</li>
 	);
 }
 
 export default function AdaptiveRoutingView() {
 	const { t } = useTranslation("observability");
 	const { t: shell } = useTranslation("shell");
-	const { t: common } = useTranslation("common");
 	const locale = useLocale();
 	const [filters, setFilters] = useQueryStates({
 		q: parseAsSafeString.withDefault(""),
 		provider: parseAsSafeString.withDefault(""),
 		state: parseAsStringLiteral(["all", ...ROUTE_STATES]).withDefault("all"),
 		live: parseAsBoolean.withDefault(true),
+		range: parseAsStringLiteral(historyRanges).withDefault("24h"),
+		incident: parseAsSafeString.withDefault(""),
 	});
+	const [loadedAt] = useState(Date.now);
+	const [historyAnchor, setHistoryAnchor] = useState(loadedAt);
+	const [routePage, setRoutePage] = useState(0);
+	const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+	const [incidentTrigger, setIncidentTrigger] = useState<HTMLElement | null>(null);
 	const status = useGetAdaptiveRoutingStatusQuery(undefined, {
 		pollingInterval: filters.live ? 5000 : 0,
 		skipPollingIfUnfocused: true,
 	});
-	const query = status;
+
+	const now = Math.max(loadedAt, status.fulfilledTimeStamp ?? loadedAt);
+	useEffect(() => {
+		if (!filters.live) return;
+		// New incidents appear independently of status updates, whose sample is used to move the window gently.
+		setHistoryAnchor((anchor) => (now - anchor >= 60_000 ? now : anchor));
+	}, [filters.live, now]);
+
 	const routes = status.data?.routes ?? emptyRoutes;
-	const source = routes;
-	const providers = useMemo(() => [...new Set(source.map((row) => row.provider))], [source]);
-	const filtered = useMemo(() => {
-		const search = filters.q.trim().toLowerCase();
-		return source.filter(
-			(row) =>
-				(!filters.provider || row.provider === filters.provider) &&
-				(filters.state === "all" || row.state === filters.state) &&
-				(!search ||
-					[row.provider, getProviderLabel(row.provider), row.model, row.key_name, row.key_id].some((value) =>
-						value.toLowerCase().includes(search),
-					)),
+	const providers = useMemo(() => [...new Set(routes.map((row) => row.provider))], [routes]);
+	const groups = useMemo(() => {
+		const search = filters.q.trim().toLocaleLowerCase(locale);
+		const grouped = new Map<string, AdaptiveRouteStatus[]>();
+		for (const row of routes) {
+			if (filters.provider && row.provider !== filters.provider) continue;
+			if (filters.state !== "all" && filters.state !== row.state) continue;
+			if (
+				search &&
+				![row.provider, getProviderLabel(row.provider), row.model, row.key_name, row.key_id].some((value) =>
+					value.toLocaleLowerCase(locale).includes(search),
+				)
+			)
+				continue;
+			const id = JSON.stringify([row.provider, row.model]);
+			const group = grouped.get(id);
+			if (group) group.push(row);
+			else grouped.set(id, [row]);
+		}
+		return [...grouped.entries()].sort(
+			([, [left]], [, [right]]) =>
+				getProviderLabel(left.provider).localeCompare(getProviderLabel(right.provider), locale) ||
+				left.model.localeCompare(right.model, locale),
 		);
-	}, [source, filters.provider, filters.state, filters.q]);
-	const columns = useMemo<ColumnDef<RouteRow>[]>(() => {
-		const date = (value?: string) => (value && !value.startsWith("0001-") ? new Date(value).toLocaleString(locale) : t("labels.nA"));
-		return [
-			{
-				id: "route",
-				header: t("adaptiveRouting.providerKey"),
-				cell: ({ row }) => (
-					<div className="max-w-64 space-y-1 py-1">
-						<div className="truncate font-medium" title={row.original.provider}>
-							{getProviderLabel(row.original.provider)}
-						</div>
-						<div className="text-muted-foreground truncate font-mono text-xs" title={row.original.key_id}>
-							{row.original.key_name || row.original.key_id || t("labels.unnamed")}
-						</div>
-					</div>
-				),
-			},
-			{
-				accessorKey: "model",
-				header: t("labels.model"),
-				cell: ({ row }) => (
-					<span className="block max-w-56 truncate" title={row.original.model}>
-						{row.original.model || t("labels.allModels")}
-					</span>
-				),
-			},
-			{
-				id: "state",
-				header: t("adaptiveRouting.state"),
-				cell: ({ row }) => (
-					<div className="space-y-1">
-						<PageTagBadge
-							tag={{
-								label: t(`adaptiveRouting.states.${row.original.state}`),
-								tone: stateTones[row.original.state],
-							}}
-						/>
-						{row.original.hold_until && (
-							<div className="text-muted-foreground text-xs">{t("adaptiveRouting.holdUntil", { time: date(row.original.hold_until) })}</div>
-						)}
-					</div>
-				),
-			},
-			{
-				accessorKey: "score",
-				header: t("adaptiveRouting.score"),
-				cell: ({ row }) => (
-					<span className="tabular-nums">
-						{row.original.samples ? row.original.score.toLocaleString(locale, { maximumFractionDigits: 1 }) : t("labels.nA")}
-					</span>
-				),
-			},
-			{
-				accessorKey: "error_rate",
-				header: t("adaptiveRouting.errorRate"),
-				cell: ({ row }) => (
-					<span className="tabular-nums">
-						{row.original.samples
-							? row.original.error_rate.toLocaleString(locale, {
-									style: "percent",
-									maximumFractionDigits: 1,
-								})
-							: t("labels.nA")}
-					</span>
-				),
-			},
-			...([
-				{
-					accessorKey: "latency_ms",
-					header: t("adaptiveRouting.firstResponse"),
-					cell: ({ row }) => (
-						<span className="tabular-nums">
-							{row.original.samples
-								? t("adaptiveRouting.milliseconds", {
-										value: row.original.latency_ms.toLocaleString(locale, {
-											maximumFractionDigits: 0,
-										}),
-									})
-								: t("labels.nA")}
-						</span>
-					),
-				},
-				{
-					accessorKey: "inflight",
-					header: t("adaptiveRouting.inflight"),
-					cell: ({ row }) => row.original.inflight.toLocaleString(locale),
-				},
-				{
-					accessorKey: "samples",
-					header: t("adaptiveRouting.samples"),
-					cell: ({ row }) => row.original.samples.toLocaleString(locale),
-				},
-			] satisfies ColumnDef<RouteRow>[]),
-			{
-				id: "failure",
-				header: t("adaptiveRouting.cause"),
-				cell: ({ row }) => <IncidentCause cause={row.original.failure_class} />,
-			},
-			{
-				id: "actions",
-				header: () => <span className="sr-only">{common("actions")}</span>,
-				cell: ({ row }) => <RouteActions row={row.original} />,
-			},
-		];
-	}, [t, common, locale]);
-	const table = useReactTable({
-		data: filtered,
-		columns,
-		getCoreRowModel: getCoreRowModel(),
-		getPaginationRowModel: getPaginationRowModel(),
-		initialState: { pagination: { pageSize: 25 } },
-		autoResetPageIndex: false,
-		getRowId: (row) => JSON.stringify([row.provider, row.model, row.key_id]),
-	});
+	}, [routes, filters.provider, filters.state, filters.q, locale]);
+	const lastPage = Math.max(0, Math.ceil(groups.length / livePageSize) - 1);
+	const pageIndex = Math.min(routePage, lastPage);
 	useEffect(() => {
-		table.setPageIndex(0);
-	}, [filters.q, filters.provider, filters.state, table]);
-	const lastPageIndex = Math.max(0, table.getPageCount() - 1);
-	useEffect(() => {
-		table.setPageIndex((pageIndex) => Math.min(pageIndex, lastPageIndex));
-	}, [lastPageIndex, table]);
-	const canFilter = source.length > 0 || Boolean(filters.q || filters.provider || filters.state !== "all");
-	const heldKeys = new Set(routes.filter((row) => row.state === "held").map((row) => JSON.stringify([row.provider, row.key_id]))).size;
-	const summary = [
-		{ label: "routes", value: routes.length },
-		{ label: "healthy", value: routes.filter((row) => row.state === "healthy").length },
-		{ label: "heldKeys", value: heldKeys },
-		{ label: "inflight", value: routes.reduce((sum, row) => sum + row.inflight, 0) },
-	] as const;
+		setRoutePage((page) => Math.min(page, lastPage));
+	}, [lastPage]);
+	const canFilter = routes.length > 0 || Boolean(filters.q || filters.provider || filters.state !== "all");
+
 	function refresh() {
+		setHistoryAnchor(Date.now());
 		void status.refetch();
 	}
 
+	function openIncident(id: string) {
+		setIncidentTrigger(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+		void setFilters({ incident: id });
+	}
+	function closeIncident() {
+		void setFilters({ incident: "" });
+	}
+
+	function routeFilter(value: { q?: string; provider?: string; state?: typeof filters.state }) {
+		setRoutePage(0);
+		void setFilters(value);
+	}
+
 	return (
-		<div className="no-padding-parent flex min-w-0 flex-1 flex-col gap-4 p-4">
-			<PageTitle
-				title={shell("nav.adaptiveRouting")}
-				tags={
-					status.data
-						? [
-								{
-									label: t(status.data.enabled ? "adaptiveRouting.configured" : "adaptiveRouting.unconfigured"),
-									tone: status.data.enabled ? "success" : "neutral",
-								},
-							]
-						: []
-				}
-			>
-				{t("adaptiveRouting.healthHelp")}
-			</PageTitle>
-			<div className="flex flex-wrap items-center justify-between gap-3">
-				<div className="flex items-center gap-2">
-					<Button variant="outline" onClick={refresh} disabled={query.isFetching}>
+		<div className="no-padding-parent flex min-w-0 flex-1 flex-col gap-5 p-4">
+			<div className="flex flex-wrap items-center gap-2 md:contents [&>[data-testid=page-tags-mobile]]:mb-0">
+				<h1 className="text-base font-semibold md:hidden">{shell("nav.adaptiveRouting")}</h1>
+				<PageTitle
+					title={shell("nav.adaptiveRouting")}
+					tags={
+						status.data
+							? [
+									{
+										label: t(status.data.enabled ? "adaptiveRouting.configured" : "adaptiveRouting.unconfigured"),
+										tone: status.data.enabled ? "success" : "neutral",
+									},
+								]
+							: []
+					}
+				>
+					{t("adaptiveRouting.healthHelp")}
+				</PageTitle>
+			</div>
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<Button variant="outline" size="sm" asChild>
+					<Link to="/workspace/adaptive-routing/settings">
+						<Settings2 className="size-4" />
+						{shell("nav.adaptiveRoutingSettings")}
+					</Link>
+				</Button>
+				<div className="ms-auto flex items-center gap-2">
+					<Button variant="outline" size="sm" onClick={refresh} disabled={status.isFetching}>
 						<RefreshCw className="size-4" />
 						{t("labels.refresh")}
 					</Button>
 					<Button
+						type="button"
 						variant={filters.live ? "default" : "outline"}
+						size="sm"
 						aria-pressed={filters.live}
 						onClick={() => void setFilters({ live: !filters.live })}
 					>
@@ -267,19 +330,9 @@ export default function AdaptiveRoutingView() {
 						{t("labels.live")}
 					</Button>
 				</div>
-				<div className="flex flex-wrap gap-2">
-					<Button variant="outline" asChild>
-						<Link to="/workspace/adaptive-routing/incidents">{shell("nav.incidents")}</Link>
-					</Button>
-					<Button variant="outline" asChild>
-						<Link to="/workspace/adaptive-routing/settings">
-							<Settings2 className="size-4" />
-							{shell("nav.adaptiveRoutingSettings")}
-						</Link>
-					</Button>
-				</div>
 			</div>
-			<RoutingQueryState loading={query.isLoading} error={query.error} retry={refresh} />
+
+			<RoutingQueryState loading={status.isLoading} error={status.error} retry={refresh} />
 			{status.data?.persistence && !status.data.persistence.healthy && (
 				<Alert variant="destructive">
 					<AlertDescription>{t("adaptiveRouting.persistenceFailed")}</AlertDescription>
@@ -287,140 +340,135 @@ export default function AdaptiveRoutingView() {
 			)}
 			{status.data && !status.data.enabled && (
 				<Alert>
-					<AlertDescription className="flex flex-wrap items-center justify-between gap-3">
-						<span>{t("adaptiveRouting.unconfiguredHelp")}</span>
-						<Button asChild>
-							<Link to="/workspace/adaptive-routing/settings">{shell("nav.adaptiveRoutingSettings")}</Link>
-						</Button>
-					</AlertDescription>
+					<AlertDescription>{t("adaptiveRouting.unconfiguredHelp")}</AlertDescription>
 				</Alert>
 			)}
+
 			{status.data && (
-				<div className="grid grid-cols-2 divide-x divide-y rounded-sm border sm:grid-cols-4 sm:divide-y-0">
-					{summary.map(({ label, value }) => (
-						<div key={label} className="space-y-2 p-4">
-							<div className="text-muted-foreground text-xs font-medium">{t(`adaptiveRouting.${label}`)}</div>
-							<div className="text-2xl font-semibold tabular-nums">{value.toLocaleString(locale)}</div>
-						</div>
-					))}
-				</div>
+				<AdaptiveIncidentHistory
+					anchor={historyAnchor}
+					range={filters.range}
+					live={filters.live}
+					setRange={(range) => {
+						setHistoryAnchor(Date.now());
+						void setFilters({ range });
+					}}
+					openIncident={openIncident}
+				/>
 			)}
-			<div className="space-y-1">
-				<h2 className="text-sm font-semibold">{t("adaptiveRouting.routeHealth")}</h2>
-				<p className="text-muted-foreground text-sm">{t("adaptiveRouting.healthHelp")}</p>
-			</div>
-			{canFilter && (
-				<div className="flex flex-wrap gap-2">
-					<Input
-						value={filters.q}
-						onChange={(event) => void setFilters({ q: event.target.value })}
-						placeholder={t("adaptiveRouting.search")}
-						aria-label={t("adaptiveRouting.search")}
-						className="min-w-48 flex-1"
-						data-testid="adaptive-routing-search"
-					/>
-					<ProviderSelector
-						source="values"
-						values={providers}
-						value={filters.provider}
-						onChange={(provider: string) => void setFilters({ provider })}
-						allOption={{ value: "", label: t("labels.allProviders") }}
-						placeholder={t("labels.allProviders")}
-						ariaLabel={t("labels.provider")}
-						className="w-48"
-					/>
-					<Select value={filters.state} onValueChange={(state) => void setFilters({ state: state as typeof filters.state })}>
-						<SelectTrigger className="w-44" aria-label={t("adaptiveRouting.state")}>
-							<SelectValue />
-						</SelectTrigger>
-						<SelectContent>
-							<SelectItem value="all">{t("adaptiveRouting.allStates")}</SelectItem>
-							{ROUTE_STATES.map((state) => (
-								<SelectItem key={state} value={state}>
-									{t(`adaptiveRouting.states.${state}`)}
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
-				</div>
-			)}
-			{query.data && (
-				<div className="overflow-hidden rounded-sm border" data-testid="adaptive-routing-table">
-					<Table>
-						<TableHeader>
-							{table.getHeaderGroups().map((group) => (
-								<TableRow key={group.id}>
-									{group.headers.map((header) => (
-										<TableHead
-											key={header.id}
-											className={header.id === "actions" ? `bg-muted sticky right-0 z-10 ${PIN_SHADOW_RIGHT}` : undefined}
-										>
-											{flexRender(header.column.columnDef.header, header.getContext())}
-										</TableHead>
+
+			{status.data && (
+				<section className="min-w-0 space-y-2" aria-labelledby="adaptive-routing-live-heading">
+					<h2 id="adaptive-routing-live-heading" className="text-sm font-semibold">
+						{t("adaptiveRouting.routeHealth")}
+					</h2>
+					{canFilter && (
+						<div className="grid grid-cols-2 gap-2 sm:flex">
+							<Input
+								value={filters.q}
+								onChange={(event) => routeFilter({ q: event.target.value })}
+								placeholder={t("adaptiveRouting.search")}
+								aria-label={t("adaptiveRouting.search")}
+								className="col-span-2 min-w-0 sm:flex-1"
+								data-testid="adaptive-routing-search"
+							/>
+							<ProviderSelector
+								source="values"
+								values={providers}
+								value={filters.provider}
+								onChange={(provider: string) => routeFilter({ provider })}
+								allOption={{ value: "", label: t("labels.allProviders") }}
+								placeholder={t("labels.allProviders")}
+								ariaLabel={t("labels.provider")}
+								className="min-w-0 sm:w-40"
+							/>
+							<Select value={filters.state} onValueChange={(state) => routeFilter({ state: state as typeof filters.state })}>
+								<SelectTrigger className="w-full min-w-0 sm:w-36" aria-label={t("adaptiveRouting.state")}>
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									<SelectItem value="all">{t("adaptiveRouting.allStates")}</SelectItem>
+									{ROUTE_STATES.map((state) => (
+										<SelectItem key={state} value={state}>
+											{t(`adaptiveRouting.states.${state}`)}
+										</SelectItem>
 									))}
-								</TableRow>
-							))}
-						</TableHeader>
-						<TableBody>
-							{table.getRowModel().rows.length ? (
-								table.getRowModel().rows.map((row) => (
-									<TableRow key={row.id}>
-										{row.getVisibleCells().map((cell) => (
-											<TableCell
-												key={cell.id}
-												className={cell.column.id === "actions" ? `bg-card sticky right-0 z-10 ${PIN_SHADOW_RIGHT}` : undefined}
-											>
-												{flexRender(cell.column.columnDef.cell, cell.getContext())}
-											</TableCell>
-										))}
-									</TableRow>
-								))
-							) : (
-								<TableRow>
-									<TableCell colSpan={columns.length} className="text-muted-foreground h-36 text-center whitespace-normal">
-										{t(source.length ? "adaptiveRouting.noMatches" : "adaptiveRouting.noRoutes")}
-									</TableCell>
-								</TableRow>
-							)}
-						</TableBody>
-					</Table>
-				</div>
-			)}
-			{filtered.length > 0 && (
-				<div className="flex items-center justify-between gap-3 text-sm">
-					<span className="text-muted-foreground">
-						{t("adaptiveRouting.entries", {
-							count: filtered.length,
-							formatted: filtered.length.toLocaleString(locale),
-						})}
-					</span>
-					<div className="flex items-center gap-3">
-						<Button
-							variant="outline"
-							size="icon"
-							aria-label={t("labels.previousPage")}
-							disabled={!table.getCanPreviousPage()}
-							onClick={() => table.previousPage()}
-						>
-							<ChevronLeft />
-						</Button>
-						<span className="tabular-nums">
-							{t("adaptiveRouting.page", {
-								current: (table.getState().pagination.pageIndex + 1).toLocaleString(locale),
-								total: table.getPageCount().toLocaleString(locale),
-							})}
-						</span>
-						<Button
-							variant="outline"
-							size="icon"
-							aria-label={t("labels.nextPage")}
-							disabled={!table.getCanNextPage()}
-							onClick={() => table.nextPage()}
-						>
-							<ChevronRight />
-						</Button>
+								</SelectContent>
+							</Select>
+						</div>
+					)}
+					<div className="min-w-0 overflow-hidden rounded-md border" data-testid="adaptive-routing-table">
+						{groups.length > 0 ? (
+							<ul className="divide-y">
+								{groups.slice(pageIndex * livePageSize, (pageIndex + 1) * livePageSize).map(([id, rows]) => (
+									<RouteGroup
+										key={id}
+										rows={rows}
+										expanded={expanded.has(id)}
+										toggle={() =>
+											setExpanded((previous) => {
+												const next = new Set(previous);
+												if (next.has(id)) next.delete(id);
+												else next.add(id);
+												return next;
+											})
+										}
+										now={now}
+										openIncident={openIncident}
+									/>
+								))}
+							</ul>
+						) : (
+							<p className="text-muted-foreground px-3 py-4 text-sm">
+								{t(routes.length ? "adaptiveRouting.noMatches" : "adaptiveRouting.noRoutes")}
+							</p>
+						)}
 					</div>
-				</div>
+					{groups.length > 0 && (
+						<div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+							<span className="text-muted-foreground">
+								{t("adaptiveRouting.entries", { count: groups.length, formatted: groups.length.toLocaleString(locale) })}
+							</span>
+							<div className="flex items-center gap-2">
+								<Button
+									variant="outline"
+									size="icon"
+									className="size-8"
+									aria-label={t("labels.previousPage")}
+									disabled={pageIndex === 0}
+									onClick={() => setRoutePage(pageIndex - 1)}
+								>
+									<ChevronLeft />
+								</Button>
+								<span className="tabular-nums">
+									{t("adaptiveRouting.page", {
+										current: (pageIndex + 1).toLocaleString(locale),
+										total: (lastPage + 1).toLocaleString(locale),
+									})}
+								</span>
+								<Button
+									variant="outline"
+									size="icon"
+									className="size-8"
+									aria-label={t("labels.nextPage")}
+									disabled={pageIndex === lastPage}
+									onClick={() => setRoutePage(pageIndex + 1)}
+								>
+									<ChevronRight />
+								</Button>
+							</div>
+						</div>
+					)}
+				</section>
+			)}
+			{filters.incident && (
+				<IncidentDetail
+					key={filters.incident}
+					id={filters.incident}
+					live={filters.live}
+					close={closeIncident}
+					returnFocus={incidentTrigger}
+				/>
 			)}
 		</div>
 	);

@@ -13,7 +13,10 @@ type Incident = configstore.Incident
 type IncidentEvent = configstore.IncidentEvent
 type IncidentQuery = configstore.IncidentQuery
 type IncidentPage = configstore.IncidentPage
-type IncidentDetail = configstore.IncidentDetail
+type IncidentDetail struct {
+	configstore.IncidentDetail
+	ConditionID string `json:"condition_id,omitempty"`
+}
 
 type PersistenceStatus struct {
 	Healthy       bool       `json:"healthy"`
@@ -36,5 +39,18 @@ func (c *Controller) GetIncident(ctx context.Context, id, cursor string, limit i
 	if c.stateStore == nil {
 		return IncidentDetail{}, ErrIncidentNotFound
 	}
-	return c.stateStore.GetIncident(ctx, id, cursor, limit)
+	detail, err := c.stateStore.GetIncident(ctx, id, cursor, limit)
+	if err != nil {
+		return IncidentDetail{}, err
+	}
+	result := IncidentDetail{IncidentDetail: detail}
+	if detail.Incident.ClosedAt == nil && detail.Incident.State == "held" {
+		c.mu.Lock()
+		hold := c.conditions[incidentRoute(&detail.Incident)]
+		if hold != nil && hold.IncidentID == id {
+			result.ConditionID = hold.ID
+		}
+		c.mu.Unlock()
+	}
+	return result, nil
 }

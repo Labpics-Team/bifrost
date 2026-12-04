@@ -18,6 +18,10 @@ export interface AdaptiveRouteStatus {
 	inflight: number;
 	last_seen: string;
 	hold_until?: string;
+	check_in_progress?: boolean;
+	incident_id?: string;
+	hold_scope?: "key" | "key_model";
+	condition_id?: string;
 	failure_class?: string;
 }
 
@@ -84,6 +88,7 @@ export interface AdaptiveRoutingIncidentQuery {
 	sort?: (typeof INCIDENT_SORTS)[number];
 	from?: string;
 	to?: string;
+	overlap?: boolean;
 	limit?: number;
 	cursor?: string;
 }
@@ -95,13 +100,12 @@ export interface AdaptiveRoutingIncidentPage {
 }
 
 export interface AdaptiveRoutingIncidentDetail {
+	condition_id?: string;
 	incident: AdaptiveRoutingIncident;
 	events: AdaptiveRoutingIncidentEvent[];
 	next_cursor?: string;
 }
 
 export interface ClearAdaptiveRoutingCondition {
-	provider: string;
-	key_id: string;
-	model?: string;
+	condition_id: string;
 }

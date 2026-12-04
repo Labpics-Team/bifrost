@@ -236,6 +236,19 @@ func TestLoadBalanceProvider_DuplicateProviderConfigsBothCount(t *testing.T) {
 
 // The allowlist is published from the request's access, and a request with no key publishes
 // nothing at all: an empty list would mean no provider is permitted and fail-close the request.
+func TestLoadBalanceProvider_RespectsPublishedRoutingConstraint(t *testing.T) {
+	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", []configstoreTables.TableVirtualKeyProviderConfig{
+		buildProviderConfig("openai", []string{"*"}),
+	})
+	p := newLoadBalanceTestPlugin(t, vk)
+	ctx := lbCtx()
+	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{})
+	p.PublishRoutingAllowlist(ctx, "gpt-4o")
+	got, err := loadBalance(t, p, ctx, "gpt-4o")
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-4o", got)
+}
+
 func TestPublishRoutingAllowlist(t *testing.T) {
 	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfig("groq", []string{"llama-3.1-8b-instant"}),
@@ -246,9 +259,12 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 		p := newLoadBalanceTestPlugin(t, vk)
 		ctx := lbCtx()
 
+		pluginRestriction := []schemas.ModelProvider{schemas.Anthropic}
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, pluginRestriction)
 		p.PublishRoutingAllowlist(ctx, "gpt-4o")
 
-		allowed, ok := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
+		assert.Equal(t, pluginRestriction, ctx.RoutingAllowedProviders(false))
+		allowed, ok := ctx.Value(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders).([]schemas.ModelProvider)
 		require.True(t, ok)
 		assert.Equal(t, []schemas.ModelProvider{"openai"}, allowed)
 	})
@@ -260,7 +276,7 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 
 		p.PublishRoutingAllowlist(ctx, "gpt-4o")
 
-		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders),
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders),
 			"an empty allowlist would mean no provider is permitted")
 	})
 
@@ -272,7 +288,7 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 
 		p.PublishRoutingAllowlist(ctx, "gpt-4o")
 
-		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders),
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders),
 			"a request with no grant has nothing to allow or deny")
 	})
 
@@ -286,7 +302,7 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 
 		p.PublishRoutingAllowlist(ctx, "")
 
-		allowed, ok := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
+		allowed, ok := ctx.Value(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders).([]schemas.ModelProvider)
 		require.True(t, ok)
 		assert.Equal(t, []schemas.ModelProvider{"anthropic"}, allowed)
 	})
@@ -300,7 +316,7 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 
 		p.PublishRoutingAllowlist(ctx, "")
 
-		allowed, _ := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
+		allowed, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders).([]schemas.ModelProvider)
 		assert.ElementsMatch(t, []schemas.ModelProvider{"groq", "openai", "anthropic"}, allowed)
 	})
 }

@@ -239,6 +239,57 @@ func TestAdaptiveStoreRecoversCommittedLifecycleAfterCrash(t *testing.T) {
 	require.Len(t, detail.Events, 1)
 }
 
+func TestAdaptiveStoreIncidentWindowUsesLifetime(t *testing.T) {
+	s, _ := adaptiveTestStore(t, filepath.Join(t.TempDir(), "config.db"))
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	from, to := now.Add(-time.Hour), now
+	touching := from
+	before := from.Add(-time.Nanosecond)
+	m := AdaptiveMutation{Revision: 1}
+	for _, tc := range []struct {
+		id     string
+		opened time.Time
+		closed *time.Time
+	}{
+		{"old-open", from.Add(-2 * time.Hour), nil},
+		{"touching-start", from.Add(-time.Hour), &touching},
+		{"closed-before", from.Add(-time.Hour), &before},
+		{"opened-at-end", to, nil},
+		{"opened-after", to.Add(time.Nanosecond), nil},
+	} {
+		m.UpsertIncidents = append(m.UpsertIncidents, Incident{
+			ID: tc.id, Provider: "openai", Scope: "provider_model", Model: "model",
+			OpenedAt: tc.opened, UpdatedAt: tc.opened, ClosedAt: tc.closed,
+		})
+	}
+	require.NoError(t, s.Apply(ctx, m))
+
+	ordinary := IncidentQuery{From: from, To: to}
+	page, err := s.ListIncidents(ctx, ordinary)
+	require.NoError(t, err)
+	require.Len(t, page.Incidents, 1)
+	require.Equal(t, "opened-at-end", page.Incidents[0].ID)
+
+	overlap := ordinary
+	overlap.Overlap, overlap.Limit = true, 2
+	page, err = s.ListIncidents(ctx, overlap)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), page.Total)
+	require.Len(t, page.Incidents, 2)
+	require.Equal(t, "opened-at-end", page.Incidents[0].ID)
+	require.Equal(t, "touching-start", page.Incidents[1].ID)
+	require.NotEmpty(t, page.NextCursor)
+	overlap.Cursor = page.NextCursor
+	page, err = s.ListIncidents(ctx, overlap)
+	require.NoError(t, err)
+	require.Len(t, page.Incidents, 1)
+	require.Equal(t, "old-open", page.Incidents[0].ID)
+	ordinary.Cursor = overlap.Cursor
+	_, err = s.ListIncidents(ctx, ordinary)
+	require.ErrorIs(t, err, ErrInvalidIncidentQuery)
+}
+
 func TestAdaptiveStoreQueriesAndRetention(t *testing.T) {
 	s, _ := adaptiveTestStore(t, filepath.Join(t.TempDir(), "config.db"))
 	ctx := context.Background()

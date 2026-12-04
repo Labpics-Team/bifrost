@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
 
 func providerController() (*Controller, *time.Time) {
@@ -75,6 +77,229 @@ func TestAdaptiveProviderRedirectAndFallbackPin(t *testing.T) {
 	if p != "p1" {
 		t.Fatal("explicit credential moved providers")
 	}
+}
+
+func accessForDirections(t *testing.T, permits ...schemas.ProviderPermit) *schemas.BifrostContext {
+	t.Helper()
+	ctx := testContext()
+	permit := grant.NewPermit(grant.PermitVirtualKey, "vk", "test", true, false, permits, nil)
+	g := grant.New()
+	if !g.SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)) || !ctx.SetGrant(g) {
+		t.Fatal("could not install test grant")
+	}
+	return ctx
+}
+
+func TestAdaptiveRedirectUsesAllowedFallbackOnItsOwnModel(t *testing.T) {
+	c, _ := providerController()
+	cfg := c.Config()
+	cfg.RerouteFailedDirections = true
+	cfg.RerouteTarget = "fallbacks"
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	failProvider(c, "p1")
+	ctx := accessForDirections(t,
+		schemas.ProviderPermit{Provider: "p1", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+		schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"cheaper"}, KeyIDs: []string{"b"}},
+		schemas.ProviderPermit{Provider: "p3", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+	)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, []schemas.ModelProvider{"p1", "p3"})
+	denied := schemas.Fallback{Provider: "p2", Model: "cheaper", KeyID: "a"}
+	allowed := schemas.Fallback{Provider: "p2", Model: "cheaper", KeyID: "b"}
+	req := routeRequest("p1", denied, allowed, schemas.Fallback{Provider: "p3", Model: "m"})
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	provider, model, chain := req.GetRequestFields()
+	if provider != allowed.Provider || model != allowed.Model || ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID) != allowed.KeyID {
+		t.Fatalf("did not choose authorized fallback on its own model: %s/%s %+v", provider, model, chain)
+	}
+}
+
+func TestAdaptiveDirectionHealthOnlyUsesGrantedKeys(t *testing.T) {
+	c, _ := providerController()
+	cfg := c.Config()
+	cfg.RerouteFailedDirections = true
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx := accessForDirections(t,
+		schemas.ProviderPermit{Provider: "p1", AllowedModels: []string{"m"}, KeyIDs: []string{"a"}},
+		schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+	)
+	observe(c, "p1", "m", "a", responseError(401))
+	observe(c, "p1", "m", "b", nil)
+	req := routeRequest("p1")
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if provider, _, _ := req.GetRequestFields(); provider != "p2" {
+		t.Fatalf("healthy outside-grant key masked the only allowed held key: got %s", provider)
+	}
+}
+
+func TestAdaptiveRedirectKeepsFormerDirectionLast(t *testing.T) {
+	c, _ := providerController()
+	cfg := c.Config()
+	cfg.RerouteFailedDirections = true
+	cfg.RerouteTarget = "fallbacks"
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	failProvider(c, "p1")
+	former := schemas.Fallback{Provider: "p1", Model: "m"}
+	explicit := schemas.Fallback{Provider: "p1", Model: "other", KeyID: "a"}
+	req := routeRequest("p1", former, schemas.Fallback{Provider: "p2", Model: "m"}, explicit, former)
+	if err := c.Route(testContext(), req); err != nil {
+		t.Fatal(err)
+	}
+	provider, _, chain := req.GetRequestFields()
+	if provider != "p2" || !slices.Equal(chain, []schemas.Fallback{explicit, former}) {
+		t.Fatalf("expected distinct explicit fallback then failed original: %s %+v", provider, chain)
+	}
+}
+
+func TestAdaptiveGeneratedDirectionUsesCatalogModelForHealthAndDispatch(t *testing.T) {
+	c, now := providerController()
+	cfg := c.Config()
+	cfg.AppendFallbacksToPinned = true
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog.UpsertLive(schemas.OpenAI, "a", false, []string{"gpt-4o"})
+	catalog.UpsertLive(schemas.OpenRouter, "a", false, []string{"openai/gpt-4o"})
+	c.SetCatalog(catalog.GetProvidersForModel,
+		func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return testKeys, nil },
+		func(provider schemas.ModelProvider, _ schemas.Key, model string) bool {
+			return provider != schemas.OpenRouter || model == "openai/gpt-4o"
+		},
+	)
+	c.SetModelRefiner(catalog.RefineModelForProvider)
+	req := routeRequest(schemas.OpenAI)
+	req.SetModel("gpt-4o")
+	if err := c.Route(testContext(), req); err != nil {
+		t.Fatal(err)
+	}
+	want := schemas.Fallback{Provider: schemas.OpenRouter, Model: "openai/gpt-4o", Inferred: true}
+	if _, _, chain := req.GetRequestFields(); !slices.Equal(chain, []schemas.Fallback{want}) {
+		t.Fatalf("expected dispatch to the refined model whose keys were checked: %+v", chain)
+	}
+	// A failure observed under the dispatched name removes that same direction.
+	for _, key := range testKeys {
+		observe(c, want.Provider, want.Model, key.ID, responseError(401))
+	}
+	req.SetFallbacks(nil)
+	if err := c.Route(testContext(), req); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, chain := req.GetRequestFields(); len(chain) != 0 {
+		t.Fatalf("fallback ignored health recorded for its dispatched model: %+v", chain)
+	}
+	*now = now.Add(time.Minute)
+	ctx := testContext()
+	req.SetProvider("")
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	provider, model, chain := req.GetRequestFields()
+	if provider != want.Provider || model != want.Model || len(chain) != 1 || chain[0].Provider != schemas.OpenAI {
+		t.Fatalf("recovery check did not dispatch on its observed model with healthy fallback: %s/%s %+v", provider, model, chain)
+	}
+	lease, ok := ctx.Value(probeContextKey{}).(probeReservation)
+	if !ok || lease.Provider != provider || lease.Model != model {
+		t.Fatalf("recovery admission doesn't describe dispatched route: %+v", lease)
+	}
+	key, err := c.SelectKey(ctx, testKeys, provider, model)
+	if err != nil || key.ID != lease.KeyID {
+		t.Fatalf("recovery key %s did not match %s: %v", key.ID, lease.KeyID, err)
+	}
+	observeWithContext(c, ctx, provider, model, key.ID, nil)
+	for _, route := range c.Status() {
+		if route.Provider == provider && route.Model == model && route.KeyID == key.ID && route.State == "held" {
+			t.Fatalf("successful check could not settle the observed hold: %+v", route)
+		}
+	}
+}
+
+func TestAdaptiveDeniedNamedProviderDoesNotGainAnInferredFallback(t *testing.T) {
+	c, _ := providerController()
+	cfg := c.Config()
+	cfg.AppendFallbacksToPinned = true
+	cfg.RerouteFailedDirections = true
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx := accessForDirections(t, schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}})
+	req := routeRequest("p1")
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	provider, _, chain := req.GetRequestFields()
+	if provider != "p1" || len(chain) != 0 {
+		t.Fatalf("adaptive routing changed a governance refusal: %s %+v", provider, chain)
+	}
+}
+
+func TestAdaptiveGeneratedDirectionUsesExactAccessOverCoarseAllowlist(t *testing.T) {
+	c, _ := providerController()
+	c.SetModelRefiner(func(provider schemas.ModelProvider, model string) (string, error) {
+		if provider == "p2" {
+			return "catalog/" + model, nil
+		}
+		return model, nil
+	})
+	ctx := accessForDirections(t, schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"catalog/m"}, KeyIDs: []string{"*"}})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, []schemas.ModelProvider{})
+	req := routeRequest("")
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	provider, model, chain := req.GetRequestFields()
+	if provider != "p2" || model != "catalog/m" || len(chain) != 0 {
+		t.Fatalf("expected only exact authorized route, got %s %s %+v", provider, model, chain)
+	}
+}
+
+func TestAdaptiveRoutingDoesNotIgnoreAnIndependentProviderRestriction(t *testing.T) {
+	t.Run("empty restriction", func(t *testing.T) {
+		c, _ := providerController()
+		ctx := accessForDirections(t, schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}})
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{})
+		req := routeRequest("")
+		if err := c.Route(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, _ := req.GetRequestFields(); provider != "" {
+			t.Fatalf("adaptive routing escaped the empty provider allowlist: %q", provider)
+		}
+	})
+	t.Run("redirect a named provider only to an independently allowed fallback", func(t *testing.T) {
+		c, _ := providerController()
+		cfg := c.Config()
+		cfg.RerouteFailedDirections = true
+		cfg.RerouteTarget = "fallbacks"
+		if err := c.Apply(cfg); err != nil {
+			t.Fatal(err)
+		}
+		failProvider(c, "p1")
+		ctx := accessForDirections(t,
+			schemas.ProviderPermit{Provider: "p1", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+			schemas.ProviderPermit{Provider: "p2", AllowedModels: []string{"cheaper"}, KeyIDs: []string{"*"}},
+			schemas.ProviderPermit{Provider: "p3", AllowedModels: []string{"m"}, KeyIDs: []string{"*"}},
+		)
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{"p3"})
+		outsideRestriction := schemas.Fallback{Provider: "p2", Model: "cheaper"}
+		req := routeRequest("p1", outsideRestriction, schemas.Fallback{Provider: "p3", Model: "m"})
+		if err := c.Route(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if provider, model, chain := req.GetRequestFields(); provider != "p3" || model != "m" ||
+			len(chain) != 2 || chain[0] != outsideRestriction || chain[1].Provider != "p1" {
+			t.Fatalf("redirect crossed provider restriction or changed explicit fallbacks: %s/%s %+v", provider, model, chain)
+		}
+	})
 }
 
 func TestAdaptiveProviderDueCheckIsReservedAcrossRequests(t *testing.T) {
@@ -363,9 +588,6 @@ func BenchmarkAdaptiveProviderRouting(b *testing.B) {
 func TestAdaptiveKeylessProviderUsesObservedHealth(t *testing.T) {
 	c, _ := providerController()
 	c.SetCatalog(func(string) []schemas.ModelProvider { return []schemas.ModelProvider{"p1", "p2"} }, func(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
-		if p == "p1" {
-			return nil, nil
-		}
 		return testKeys, nil
 	}, func(schemas.ModelProvider, schemas.Key, string) bool { return true }, func(p schemas.ModelProvider) bool { return p == "p1" })
 	for i := 0; i < 3; i++ {

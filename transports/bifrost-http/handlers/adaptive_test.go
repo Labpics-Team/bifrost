@@ -124,13 +124,14 @@ func TestAdaptiveIncidentQueryPreservesFiltersAndTime(t *testing.T) {
 	args.Set("cursor", "opaque-token")
 	args.Set("from", "2026-11-21T12:00:00.123456789+03:00")
 	args.Set("to", "2026-11-21T10:00:00Z")
+	args.Set("overlap", "true")
 	query, err := adaptiveIncidentQuery(args)
 	if err != nil {
 		t.Fatal(err)
 	}
 	expectedFrom := time.Date(2026, 11, 21, 9, 0, 0, 123456789, time.UTC)
 	if query.Provider != "custom/provider" || query.Model != "model-with/slash" || query.KeyID != "key-id" || query.Search != "Team key" ||
-		query.Status != "needs_attention" || query.Scope != "key" || query.Sort != "attention" || query.Cursor != "opaque-token" || query.Limit != 25 ||
+		query.Status != "needs_attention" || query.Scope != "key" || query.Sort != "attention" || query.Cursor != "opaque-token" || query.Limit != 25 || !query.Overlap ||
 		!query.From.Equal(expectedFrom) || !query.To.Equal(time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)) {
 		t.Fatalf("query changed semantics: %+v", query)
 	}
@@ -143,6 +144,7 @@ func TestAdaptiveIncidentAPIRejectsInvalidFilters(t *testing.T) {
 	for _, query := range []string{
 		"limit=0", "limit=-1", "limit=101", "limit=abc", "limit=", "sort=random", "status=healthy", "scope=everything", "from=yesterday", "to=invalid",
 		"from=2026-11-22T00:00:00Z&to=2026-11-21T00:00:00Z",
+		"overlap=true&from=2026-11-22T00:00:00Z", "overlap=other",
 	} {
 		t.Run(query, func(t *testing.T) {
 			response := adaptiveRequest(r, "GET", "/api/adaptive-routing/incidents?"+query, "")
@@ -154,6 +156,21 @@ func TestAdaptiveIncidentAPIRejectsInvalidFilters(t *testing.T) {
 	response := adaptiveRequest(r, "GET", "/api/adaptive-routing/incidents/example?limit=101", "")
 	if response.StatusCode() != 400 {
 		t.Fatal("incident detail accepted unbounded page")
+	}
+}
+
+func TestAdaptiveReleaseRejectsAmbiguousCondition(t *testing.T) {
+	c := adaptive.New(adaptive.DefaultConfig())
+	r := router.New()
+	RegisterAdaptiveRoutingRoutes(r, c)
+	const path = "/api/adaptive-routing/conditions/clear"
+	for _, body := range []string{`{"condition_id":""}`, `{"condition_id":null}`, `{"condition_id":25}`, `{"condition_id":"id","provider":"p","key_id":"k"}`} {
+		if res := adaptiveRequest(r, "POST", path, body); res.StatusCode() != 400 {
+			t.Fatalf("%s should not resolve to a broad release: %d", body, res.StatusCode())
+		}
+	}
+	if res := adaptiveRequest(r, "POST", path, `{"condition_id":"stale"}`); res.StatusCode() != 409 {
+		t.Fatalf("stale exact release should return 409: %d %s", res.StatusCode(), res.Body())
 	}
 }
 
@@ -182,6 +199,16 @@ func TestAdaptiveIncidentAPIReadsDurableLifecycle(t *testing.T) {
 	var page adaptive.IncidentPage
 	if err := json.Unmarshal(response.Body(), &page); err != nil || response.StatusCode() != 200 || page.Total != 1 || len(page.Incidents) != 1 || page.Incidents[0].ID != "incident-1" {
 		t.Fatalf("durable incident not returned: %s, %v", response.Body(), err)
+	}
+	window := "?from=" + at.Add(time.Minute).Format(time.RFC3339) + "&to=" + at.Add(time.Hour).Format(time.RFC3339)
+	for _, test := range []struct {
+		suffix string
+		total  int64
+	}{{window, 0}, {window + "&overlap=true", 1}} {
+		response = adaptiveRequest(r, "GET", "/api/adaptive-routing/incidents"+test.suffix, "")
+		if err := json.Unmarshal(response.Body(), &page); err != nil || response.StatusCode() != 200 || page.Total != test.total {
+			t.Fatalf("incident window changed semantics: %s, %v", response.Body(), err)
+		}
 	}
 	response = adaptiveRequest(r, "GET", "/api/adaptive-routing/incidents/incident-1", "")
 	var detail adaptive.IncidentDetail

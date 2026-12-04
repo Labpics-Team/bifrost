@@ -247,6 +247,110 @@ func TestAdaptiveWeightedModeAndFailOpen(t *testing.T) {
 	}
 }
 
+func TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool(t *testing.T) {
+	c, now := testController()
+	keys := []schemas.Key{{ID: "a", Weight: 10}, {ID: "b", Weight: 0}, {ID: "c", Weight: 1}}
+	provider, model := schemas.OpenAI, "m"
+	observe(c, provider, model, "a", responseError(401))
+	for _, key := range keys[1:] {
+		for range 3 {
+			observe(c, provider, model, key.ID, responseError(503))
+		}
+	}
+
+	ctx := testContext()
+	key, err := c.SelectKey(ctx, keys, provider, model)
+	if err != nil || key.ID != "c" {
+		t.Fatalf("zero adaptive weights must use configured weights among unheld keys: key=%q, err=%v", key.ID, err)
+	}
+	hold := c.holdLocked(routeID{provider, model, "a"}, *now)
+	if ctx.Value(probeContextKey{}) != nil || hold.ProbeID != 0 {
+		t.Fatal("an unheld alternative must prevent forced recheck of the hold")
+	}
+
+	// With only the held key eligible, send one real attempt before the
+	// deadline rather than refusing the request in the gateway.
+	ctx = testContext()
+	key, err = c.SelectKey(ctx, keys[:1], provider, model)
+	if err != nil || key.ID != "a" {
+		t.Fatalf("all-held fail-open did not select the key: %q %v", key.ID, err)
+	}
+	lease, ok := ctx.Value(probeContextKey{}).(probeReservation)
+	if !ok || !c.reservationCurrentLocked(lease, *now) {
+		t.Fatal("all-held fail-open did not reserve a real check")
+	}
+	observeWithContext(c, ctx, provider, model, key.ID, nil)
+	if c.holdLocked(routeID{provider, model, key.ID}, *now) != nil {
+		t.Fatal("successful forced check did not release the hold")
+	}
+}
+
+func TestAdaptiveStatusDistinguishesDueFromActiveCheck(t *testing.T) {
+	for _, tc := range []struct {
+		refusal int
+		scope   string
+	}{
+		{401, "key"},
+		{429, "key_model"},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			c, now := testController()
+			observe(c, "p", "m", "a", responseError(tc.refusal))
+			id := routeID{"p", "m", "a"}
+			h := c.holdLocked(id, *now)
+			revision := c.revision
+			assertStatus := func(checking bool) {
+				t.Helper()
+				rows := c.Status()
+				if len(rows) != 1 {
+					t.Fatalf("want one held route, got %+v", rows)
+				}
+				status := rows[0]
+				if status.State != "held" || status.IncidentID == "" || status.IncidentID != h.IncidentID ||
+					status.HoldScope != tc.scope || status.CheckInProgress != checking ||
+					status.HoldUntil == nil || !status.HoldUntil.Equal(h.HoldUntil) {
+					t.Fatalf("held check and scope were not reported faithfully: %+v", status)
+				}
+			}
+			assertStatus(false)
+			*now = h.HoldUntil
+			assertStatus(false)
+			ctx := testContext()
+			key, err := c.SelectKey(ctx, testKeys, id.Provider, id.Model)
+			if err != nil || key.ID != id.KeyID {
+				t.Fatalf("due held check was not selected: %q %v", key.ID, err)
+			}
+			assertStatus(true)
+			*now = c.holdLocked(id, *now).ProbeUntil
+			assertStatus(false)
+			delete(c.routes, id) // Durable identity remains if telemetry is evicted.
+			assertStatus(false)
+			if c.revision != revision || c.holdLocked(id, *now) == nil {
+				t.Fatal("reading a timed state changed the durable lifecycle")
+			}
+		})
+	}
+
+	c, now := testController()
+	id := routeID{"p", "m", "a"}
+	for range 3 {
+		observe(c, id.Provider, id.Model, id.KeyID, responseError(503))
+	}
+	*now = c.routes[id].FailedUntil
+	ctx := testContext()
+	key, err := c.SelectKey(ctx, testKeys, id.Provider, id.Model)
+	if err != nil || key.ID != id.KeyID {
+		t.Fatalf("due transient check was not selected: %q %v", key.ID, err)
+	}
+	if got := c.Status()[0]; got.State != "recovering" || !got.CheckInProgress || got.IncidentID == "" || got.HoldScope != "" {
+		t.Fatalf("transient check confused with a held key or unlinked: %+v", got)
+	}
+	observeWithContext(c, ctx, id.Provider, id.Model, key.ID, nil)
+	if got := c.Status()[0]; got.CheckInProgress || got.HoldScope != "" {
+		t.Fatalf("completed transient check remained active: %+v", got)
+	}
+}
+
 func TestAdaptiveStateBoundAndConcurrentStreams(t *testing.T) {
 	c := New(DefaultConfig())
 	var wg sync.WaitGroup

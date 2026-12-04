@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ type direction struct {
 	recover  *route
 	eligible bool
 	known    bool
+	denied   bool
 }
 type probeContextKey struct{}
 
@@ -73,7 +73,7 @@ func (c *Controller) setProbeReservationLocked(ctx *schemas.BifrostContext, rese
 
 func (c *Controller) reserveProbe(ctx *schemas.BifrostContext, d direction) bool {
 	if d.due != nil {
-		return c.reserveCondition(ctx, routeID{d.provider, d.model, d.due.KeyID}, false)
+		return c.reserveCondition(ctx, routeID{d.provider, d.model, d.due.KeyID})
 	}
 	if d.recover == nil {
 		return false
@@ -101,8 +101,60 @@ func (c *Controller) reserveProbe(ctx *schemas.BifrostContext, d direction) bool
 	return true
 }
 
-func (c *Controller) direction(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string) direction {
+// SetModelRefiner installs the native model catalog's provider identifier resolver
+// before requests begin. Only directions adaptive routing generates need it.
+func (c *Controller) SetModelRefiner(refine func(schemas.ModelProvider, string) (string, error)) {
+	c.refineModel = refine
+}
+
+func routingAccess(ctx *schemas.BifrostContext) schemas.Access {
+	if grant := ctx.Grant(); grant != nil {
+		return grant.Access()
+	}
+	return nil
+}
+
+// directionAccess resolves native pair admission and the key restriction once.
+func directionAccess(access schemas.Access, provider schemas.ModelProvider, model, keyID string) (keys []string, restricted, permitted bool) {
+	if access == nil {
+		return nil, false, true
+	}
+	if !access.IsModelAllowed(string(provider), model) {
+		return nil, false, false
+	}
+	keys, restricted = access.KeysForModel(string(provider), model)
+	return keys, restricted, !restricted || keyID == "" || slices.Contains(keys, keyID)
+}
+
+func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model, keyID string) direction {
 	d := direction{provider: provider, model: model}
+	keyID = strings.TrimSpace(keyID)
+	keyIDs, restricted, permitted := directionAccess(access, provider, model, keyID)
+	if !permitted {
+		d.denied = true
+		return d
+	}
+	if c.keyless != nil && c.keyless(provider) {
+		if keyID != "" {
+			d.denied = true
+			return d
+		}
+		// Core does not select a configured key for a keyless provider.
+		// Evaluate the same unkeyed route the worker observes.
+		now := c.now()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		d.known, d.eligible = true, true
+		id := routeID{Provider: provider, Model: model}
+		d.score = c.weightLocked(id, now)
+		if r := c.routes[id]; r != nil {
+			d.latency = r.LatencyMS
+			if c.recoveryDueLocked(r, now) {
+				d.recover = r
+			}
+		}
+		return d
+	}
 	if c.keys == nil || c.supports == nil {
 		return d
 	}
@@ -121,7 +173,8 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, provider schemas.Mod
 	count, measured := 0, 0
 	total, latency := 0.0, 0.0
 	for _, key := range keys {
-		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID || !c.supports(provider, key, model) {
+		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
+			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
 			continue
 		}
 		count++
@@ -139,17 +192,6 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, provider schemas.Mod
 		}
 		if h := c.holdLocked(id, now); h != nil && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
 			d.due = h
-		}
-	}
-	if count == 0 && c.keyless != nil && c.keyless(provider) {
-		d.eligible = true
-		id := routeID{Provider: provider, Model: model}
-		d.score = c.weightLocked(id, now)
-		if r := c.routes[id]; r != nil {
-			d.latency = r.LatencyMS
-			if c.recoveryDueLocked(r, now) {
-				d.recover = r
-			}
 		}
 	}
 	if count > 0 {
@@ -171,11 +213,16 @@ func pinnedKey(ctx *schemas.BifrostContext) bool {
 	if strings.TrimSpace(id) != "" || strings.TrimSpace(name) != "" || strings.TrimSpace(rule) != "" {
 		return true
 	}
-	return ctx.Value(schemas.BifrostContextKeyDirectKey) != nil
+	skipKeySelection, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
+	return skipKeySelection || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil
 }
 
-// Route runs after native CEL and virtual-key routing. It does not grant access:
-// the model catalog and the already-published governance allowlist define the pool.
+func sameDirection(a, b schemas.Fallback) bool {
+	return a.Provider == b.Provider && a.Model == b.Model && strings.TrimSpace(a.KeyID) == strings.TrimSpace(b.KeyID)
+}
+
+// Route runs after native CEL and virtual-key routing. The catalog supplies
+// generated directions and the request's native Access supplies pair/key admission.
 func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	cfg := c.Config()
 	if !c.enabled.Load() || !cfg.DirectionSelectionEnabled || c.providers == nil {
@@ -192,15 +239,33 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	if !supportsRequest(ctx) || pinnedKey(ctx) {
 		return nil
 	}
-	allowed, restricted := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
-	permitted := func(p schemas.ModelProvider) bool { return !restricted || slices.Contains(allowed, p) }
-	directions := make([]direction, 0)
+	// Exact per-direction access supersedes the model-scoped governance
+	// projection. Independent provider restrictions apply to every new pick.
+	access := routingAccess(ctx)
+	allowed := ctx.RoutingAllowedProviders(access == nil)
+	var current direction
+	if named {
+		current = c.direction(ctx, access, provider, model, "")
+		if current.denied {
+			return nil // An explicit governance refusal belongs to the native attempt.
+		}
+	}
+	var directions []direction
 	for _, p := range c.providers(model) {
-		if permitted(p) {
-			d := c.direction(ctx, p, model, "")
-			if d.eligible {
-				directions = append(directions, d)
+		if p == provider || (allowed != nil && !slices.Contains(allowed, p)) {
+			continue
+		}
+		resolved := model
+		if c.refineModel != nil {
+			var err error
+			resolved, err = c.refineModel(p, model)
+			if err != nil {
+				continue // A generated route must have a single dispatch model.
 			}
+		}
+		d := c.direction(ctx, access, p, resolved, "")
+		if d.eligible {
+			directions = append(directions, d)
 		}
 	}
 	baseline := 0.0
@@ -216,15 +281,25 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	// Shuffle only equal scores so a new key/provider starts with a fair share.
 	rand.Shuffle(len(directions), func(i, j int) { directions[i], directions[j] = directions[j], directions[i] })
-	sort.SliceStable(directions, func(i, j int) bool { return directions[i].score > directions[j].score })
-	selected := schemas.Fallback{Provider: provider, Model: model}
+	slices.SortStableFunc(directions, func(a, b direction) int {
+		switch {
+		case a.score > b.score:
+			return -1
+		case a.score < b.score:
+			return 1
+		default:
+			return 0
+		}
+	})
+	original := schemas.Fallback{Provider: provider, Model: model}
+	selected := original
 	redirected := false
 	checking := false
 	if !named {
 		if len(directions) == 0 {
 			return nil
 		}
-		selected.Provider = directions[0].provider
+		selected.Provider, selected.Model = directions[0].provider, directions[0].model
 		// Bifrost ranks providers, but distributes traffic across keys.
 		// Due checks below are the exception to the healthiest-provider pick.
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
@@ -232,17 +307,20 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		// a held-key check may reserve a particular credential.
 		for _, d := range directions {
 			if c.reserveProbe(ctx, d) {
-				selected.Provider = d.provider
+				selected.Provider, selected.Model = d.provider, d.model
 				checking = true
 				break
 			}
 		}
-	} else if current := c.direction(ctx, provider, model, ""); cfg.RerouteFailedDirections && current.known && current.score == 0 {
+	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 {
 		checking = c.reserveProbe(ctx, current)
 		if !checking {
 			if cfg.RerouteTarget == "fallbacks" {
 				for _, fb := range fallbacks {
-					if permitted(fb.Provider) && c.direction(ctx, fb.Provider, fb.Model, fb.KeyID).score > 0 {
+					if allowed != nil && !slices.Contains(allowed, fb.Provider) {
+						continue
+					}
+					if c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID).score > 0 {
 						selected = fb
 						redirected = true
 						break
@@ -251,8 +329,8 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			}
 			if !redirected {
 				for _, d := range directions {
-					if d.provider != provider && d.score > 0 {
-						selected.Provider = d.provider
+					if d.score > 0 {
+						selected.Provider, selected.Model = d.provider, d.model
 						redirected = true
 						break
 					}
@@ -265,11 +343,11 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	chain := make([]schemas.Fallback, 0, len(fallbacks)+len(directions)+1)
 	appendUnique := func(fb schemas.Fallback) {
-		if fb.Provider == selected.Provider && fb.Model == selected.Model && fb.KeyID == selected.KeyID {
+		if sameDirection(fb, selected) {
 			return
 		}
 		if !slices.ContainsFunc(chain, func(x schemas.Fallback) bool {
-			return x.Provider == fb.Provider && x.Model == fb.Model && x.KeyID == fb.KeyID
+			return sameDirection(x, fb)
 		}) {
 			chain = append(chain, fb)
 		}
@@ -278,8 +356,13 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	// permission to prune a named request's explicitly configured fallbacks.
 	prune := cfg.PruneFailedFallbacks && (!named || cfg.AppendFallbacksToPinned || redirected)
 	for _, fb := range fallbacks {
+		if redirected && sameDirection(fb, original) {
+			// The original stays last even when the caller also listed it.
+			// Do not erase a separate keyed fallback.
+			continue
+		}
 		if prune {
-			if d := c.direction(ctx, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 {
+			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 {
 				continue
 			}
 		}
@@ -288,12 +371,12 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	if !named || checking || cfg.AppendFallbacksToPinned {
 		for _, d := range directions {
 			if d.score > 0 {
-				appendUnique(schemas.Fallback{Provider: d.provider, Model: model, Inferred: true})
+				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
 			}
 		}
 	}
 	if redirected {
-		appendUnique(schemas.Fallback{Provider: provider, Model: model})
+		appendUnique(original)
 	}
 	req.SetProvider(selected.Provider)
 	req.SetModel(selected.Model)

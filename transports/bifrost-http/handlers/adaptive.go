@@ -80,9 +80,10 @@ func RegisterAdaptiveRoutingRoutes(r *router.Router, c *adaptive.Controller, mid
 	})
 	register(fasthttp.MethodPost, "/api/adaptive-routing/conditions/clear", func(ctx *fasthttp.RequestCtx) {
 		var request struct {
-			Provider schemas.ModelProvider `json:"provider"`
-			KeyID    string                `json:"key_id"`
-			Model    string                `json:"model"`
+			Provider    schemas.ModelProvider `json:"provider"`
+			KeyID       string                `json:"key_id"`
+			Model       string                `json:"model"`
+			ConditionID json.RawMessage       `json:"condition_id"`
 		}
 		if len(ctx.PostBody()) > 0 {
 			if err := json.Unmarshal(ctx.PostBody(), &request); err != nil {
@@ -94,7 +95,26 @@ func RegisterAdaptiveRoutingRoutes(r *router.Router, c *adaptive.Controller, mid
 			SendError(ctx, 400, "provider and key_id must be specified together")
 			return
 		}
-		if err := c.Release(ctx, request.Provider, request.KeyID, request.Model); err != nil {
+		var err error
+		if request.ConditionID != nil {
+			var id string
+			if err := json.Unmarshal(request.ConditionID, &id); err != nil || id == "" {
+				SendError(ctx, 400, "condition_id must be a non-empty string")
+				return
+			}
+			if request.Provider != "" || request.KeyID != "" || request.Model != "" {
+				SendError(ctx, 400, "condition_id cannot be combined with a scope")
+				return
+			}
+			err = c.ReleaseCondition(ctx, id)
+		} else {
+			err = c.Release(ctx, request.Provider, request.KeyID, request.Model)
+		}
+		if errors.Is(err, adaptive.ErrHoldChanged) {
+			SendError(ctx, 409, "this hold changed; refresh before releasing it")
+			return
+		}
+		if err != nil {
 			SendError(ctx, 500, "could not persist held-key release")
 			return
 		}
@@ -109,6 +129,13 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 		KeyID: string(args.Peek("key_id")), Status: string(args.Peek("status")),
 		Scope: string(args.Peek("scope")), Search: string(args.Peek("q")),
 		Sort: string(args.Peek("sort")), Cursor: string(args.Peek("cursor")),
+	}
+	switch string(args.Peek("overlap")) {
+	case "true":
+		query.Overlap = true
+	case "", "false":
+	default:
+		return query, errors.New("overlap must be true or false")
 	}
 	var err error
 	if query.Limit, err = adaptiveIncidentLimit(args); err != nil {
@@ -138,6 +165,9 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 		if query.To, err = time.Parse(time.RFC3339, value); err != nil {
 			return query, errors.New("to must be an RFC3339 timestamp")
 		}
+	}
+	if query.Overlap && (query.From.IsZero() || query.To.IsZero()) {
+		return query, errors.New("overlap requires from and to")
 	}
 	if !query.From.IsZero() && !query.To.IsZero() && query.From.After(query.To) {
 		return query, errors.New("from must not be after to")

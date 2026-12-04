@@ -1035,6 +1035,41 @@ func (bc *BifrostContext) CalculateCostBreakdown(resp *BifrostResponse) *Bifrost
 	return catalog.CalculateRequestCostBreakdown(bc, resp)
 }
 
+// RoutingAllowedProviders returns the independent provider restriction, optionally
+// intersected with governance's projection for the routed model. A nil result means
+// unrestricted; a non-nil empty result means no provider may be selected.
+// The returned list is read-only.
+func (ctx *BifrostContext) RoutingAllowedProviders(includeGovernance bool) []ModelProvider {
+	if ctx == nil {
+		return nil
+	}
+	allowed, constrained := ctx.Value(BifrostContextKeyRoutingAllowedProviders).([]ModelProvider)
+	if constrained && len(allowed) == 0 {
+		return []ModelProvider{}
+	}
+	if !includeGovernance {
+		return allowed
+	}
+
+	governance, scoped := ctx.Value(BifrostContextKeyGovernanceRoutingAllowedProviders).([]ModelProvider)
+	if !scoped {
+		return allowed
+	}
+	if len(governance) == 0 {
+		return []ModelProvider{}
+	}
+	if !constrained {
+		return governance
+	}
+	common := make([]ModelProvider, 0, min(len(allowed), len(governance)))
+	for _, provider := range allowed {
+		if slices.Contains(governance, provider) {
+			common = append(common, provider)
+		}
+	}
+	return common
+}
+
 // AppendRoutingEngineLog appends a routing engine log entry to the context.
 // Parameters:
 //   - ctx: The Bifrost context
