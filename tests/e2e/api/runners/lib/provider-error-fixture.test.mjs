@@ -79,3 +79,36 @@ test("filtered Live create checks accounting events and unchanged command permis
   assert.equal(complete.status, 201);
   assert.equal((await complete.json()).transport.sdp, "invalid SDP answer");
 });
+
+test("native Gemini IMAGE fixture distinguishes intact synthetic replay from a lost signature", async (t) => {
+  const post = await startFixture(t);
+  const model = "upstream-429-ms~native-image-state";
+  const body = {
+    contents: [
+      { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: "aW1hZ2U=" }, thoughtSignature: "c2lnbmF0dXJl" }] },
+      { role: "user", parts: [{ text: "Continue" }] },
+    ],
+    generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
+  };
+  const path = "/v1beta/models/" + model + ":generateContent";
+  const intact = await post(body, path);
+  assert.equal(intact.status, 429);
+  assert.equal((await intact.json()).error.status, "RESOURCE_EXHAUSTED");
+  const lost = structuredClone(body);
+  delete lost.contents[0].parts[0].thoughtSignature;
+  assert.equal((await post(lost, path)).status, 429);
+  const countsURL = intact.url.replace(/\/v1beta\/models\/.*/, "/__hits");
+  const counts = (await (await fetch(countsURL)).json()).data[0].hits;
+  assert.equal(counts[model], 2);
+  assert.equal(counts[model + ":native-image-state-intact"], 1);
+});
+
+test("native Gemini IMAGE healthy sibling has a real local success response", async (t) => {
+  const post = await startFixture(t);
+  const response = await post({
+    contents: [{ role: "user", parts: [{ text: "Draw" }] }],
+    generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
+  }, "/v1beta/models/upstream-ok~native-image-healthy:generateContent");
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).candidates[0].content.parts[0].inlineData.data, "aW1hZ2U=");
+});

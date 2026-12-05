@@ -408,7 +408,7 @@ func TestRequestRequiresAffinity(t *testing.T) {
 	if !RequestRequiresAffinity(ctx, plain) {
 		t.Fatal("a raw-only SDK request has no complete typed projection")
 	}
-	ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyNormalized, true)
+	ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityPortable)
 	plain.ResponsesRequest.RawRequestBody = []byte(`{"input":"ordinary text"}`)
 	if RequestRequiresAffinity(ctx, plain) {
 		t.Fatal("normalized native plaintext remains portable")
@@ -3250,6 +3250,40 @@ func TestSessionAffinityDeclinedBindingChangesOnlyOnSuccess(t *testing.T) {
 	}
 }
 
+func TestSessionAffinityEmptyEligiblePoolObservesGeneration(t *testing.T) {
+	for _, finish := range []string{"success", "failure", "concurrent replacement"} {
+		t.Run(finish, func(t *testing.T) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			ctx := sessionCtx("cooldown")
+			route := routeOf(schemas.OpenAI, "gpt-4o")
+			key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+			_ = kv.SetWithTTL(key, "key-a", time.Hour)
+			// Adaptive filtering can decline every key while the ordinary
+			// selection path still serves the request on its sole key.
+			if _, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", nil); ok {
+				t.Fatal("empty pool returned a key")
+			}
+			if got, _ := SessionStateString(kv, key); got != "key-a" {
+				t.Fatalf("selection changed the binding: %q", got)
+			}
+			outcome := servedBy(route, "key-b", false)
+			want := "key-b"
+			if finish == "failure" {
+				outcome = schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+				want = "key-a"
+			} else if finish == "concurrent replacement" {
+				_ = kv.SetWithTTL(key, "key-c", time.Hour)
+				want = "key-c"
+			}
+			a.Observe(ctx, route, outcome)
+			if got, _ := SessionStateString(kv, key); got != want {
+				t.Fatalf("binding = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSessionAffinityLateFallbackKeepsNewKeyBinding(t *testing.T) {
 	kv := newMockKVStore()
 	a := testAffinity(kv)
@@ -3318,5 +3352,145 @@ func TestSessionAffinityExpiredAttemptCannotBindAgain(t *testing.T) {
 	a.Observe(fresh, route, servedBy(route, "key-b", false))
 	if got, _ := SessionStateString(kv, key); got != "key-b" {
 		t.Fatalf("fresh turn did not bind: %q", got)
+	}
+}
+
+func TestRequestRequiresAffinityNativePlacement(t *testing.T) {
+	for _, native := range []schemas.RequestAffinity{
+		schemas.RequestAffinityUnknown, schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation,
+		schemas.RequestAffinityRequired, schemas.RequestAffinity(99),
+	} {
+		t.Run(fmt.Sprint(native), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, native)
+			r := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{}}}
+			if got := RequestRequiresAffinity(ctx, r); got != (native != schemas.RequestAffinityPortable) {
+				t.Fatalf("native placement requirement = %v", got)
+			}
+			r.ResponsesRequest.Params.PreviousResponseID = schemas.Ptr("stored")
+			if !RequestRequiresAffinity(ctx, r) {
+				t.Fatal("native classification erased the typed continuation")
+			}
+			wantProof := native == schemas.RequestAffinityPortable || native == schemas.RequestAffinityContinuation
+			if got := requestHasOnlyContinuationReference(ctx, r); got != wantProof {
+				t.Fatalf("continuation-only proof = %v, want %v", got, wantProof)
+			}
+			r.ResponsesRequest.Params.ExtraParams = map[string]any{"environment_id": "stored-environment"}
+			if requestHasOnlyContinuationReference(ctx, r) {
+				t.Fatal("placing a continuation authorized an unrelated environment")
+			}
+		})
+	}
+	parent := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer parent.Cancel()
+	parent.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	parent.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityRequired)
+	parent.SetValue(requestAffinityRequiredKey, true)
+	child := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	defer child.Cancel()
+	ClearContextForInternalRequest(child)
+	plain := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{}}
+	if requestRequiresAffinity(child, plain) {
+		t.Fatal("an internal request inherited the caller's placement")
+	}
+	if child.Value(schemas.BifrostContextKeyRawRequestBodyAffinity) != nil {
+		t.Fatal("internal raw placement was not cleared")
+	}
+	if !requestRequiresAffinity(parent, plain) {
+		t.Fatal("clearing the child changed its parent")
+	}
+}
+
+func TestRequestRequiresAffinityMediaParams(t *testing.T) {
+	for name, request := range map[string]func(map[string]any) *schemas.BifrostRequest{
+		"speech": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{Params: &schemas.SpeechParameters{ExtraParams: p}}}
+		},
+		"transcription": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{TranscriptionRequest: &schemas.BifrostTranscriptionRequest{Params: &schemas.TranscriptionParameters{ExtraParams: p}}}
+		},
+		"image generation": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageGenerationRequest: &schemas.BifrostImageGenerationRequest{Params: &schemas.ImageGenerationParameters{ExtraParams: p}}}
+		},
+		"image edit": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageEditRequest: &schemas.BifrostImageEditRequest{Params: &schemas.ImageEditParameters{ExtraParams: p}}}
+		},
+		"video generation": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{VideoGenerationRequest: &schemas.BifrostVideoGenerationRequest{Params: &schemas.VideoGenerationParameters{ExtraParams: p}}}
+		},
+	} {
+		for _, tc := range []struct {
+			name   string
+			params map[string]any
+			want   bool
+		}{
+			{"plain hints", map[string]any{"previous_text": "files/not-a-resource", "seed": 12}, false},
+			{"empty samples", map[string]any{"previous_request_ids": []string{}}, false},
+			{"previous sample", map[string]any{"previous_request_ids": []string{"stored"}}, true},
+			{"next sample", map[string]any{"next_request_ids": []any{"stored"}}, true},
+			{"cached content", map[string]any{"cached_content": "cachedContents/stored"}, true},
+			{"draft task", map[string]any{"draft_task_id": "stored"}, true},
+			{"environment", map[string]any{"environment_id": "stored"}, true},
+			{"credit", map[string]any{"fallback_credit_token": "opaque"}, true},
+			{"private audio", map[string]any{"cloud_storage_url": "s3://account/audio.wav"}, true},
+			{"public audio", map[string]any{"cloud_storage_url": "https://example.com/audio.wav"}, false},
+			{"private audio pointer", map[string]any{"cloud_storage_url": schemas.Ptr("s3://account/audio.wav")}, true},
+			{"public audio pointer", map[string]any{"cloud_storage_url": schemas.Ptr("https://example.com/audio.wav")}, false},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				if got := RequestRequiresAffinity(nil, request(tc.params)); got != tc.want {
+					t.Fatalf("affinity = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+	r := &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{Params: &schemas.SpeechParameters{PronunciationDictionaryLocators: []schemas.SpeechPronunciationDictionaryLocator{{PronunciationDictionaryID: "stored"}}}}}
+	if !RequestRequiresAffinity(nil, r) {
+		t.Fatal("a stored pronunciation dictionary was portable")
+	}
+}
+
+func TestRequestRequiresAffinityReplayMetadata(t *testing.T) {
+	for name, annotation := range map[string]schemas.ResponsesOutputMessageContentTextAnnotation{
+		"file":               {FileID: schemas.Ptr("stored")},
+		"container":          {ContainerID: schemas.Ptr("stored")},
+		"encrypted citation": {EncryptedIndex: schemas.Ptr("opaque")},
+		"public citation":    {URL: schemas.Ptr("https://example.com"), Text: schemas.Ptr("plain")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Input: []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{annotation}}}}}}}}}
+			if got := RequestRequiresAffinity(nil, r); got != (name != "public citation") {
+				t.Fatalf("citation affinity = %v", got)
+			}
+		})
+	}
+	for _, kind := range []string{"direct", "code_execution_20260120"} {
+		r := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{Caller: &schemas.ResponsesToolCaller{Type: kind}}}}}}
+		if got := RequestRequiresAffinity(nil, r); got != (kind != "direct") {
+			t.Fatalf("caller %s affinity = %v", kind, got)
+		}
+	}
+}
+
+func TestRequestRequiresAffinityVoice(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		want     bool
+	}{
+		{schemas.Elevenlabs, true},
+		{"speech-endpoint", true},
+		{"", true},
+		{schemas.OpenAI, false},
+		{schemas.Gemini, false},
+	} {
+		r := &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{
+			Provider: tc.provider,
+			Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("selected-voice")}},
+		}}
+		if got := RequestRequiresAffinity(nil, r); got != tc.want {
+			t.Fatalf("%s voice affinity = %v, want %v", tc.provider, got, tc.want)
+		}
 	}
 }

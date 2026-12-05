@@ -21,9 +21,10 @@ import (
 const vertexInteractionsAPIVersion = "v1beta1"
 
 // useVertexInteractions reports whether a Responses request runs on Interactions: the shared rule,
-// limited to the models Vertex serves there (Gemini, and the agents).
+// limited to the models Vertex serves there (Gemini, and the agents). An explicit
+// serving endpoint takes precedence over that surface.
 func useVertexInteractions(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
-	if !gemini.ShouldUseGeminiInteractions(ctx, request) {
+	if schemas.GetVertexEndpoint(ctx) != nil || !gemini.ShouldUseGeminiInteractions(ctx, request) {
 		return false
 	}
 	return gemini.IsGeminiInteractionsAgentRequest(ctx, request) || schemas.IsGeminiModelFamily(ctx, request.Model)
@@ -162,10 +163,21 @@ func (provider *VertexProvider) continuationKeys(ctx *schemas.BifrostContext, re
 	// The read is the provider's own: what it learns, and an alias a failed attempt left, stay off the request.
 	readCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer readCtx.Cancel()
+	usesInteractions := func(key schemas.Key) bool {
+		readCtx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
+		resolved := *request
+		if alias := key.Aliases.ResolveConfig(request.Model); alias != nil {
+			resolved.Model = alias.ModelID
+			readCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: request.Model, Config: alias})
+		}
+		return useVertexInteractions(readCtx, &resolved)
+	}
 	at := func(i int) []schemas.Key {
 		kept := make([]schemas.Key, 0, len(keys))
 		for k := range keys {
-			if locations[k] == locations[i] {
+			// Sharing a project and region proves placement only for keys whose
+			// resolved alias sends this turn through the same Interactions surface.
+			if locations[k] == locations[i] && usesInteractions(keys[k]) {
 				kept = append(kept, keys[k])
 			}
 		}
@@ -178,13 +190,7 @@ func (provider *VertexProvider) continuationKeys(ctx *schemas.BifrostContext, re
 		if asked[locations[i]] || !slices.Contains(vertexInteractionsLocations, locations[i].region) {
 			continue
 		}
-		readCtx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
-		resolved := *request
-		if alias := key.Aliases.ResolveConfig(request.Model); alias != nil {
-			resolved.Model = alias.ModelID
-			readCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: request.Model, Config: alias})
-		}
-		if !useVertexInteractions(readCtx, &resolved) {
+		if !usesInteractions(key) {
 			continue
 		}
 		readCtx.ClearValue(schemas.BifrostContextKeyResolvedAlias) // the place already holds what it overrides

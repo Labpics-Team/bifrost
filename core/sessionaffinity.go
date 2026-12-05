@@ -159,7 +159,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 // served request refreshes its TTL. A binding outside the pool is remembered for
 // conditional replacement after success, without changing it during selection.
 func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, eligible []schemas.Key) (schemas.Key, bool) {
-	if a == nil || a.kv == nil || ctx == nil || len(eligible) == 0 {
+	if a == nil || a.kv == nil || ctx == nil {
 		return schemas.Key{}, false
 	}
 	key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)

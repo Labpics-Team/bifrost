@@ -1,7 +1,9 @@
 package bifrost
 
 import (
-	"strings"
+	"bytes"
+	"encoding/json"
+	"slices"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -34,16 +36,29 @@ func RequestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRe
 	if req == nil {
 		return false
 	}
-	if ctx != nil {
-		// The HTTP integrations attest that their parsed body was projected into
-		// the typed request. A raw-only SDK call has no such evidence. Do not
-		// parse its body again or infer portability from a partial typed shadow.
-		useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
-		normalized, _ := ctx.Value(schemas.BifrostContextKeyRawRequestBodyNormalized).(bool)
-		if useRaw && !normalized || isLargePayloadPassthrough(ctx) {
-			return true
-		}
+	if rawRequestAffinity(ctx) != schemas.RequestAffinityPortable {
+		return true
 	}
+	return typedRequestRequiresAffinity(req)
+}
+
+// Raw forwarding and the typed projection are independent sources of state.
+// Neither can make the other portable, even if a converter omitted its fields.
+func rawRequestAffinity(ctx *schemas.BifrostContext) schemas.RequestAffinity {
+	if ctx == nil {
+		return schemas.RequestAffinityPortable
+	}
+	if isLargePayloadPassthrough(ctx) {
+		return schemas.RequestAffinityRequired
+	}
+	if ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) != true {
+		return schemas.RequestAffinityPortable
+	}
+	affinity, _ := ctx.Value(schemas.BifrostContextKeyRawRequestBodyAffinity).(schemas.RequestAffinity)
+	return affinity
+}
+
+func typedRequestRequiresAffinity(req *schemas.BifrostRequest) bool {
 	if isKeyScopedLookupRequest(req) || isBatchRequestType(req.RequestType) ||
 		isContainerRequestType(req.RequestType) || isCachedContentRequestType(req.RequestType) ||
 		isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest ||
@@ -86,7 +101,7 @@ func RequestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRe
 			if m.Content != nil {
 				for _, part := range m.Content.ContentBlocks {
 					if part.File != nil && (affinityReference(part.File.FileID) || affinityResourceReference(part.File.FileURL)) ||
-						part.ImageURLStruct != nil && (affinityReference(part.ImageURLStruct.FileID) || affinityResourceURI(part.ImageURLStruct.URL)) {
+						part.ImageURLStruct != nil && (affinityReference(part.ImageURLStruct.FileID) || providerUtils.IsStoredResourceURI(part.ImageURLStruct.URL)) {
 						return true
 					}
 				}
@@ -150,6 +165,10 @@ func affinityResponsesInput(input []schemas.ResponsesMessage) bool {
 		if m.Content != nil && affinityResponseParts(m.Content.ContentBlocks) {
 			return true
 		}
+		if m.ResponsesToolMessage != nil && m.Caller != nil &&
+			(m.Caller.Type != "" && m.Caller.Type != "direct" || affinityReference(m.Caller.ToolID)) {
+			return true
+		}
 		if m.ResponsesToolMessage != nil && (affinitySignedCallID(m.CallID) ||
 			m.Output != nil && affinityResponseParts(m.Output.ResponsesFunctionToolCallOutputBlocks)) {
 			return true
@@ -160,6 +179,13 @@ func affinityResponsesInput(input []schemas.ResponsesMessage) bool {
 
 func affinityResponseParts(parts []schemas.ResponsesMessageContentBlock) bool {
 	for _, part := range parts {
+		if part.ResponsesOutputMessageContentText != nil {
+			for _, citation := range part.Annotations {
+				if affinityReference(citation.FileID) || affinityReference(citation.ContainerID) || affinityReference(citation.EncryptedIndex) {
+					return true
+				}
+			}
+		}
 		if affinityReference(part.FileID) || affinityReference(part.Signature) || affinityReference(part.EncryptedContent) ||
 			part.ResponsesOutputMessageContentCompaction != nil ||
 			part.ResponsesInputMessageContentBlockFile != nil && affinityResourceReference(part.FileURL) ||
@@ -175,12 +201,30 @@ func affinitySignedCallID(id *string) bool {
 }
 
 func affinityResourceReference(uri *string) bool {
-	return uri != nil && affinityResourceURI(*uri)
+	return uri != nil && providerUtils.IsStoredResourceURI(*uri)
 }
 
 // Resource access belongs to the input, including media operations that do not
 // carry conversation history. Inline bytes and public URLs remain portable.
 func affinityResourceInputs(req *schemas.BifrostRequest) bool {
+	if r := req.SpeechRequest; r != nil && r.Params != nil &&
+		(len(r.Params.PronunciationDictionaryLocators) > 0 || affinityExtraParams(r.Params.ExtraParams) ||
+			r.Params.VoiceConfig != nil && affinityReference(r.Params.VoiceConfig.Voice) &&
+			(r.Provider == schemas.Elevenlabs || !slices.Contains(schemas.StandardProviders, r.Provider))) {
+		return true
+	}
+	if r := req.TranscriptionRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
+		return true
+	}
+	if r := req.ImageGenerationRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
+		return true
+	}
+	if r := req.ImageEditRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
+		return true
+	}
+	if r := req.VideoGenerationRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
+		return true
+	}
 	if r := req.EmbeddingRequest; r != nil {
 		for _, item := range r.Input {
 			for _, part := range item.Content {
@@ -197,14 +241,14 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 	}
 	if r := req.ImageGenerationRequest; r != nil && r.Params != nil {
 		for _, uri := range r.Params.InputImages {
-			if affinityResourceURI(uri) {
+			if providerUtils.IsStoredResourceURI(uri) {
 				return true
 			}
 		}
 	}
 	if r := req.ImageEditRequest; r != nil && r.Input != nil {
 		for _, input := range r.Input.Images {
-			if affinityResourceURI(input.URL) {
+			if providerUtils.IsStoredResourceURI(input.URL) {
 				return true
 			}
 		}
@@ -213,7 +257,7 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 		(affinityResourceReference(r.Input.InputReference) || affinityResourceReference(r.Input.VideoURI)) {
 		return true
 	}
-	if r := req.VideoEditRequest; r != nil && r.Input != nil && (r.Input.Video.ID != "" || affinityResourceURI(r.Input.Video.URL)) {
+	if r := req.VideoEditRequest; r != nil && r.Input != nil && (r.Input.Video.ID != "" || providerUtils.IsStoredResourceURI(r.Input.Video.URL)) {
 		return true
 	}
 	if r := req.DecisionRequest; r != nil {
@@ -230,29 +274,6 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 		}
 	}
 	return false
-}
-
-// A provider file URI names stored data, unlike a public URL or inline data.
-// Cloud storage URIs likewise depend on the serving credential's access.
-func affinityResourceURI(uri string) bool {
-	if strings.HasPrefix(uri, "gs://") || strings.HasPrefix(uri, "s3://") || strings.HasPrefix(uri, "files/") {
-		return true
-	}
-	var rest string
-	if strings.HasPrefix(uri, "https://") {
-		rest = uri[len("https://"):]
-	} else if strings.HasPrefix(uri, "http://") {
-		rest = uri[len("http://"):]
-	} else {
-		// In particular, do not scan an inline data URI's encoded payload.
-		return false
-	}
-	host, path, _ := strings.Cut(rest, "/")
-	if !strings.EqualFold(host, "generativelanguage.googleapis.com") {
-		return false
-	}
-	_, resource, _ := strings.Cut(path, "/") // API version, then resource name.
-	return strings.HasPrefix(resource, "files/")
 }
 
 func affinityContainer(container any) bool {
@@ -274,6 +295,28 @@ func affinityContainer(container any) bool {
 	}
 }
 
+// Empty optional resource fields do not make a request stateful. A value of an
+// unknown representation cannot establish portability without parsing it again.
+func affinityExtraValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return v != ""
+	case *string:
+		return v != nil && *v != ""
+	case []string:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	case json.RawMessage:
+		v = bytes.TrimSpace(v)
+		return len(v) > 0 && !bytes.Equal(v, []byte("null")) && !bytes.Equal(v, []byte(`""`)) && !bytes.Equal(v, []byte("[]"))
+	default:
+		return true
+	}
+}
+
 func affinityExtraParams(params map[string]any) bool {
 	if len(params) == 0 {
 		return false
@@ -281,7 +324,7 @@ func affinityExtraParams(params map[string]any) bool {
 	if native := params["gemini_native_tools"]; native != nil {
 		if tools, ok := native.([]gemini.Tool); ok {
 			for _, tool := range tools {
-				if tool.Retrieval != nil {
+				if tool.RequestAffinity() != schemas.RequestAffinityPortable {
 					return true
 				}
 			}
@@ -291,11 +334,16 @@ func affinityExtraParams(params map[string]any) bool {
 			return true
 		}
 	}
-	for _, field := range []string{"previous_response_id", "conversation", "continuation_token", "cached_content", "cachedContent", "container"} {
-		value := params[field]
-		if value == nil || value == "" {
-			continue
+	for _, field := range []string{
+		"previous_response_id", "conversation", "continuation_token", "cached_content", "cachedContent", "container",
+		"environment", "environment_id", "fallback_credit_token", "previous_request_ids", "next_request_ids",
+		"pronunciation_dictionary_locators", "draft_task_id",
+	} {
+		if affinityExtraValue(params[field]) {
+			return true
 		}
+	}
+	if uri, ok := schemas.SafeExtractStringPointer(params["cloud_storage_url"]); ok && uri != nil && providerUtils.IsStoredResourceURI(*uri) {
 		return true
 	}
 	return false

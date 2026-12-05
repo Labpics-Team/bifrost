@@ -958,6 +958,18 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			return
 		}
 
+		// Classify the parsed native body before a converter can omit state it
+		// does not represent. Keep only the result, never the body or a resource ID.
+		// An unparsed body or unknown native type has no portability contract.
+		bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityUnknown)
+		if bifrostCtx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true && bodyParsed {
+			if native, ok := req.(interface {
+				RequestAffinity() schemas.RequestAffinity
+			}); ok {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, native.RequestAffinity())
+			}
+		}
+
 		// Convert the integration-specific request to Bifrost format (inference requests).
 		// Timed as a "convertor" overhead phase (nests under the root span via the tracer
 		// on the request ctx); folds into core when no trace is active.
@@ -983,10 +995,6 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		}
 		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && sendRawRequestBody {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
-			// The native converter preserves routing-relevant state in the typed
-			// request. Raw-only SDK calls have no such projection; an opaque body
-			// cannot establish that a different credential can serve it.
-			bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyNormalized, bodyParsed)
 		}
 
 		// Extract and parse fallbacks from the request if present

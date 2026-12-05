@@ -196,6 +196,19 @@ use a forbidden key or strip history to obtain permission to move. A native
 same-key repair keeps the original placement requirement even if that repair
 changes the replayed state.
 
+Native HTTP requests are classified before conversion. Speech, image and video
+converters can expose only part of the body while forwarding the original bytes;
+that partial view cannot authorize a different key. Signed media, stored files,
+reused environments, speech samples and pronunciation dictionaries keep their
+placement. An ElevenLabs voice ID can name a private or cloned voice, so changing
+accounts requires the same caution. An unresolved or custom speech provider's
+voice reference is likewise not assumed to be shared. An unparsed body, unknown native request type or opaque extension has
+no portability contract. Ordinary text, public media URLs and inline bytes remain
+portable. The native result and the typed request are checked together. A
+continuation-only result permits a provider lookup, but does not permit unrelated
+signed history or resources to move with it. Vertex lookup results include only
+keys whose resolved model and endpoint use the same Interactions API.
+
 Affinity still begins with the first successful result. Concurrent first requests
 can already be in flight on different keys before that binding exists; expiry,
 process-local state loss, an absent session ID and an explicit caller pin also

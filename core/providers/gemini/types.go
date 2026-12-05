@@ -1084,6 +1084,8 @@ type Tool struct {
 	// tool(s) to get external knowledge to answer the prompt. Retrieval results are presented
 	// to the model for generation.
 	Retrieval *Retrieval `json:"retrieval,omitempty"`
+	// FileSearch names stores on the serving account; preserve native options verbatim.
+	FileSearch json.RawMessage `json:"fileSearch,omitempty"`
 	// Optional. Google Search tool type. Specialized retrieval tool
 	// that is powered by Google Search.
 	GoogleSearch *GoogleSearch `json:"googleSearch,omitempty"`
@@ -1112,6 +1114,7 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		*Alias
 		// snake_case alternatives for the most commonly used fields
+		FileSearchSnake json.RawMessage `json:"file_search,omitempty"`
 		FunctionDeclarationsSnake  []*FunctionDeclaration `json:"function_declarations,omitempty"`
 		GoogleSearchSnake          *GoogleSearch          `json:"google_search,omitempty"`
 		GoogleSearchRetrievalSnake *GoogleSearchRetrieval `json:"google_search_retrieval,omitempty"`
@@ -1129,6 +1132,9 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	}
 
 	// Use snake_case if camelCase wasn't provided
+	if !hasJSONKey(data, "fileSearch") && aux.FileSearchSnake != nil {
+		t.FileSearch = aux.FileSearchSnake
+	}
 	if t.FunctionDeclarations == nil && aux.FunctionDeclarationsSnake != nil {
 		t.FunctionDeclarations = aux.FunctionDeclarationsSnake
 	}
@@ -2017,9 +2023,17 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		// (nested inside functionResponse.parts) with snake_case keys, unlike top-level parts.
 		// mediaResolution needs one for a separate reason: Google's own REST reference documents
 		// the per-part field as "media_resolution".
-		InlineDataSnake      *Blob                `json:"inline_data,omitempty"`
-		FileDataSnake        *FileData            `json:"file_data,omitempty"`
-		MediaResolutionSnake *PartMediaResolution `json:"media_resolution,omitempty"`
+		InlineDataSnake          *Blob                `json:"inline_data,omitempty"`
+		FileDataSnake            *FileData            `json:"file_data,omitempty"`
+		MediaResolutionSnake     *PartMediaResolution `json:"media_resolution,omitempty"`
+		ThoughtSignatureSnake    string               `json:"thought_signature,omitempty"`
+		ToolResponseSnake        *ToolResponse        `json:"tool_response,omitempty"`
+		ToolCallSnake            *ToolCall            `json:"tool_call,omitempty"`
+		FunctionResponseSnake    *FunctionResponse    `json:"function_response,omitempty"`
+		FunctionCallSnake        *FunctionCall        `json:"function_call,omitempty"`
+		ExecutableCodeSnake      *ExecutableCode      `json:"executable_code,omitempty"`
+		CodeExecutionResultSnake *CodeExecutionResult `json:"code_execution_result,omitempty"`
+		VideoMetadataSnake       *VideoMetadata       `json:"video_metadata,omitempty"`
 	}
 
 	var aux PartAlias
@@ -2028,13 +2042,16 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 	}
 
 	p.VideoMetadata = aux.VideoMetadata
+	if aux.VideoMetadataSnake != nil && !hasJSONKey(data, "videoMetadata") {
+		p.VideoMetadata = aux.VideoMetadataSnake
+	}
 	p.Thought = aux.Thought
 	p.InlineData = aux.InlineData
-	if p.InlineData == nil {
+	if aux.InlineDataSnake != nil && !hasJSONKey(data, "inlineData") {
 		p.InlineData = aux.InlineDataSnake
 	}
 	p.FileData = aux.FileData
-	if p.FileData == nil {
+	if aux.FileDataSnake != nil && !hasJSONKey(data, "fileData") {
 		p.FileData = aux.FileDataSnake
 	}
 	// Presence-based precedence, per snakecasekeypresence_test.go: an explicit camelCase
@@ -2045,13 +2062,36 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		p.MediaResolution = aux.MediaResolutionSnake
 	}
 	p.CodeExecutionResult = aux.CodeExecutionResult
+	if aux.CodeExecutionResultSnake != nil && !hasJSONKey(data, "codeExecutionResult") {
+		p.CodeExecutionResult = aux.CodeExecutionResultSnake
+	}
 	p.ExecutableCode = aux.ExecutableCode
+	if aux.ExecutableCodeSnake != nil && !hasJSONKey(data, "executableCode") {
+		p.ExecutableCode = aux.ExecutableCodeSnake
+	}
 	p.ToolCall = aux.ToolCall
+	if aux.ToolCallSnake != nil && !hasJSONKey(data, "toolCall") {
+		p.ToolCall = aux.ToolCallSnake
+	}
 	p.ToolResponse = aux.ToolResponse
+	if aux.ToolResponseSnake != nil && !hasJSONKey(data, "toolResponse") {
+		p.ToolResponse = aux.ToolResponseSnake
+	}
 	p.FunctionCall = aux.FunctionCall
+	if aux.FunctionCallSnake != nil && !hasJSONKey(data, "functionCall") {
+		p.FunctionCall = aux.FunctionCallSnake
+	}
 	p.FunctionResponse = aux.FunctionResponse
+	if aux.FunctionResponseSnake != nil && !hasJSONKey(data, "functionResponse") {
+		p.FunctionResponse = aux.FunctionResponseSnake
+	}
 	p.Text = aux.Text
 
+	// Protobuf JSON accepts both field spellings; an explicit canonical key wins.
+	if aux.ThoughtSignatureSnake != "" && !hasJSONKey(data, "thoughtSignature") {
+		aux.ThoughtSignature = aux.ThoughtSignatureSnake
+	}
+	p.ThoughtSignature = nil
 	if aux.ThoughtSignature != "" {
 		if aux.ThoughtSignature == skipThoughtSignatureValidator {
 			p.ThoughtSignature = []byte(skipThoughtSignatureValidator)

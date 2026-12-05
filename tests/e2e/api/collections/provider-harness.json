@@ -377383,7 +377383,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -377561,7 +377561,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -377738,7 +377738,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -377915,7 +377915,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -378092,7 +378092,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -378269,7 +378269,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -378446,7 +378446,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -378616,7 +378616,7 @@
                   "        var provider = name === 'a' ? state.provider : state.fallback;",
                   "        var response = await call('POST', BASE + '/api/providers', { provider: provider,",
                   "          custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "          network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "          network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "        status('setup: created isolated provider ' + name, response, 200);",
                   "        state.providers.push(provider);",
                   "        response = await call('POST', BASE + '/api/providers/' + provider + '/keys', {",
@@ -378679,7 +378679,7 @@
                   "      { name: state.a.name, aliases: { 'session-model': { model_id: state.refusedModel } } });",
                   "    status('the primary now refuses with 429', update, 200);",
                   "    var body = { model: state.provider + '/session-model', previous_response_id: first.id,",
-                  "      input: [{ role: 'user', content: 'continue' }], fallbacks: [{ provider: state.fallback, model: 'session-model' }] };",
+                  "      input: [{ role: 'user', content: 'continue' }], fallbacks: [state.fallback + '/session-model'] };",
                   "    var headers = { 'x-bf-session-id': state.session };",
                   "    var attempts = 0;",
                   "    for (var stream of [false, true]) {",
@@ -378792,7 +378792,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -378959,7 +378959,7 @@
                   "    try {",
                   "      var response = await call('POST', BASE + '/api/providers', { provider: state.provider,",
                   "        custom_provider_config: { base_provider_type: 'openai', is_key_less: false },",
-                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 1, retry_backoff_max: 1, default_request_timeout_in_seconds: 10 } });",
+                  "        network_config: { base_url: FIXTURE, max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } });",
                   "      status('setup: created isolated fixture provider', response, 200);",
                   "      for (var name of ['a', 'b']) {",
                   "        var aliases = { 'session-model': { model_id: state[name + 'Model'] } };",
@@ -379050,6 +379050,343 @@
                   "})();"
                 ]
               }
+            }
+          ]
+        },
+        {
+          "name": "Native Gemini IMAGE replay [SERIAL] (session-placement)",
+          "item": [
+            {
+              "name": "428.11 gemini native signed IMAGE 429 keeps its key and raw replay state [EXPECT-429] (session-placement)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-session-id",
+                    "value": "{{sessionPlacementSession}}"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"inlineData\": {\n            \"mimeType\": \"image/png\",\n            \"data\": \"aW1hZ2U=\"\n          },\n          \"thoughtSignature\": \"c2lnbmF0dXJl\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Continue\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"responseModalities\": [\n      \"TEXT\",\n      \"IMAGE\"\n    ]\n  },\n  \"fallbacks\": [\n    \"{{sessionPlacementFallback}}/session-image\"\n  ]\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models/gemini/session-image:generateContent",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models",
+                    "gemini",
+                    "session-image:generateContent"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                      "  pm.execution.skipRequest();",
+                      "} else {",
+                      "  (async function () {",
+                      "    var tag = Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                      "    var state = { provider: 'gemini', fallback: 'harness-native-image-' + tag, providers: [],",
+                      "      session: 'native-image-placement-' + tag, aModel: 'upstream-429-ms~' + tag + '-a',",
+                      "      bModel: 'upstream-ok~' + tag + '-b', fModel: 'upstream-ok~' + tag + '-fallback' };",
+                      "    pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    pm.variables.set('sessionPlacementSession', state.session);",
+                      "    pm.variables.set('sessionPlacementFallback', state.fallback);",
+                      "    try {",
+                      "      var absent = await call('GET', BASE + '/api/providers/gemini', null);",
+                      "      status('setup: native gemini provider is absent; never replace shared configuration', absent, 404);",
+                      "      for (var provider of [state.provider, state.fallback]) {",
+                      "        var config = { provider: provider, network_config: { base_url: FIXTURE + '/v1beta',",
+                      "          max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } };",
+                      "        if (provider === state.fallback) config.custom_provider_config = { base_provider_type: 'gemini', is_key_less: false };",
+                      "        var created = await call('POST', BASE + '/api/providers', config);",
+                      "        status('setup: created isolated local IMAGE provider', created, 200);",
+                      "        state.providers.push(provider);",
+                      "      }",
+                      "      for (var name of ['a', 'b', 'f']) {",
+                      "        var owner = name === 'f' ? state.fallback : state.provider;",
+                      "        var response = await call('POST', BASE + '/api/providers/' + owner + '/keys', {",
+                      "          name: 'native-image-' + tag + '-' + name, value: 'test-key', models: ['session-image'],",
+                      "          aliases: { 'session-image': { model_id: state[name + 'Model'] } }, weight: name === 'b' ? 0 : 1 });",
+                      "        status('setup: created isolated IMAGE key ' + name, response, 200);",
+                      "        state[name] = response.json();",
+                      "      }",
+                      "      pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    } catch (error) {",
+                      "      pm.test('native IMAGE fixture setup completed', function () { pm.expect.fail(String(error)); });",
+                      "      await cleanup(state);",
+                      "      pm.execution.skipRequest();",
+                      "    }",
+                      "  })();",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "var state = JSON.parse(pm.variables.get('sessionPlacement') || 'null');",
+                      "(async function () {",
+                      "  try {",
+                      "    if (!state || !state.a || !state.b || !state.f) throw new Error('fixture keys were not created');",
+                      "    status('native signed IMAGE preserves the primary rate limit', pm.response, 429);",
+                      "    equal('the native rate limit is reported', pm.response.json().error.status, 'RESOURCE_EXHAUSTED');",
+                      "    var response = await call('GET', FIXTURE + '/__hits', null);",
+                      "    status('read actual local upstream attempts', response, 200);",
+                      "    var hits = response.json().data[0].hits;",
+                      "    equal('primary native IMAGE upstream attempts', hits[state.aModel] || 0, 2);",
+                      "    equal('healthy sibling receives no replay state', hits[state.bModel] || 0, 0);",
+                      "    equal('configured fallback receives no replay state', hits[state.fModel] || 0, 0);",
+                      "    equal('every dispatched IMAGE request retains signed inline data and native modalities',",
+                      "      hits[state.aModel + ':native-image-state-intact'] || 0, 2);",
+                      "  } catch (error) {",
+                      "    pm.test('native IMAGE placement sequence completed', function () { pm.expect.fail(String(error)); });",
+                      "  } finally {",
+                      "    await cleanup(state);",
+                      "  }",
+                      "})();"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "428.12 gemini native signed IMAGE stream is unsupported without upstream replay [EXPECT-500] (session-placement)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-session-id",
+                    "value": "{{sessionPlacementSession}}"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"inlineData\": {\n            \"mimeType\": \"image/png\",\n            \"data\": \"aW1hZ2U=\"\n          },\n          \"thoughtSignature\": \"c2lnbmF0dXJl\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Continue\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"responseModalities\": [\n      \"TEXT\",\n      \"IMAGE\"\n    ]\n  },\n  \"fallbacks\": [\n    \"{{sessionPlacementFallback}}/session-image\"\n  ]\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models/gemini/session-image:streamGenerateContent?alt=sse",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models",
+                    "gemini",
+                    "session-image:streamGenerateContent"
+                  ],
+                  "query": [
+                    {
+                      "key": "alt",
+                      "value": "sse"
+                    }
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                      "  pm.execution.skipRequest();",
+                      "} else {",
+                      "  (async function () {",
+                      "    var tag = Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                      "    var state = { provider: 'gemini', fallback: 'harness-native-image-' + tag, providers: [],",
+                      "      session: 'native-image-placement-' + tag, aModel: 'upstream-429-ms~' + tag + '-a',",
+                      "      bModel: 'upstream-ok~' + tag + '-b', fModel: 'upstream-ok~' + tag + '-fallback' };",
+                      "    pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    pm.variables.set('sessionPlacementSession', state.session);",
+                      "    pm.variables.set('sessionPlacementFallback', state.fallback);",
+                      "    try {",
+                      "      var absent = await call('GET', BASE + '/api/providers/gemini', null);",
+                      "      status('setup: native gemini provider is absent; never replace shared configuration', absent, 404);",
+                      "      for (var provider of [state.provider, state.fallback]) {",
+                      "        var config = { provider: provider, network_config: { base_url: FIXTURE + '/v1beta',",
+                      "          max_retries: 1, retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } };",
+                      "        if (provider === state.fallback) config.custom_provider_config = { base_provider_type: 'gemini', is_key_less: false };",
+                      "        var created = await call('POST', BASE + '/api/providers', config);",
+                      "        status('setup: created isolated local IMAGE provider', created, 200);",
+                      "        state.providers.push(provider);",
+                      "      }",
+                      "      for (var name of ['a', 'b', 'f']) {",
+                      "        var owner = name === 'f' ? state.fallback : state.provider;",
+                      "        var response = await call('POST', BASE + '/api/providers/' + owner + '/keys', {",
+                      "          name: 'native-image-' + tag + '-' + name, value: 'test-key', models: ['session-image'],",
+                      "          aliases: { 'session-image': { model_id: state[name + 'Model'] } }, weight: name === 'b' ? 0 : 1 });",
+                      "        status('setup: created isolated IMAGE key ' + name, response, 200);",
+                      "        state[name] = response.json();",
+                      "      }",
+                      "      pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    } catch (error) {",
+                      "      pm.test('native IMAGE fixture setup completed', function () { pm.expect.fail(String(error)); });",
+                      "      await cleanup(state);",
+                      "      pm.execution.skipRequest();",
+                      "    }",
+                      "  })();",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "var state = JSON.parse(pm.variables.get('sessionPlacement') || 'null');",
+                      "(async function () {",
+                      "  try {",
+                      "    if (!state || !state.a || !state.b || !state.f) throw new Error('fixture keys were not created');",
+                      "    status('native IMAGE streaming retains its unsupported-operation refusal', pm.response, 500);",
+                      "    pm.test('the refusal names the unsupported native IMAGE stream', function () { pm.expect(pm.response.json().error.message).to.match(/image.*stream.*not supported.*gemini provider/i); });",
+                      "    var response = await call('GET', FIXTURE + '/__hits', null);",
+                      "    status('read actual local upstream attempts', response, 200);",
+                      "    var hits = response.json().data[0].hits;",
+                      "    equal('primary native IMAGE upstream attempts', hits[state.aModel] || 0, 0);",
+                      "    equal('healthy sibling receives no replay state', hits[state.bModel] || 0, 0);",
+                      "    equal('configured fallback receives no replay state', hits[state.fModel] || 0, 0);",
+                      "    equal('every dispatched IMAGE request retains signed inline data and native modalities',",
+                      "      hits[state.aModel + ':native-image-state-intact'] || 0, 0);",
+                      "  } catch (error) {",
+                      "    pm.test('native IMAGE placement sequence completed', function () { pm.expect.fail(String(error)); });",
+                      "  } finally {",
+                      "    await cleanup(state);",
+                      "  }",
+                      "})();"
+                    ]
+                  }
+                }
+              ]
             }
           ]
         }

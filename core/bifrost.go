@@ -12218,9 +12218,14 @@ func requestHasOnlyContinuationReference(ctx *schemas.BifrostContext, req *schem
 	if !affinityReference(p.PreviousResponseID) {
 		return false
 	}
+	switch rawRequestAffinity(ctx) {
+	case schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation:
+	default:
+		return false
+	}
 	p.PreviousResponseID = nil
 	r.Params = &p
-	return !RequestRequiresAffinity(ctx, &schemas.BifrostRequest{RequestType: req.RequestType, ResponsesRequest: &r})
+	return !typedRequestRequiresAffinity(&schemas.BifrostRequest{RequestType: req.RequestType, ResponsesRequest: &r})
 }
 
 // keySupportsRequest is the single native predicate for selectable credentials.

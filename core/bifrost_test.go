@@ -10293,7 +10293,7 @@ func TestKeyAliasResolvesAdvisorToolModel(t *testing.T) {
 		if raw {
 			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 			// newRequest supplies the parsed HTTP projection of this same body.
-			ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyNormalized, true)
+			ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityPortable)
 		}
 		_, bifrostErr := client.ResponsesRequest(ctx, request)
 		return bifrostErr

@@ -2386,16 +2386,19 @@ func (*codexPassthroughReceipt) PostLLMHook(_ *schemas.BifrostContext, resp *sch
 
 type placementReceipt struct {
 	codexPassthroughReceipt
-	raw        bool
-	normalized bool
-	required   bool
+	raw bool
+	classified bool
+	affinity schemas.RequestAffinity
+	required bool
 }
 
 func (*placementReceipt) GetName() string { return "synthetic-placement-receipt" }
 
 func (p *placementReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	p.raw, _ = ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
-	p.normalized, _ = ctx.Value(schemas.BifrostContextKeyRawRequestBodyNormalized).(bool)
+	native, ok := ctx.Value(schemas.BifrostContextKeyRawRequestBodyAffinity).(schemas.RequestAffinity)
+	p.classified = ok && native != schemas.RequestAffinityUnknown
+	p.affinity = native
 	p.required = bifrost.RequestRequiresAffinity(ctx, req)
 	return p.codexPassthroughReceipt.PreLLMHook(ctx, req)
 }
@@ -2405,10 +2408,14 @@ func (p *placementReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 // cannot become portable because the converter omitted one of its native parts.
 func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		body      string
-		anthropic bool
-		required  bool
+		name        string
+		body        string
+		anthropic   bool
+		elevenlabs  bool
+		interactions bool
+		affinity schemas.RequestAffinity
+		required    bool
+		requestType schemas.RequestType
 	}{
 		{name: "Gemini plain text", body: `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`},
 		{name: "Gemini signed reasoning", required: true, body: `{"contents":[{"role":"model","parts":[{"thought":true,"text":"reasoning","thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
@@ -2416,6 +2423,32 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 		{name: "Gemini signed function call", required: true, body: `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
 		{name: "Gemini stored file", required: true, body: `{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/example"}},{"text":"read"}]}]}`},
 		{name: "Gemini project retrieval", required: true, body: `{"contents":[{"role":"user","parts":[{"text":"find"}]}],"tools":[{"retrieval":{"vertexAiSearch":{"datastore":"projects/example/locations/global/collections/default_collection/dataStores/test"}}}]}`},
+		{name: "Gemini image generation stored file", required: true, requestType: schemas.ImageGenerationRequest, body: `{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/example"}},{"text":"edit"}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`},
+		{name: "Gemini image edit signed history", required: true, requestType: schemas.ImageEditRequest, body: `{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="},"thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"edit"}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`},
+		{name: "Gemini image edit inline bytes", requestType: schemas.ImageEditRequest, body: `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="}},{"text":"edit"}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`},
+		{name: "Gemini image generation plain text", requestType: schemas.ImageGenerationRequest, body: `{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"generationConfig":{"responseModalities":["IMAGE"]}}`},
+		{name: "Gemini speech signed history", required: true, requestType: schemas.SpeechRequest, body: `{"contents":[{"role":"model","parts":[{"text":"history","thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"speak"}]}],"generationConfig":{"responseModalities":["AUDIO"]}}`},
+		{name: "Gemini speech plain text", requestType: schemas.SpeechRequest, body: `{"contents":[{"role":"user","parts":[{"text":"speak"}]}],"generationConfig":{"responseModalities":["AUDIO"]}}`},
+		{name: "Gemini transcription stored file", required: true, requestType: schemas.TranscriptionRequest, body: `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"YXVkaW8="}},{"fileData":{"mimeType":"application/pdf","fileUri":"gs://private/context.pdf"}},{"text":"transcribe"}]}]}`},
+		{name: "Gemini transcription inline bytes", requestType: schemas.TranscriptionRequest, body: `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"YXVkaW8="}},{"text":"transcribe"}]}]}`},
+		{name: "Gemini speech cached content", required: true, requestType: schemas.SpeechRequest, body: `{"contents":[{"role":"user","parts":[{"text":"speak"}]}],"cachedContent":"cachedContents/stored","generationConfig":{"responseModalities":["AUDIO"]}}`},
+		{name: "Gemini image continuation", required: true, requestType: schemas.ImageGenerationRequest, body: `{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"continuationToken":"stored-token","generationConfig":{"responseModalities":["IMAGE"]}}`},
+		{name: "Gemini image tool file", required: true, requestType: schemas.ImageGenerationRequest, body: `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"context"},"parts":[{"fileData":{"mimeType":"image/png","fileUri":"files/stored"}}]}},{"text":"draw"}]}],"generationConfig":{"responseModalities":["IMAGE"]}}`},
+		{name: "Gemini speech project retrieval", required: true, requestType: schemas.SpeechRequest, body: `{"contents":[{"role":"user","parts":[{"text":"speak"}]}],"tools":[{"retrieval":{"vertexAiSearch":{"datastore":"projects/example/locations/global/collections/default_collection/dataStores/test"}}}],"generationConfig":{"responseModalities":["AUDIO"]}}`},
+		{name: "ElevenLabs selected voice", elevenlabs: true, required: true, body: `{"model_id":"elevenlabs/eleven_v3","text":"hello","previous_text":"earlier words"}`},
+		{name: "ElevenLabs previous sample", elevenlabs: true, required: true, body: `{"model_id":"elevenlabs/eleven_v3","text":"hello","previous_request_ids":["stored-sample"]}`},
+		{name: "ElevenLabs next sample", elevenlabs: true, required: true, body: `{"model_id":"elevenlabs/eleven_v3","text":"hello","next_request_ids":["stored-sample"]}`},
+		{name: "ElevenLabs dictionary", elevenlabs: true, required: true, body: `{"model_id":"elevenlabs/eleven_v3","text":"hello","pronunciation_dictionary_locators":[{"pronunciation_dictionary_id":"stored-dictionary"}]}`},
+		{name: "Gemini snake signature", required: true, body: `{"contents":[{"role":"model","parts":[{"thought":true,"text":"reason","thought_signature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
+		{name: "Gemini stored search", required: true, body: `{"contents":[{"parts":[{"text":"find"}]}],"tools":[{"fileSearch":{"fileSearchStoreNames":["fileSearchStores/private"]}}]}`},
+		{name: "Gemini speech stored search", required: true, requestType: schemas.SpeechRequest, body: `{"contents":[{"parts":[{"text":"speak"}]}],"tools":[{"file_search":{"file_search_store_names":["fileSearchStores/private"]}}],"generationConfig":{"responseModalities":["AUDIO"]}}`},
+		{name: "Interactions plain", interactions: true, affinity: schemas.RequestAffinityPortable, body: `{"model":"gemini/gemini-2.5-flash","input":"hello"}`},
+		{name: "Interactions continuation", interactions: true, required: true, affinity: schemas.RequestAffinityContinuation, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","previous_interaction_id":"stored"}`},
+		{name: "Interactions environment", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","environment":"env-stored"}`},
+		{name: "Interactions continuation with environment", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","previous_interaction_id":"stored","environment_id":"env-stored"}`},
+		{name: "Interactions omitted native history", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":[{"type":"google_search_call","id":"stored"},{"type":"text","text":"hello"}]}`},
+		{name: "Anthropic encrypted citation", anthropic: true, required: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"assistant","content":[{"type":"text","text":"answer","citations":[{"type":"web_search_result_location","cited_text":"source","encrypted_index":"opaque","url":"https://example.com"}]}]},{"role":"user","content":"continue"}]}`},
+		{name: "Anthropic fallback credit", anthropic: true, required: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"user","content":"hello"}],"fallback_credit_token":"opaque"}`},
 		{name: "Anthropic plain text", anthropic: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}`},
 		{name: "Anthropic signed reasoning", anthropic: true, required: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"signature"}]},{"role":"user","content":"continue"}]}`},
 	} {
@@ -2425,6 +2458,8 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 				var account schemas.Account = geminiPassthroughAccount{}
 				if tc.anthropic {
 					account = passthroughTestAccount{baseURL: "http://127.0.0.1:1"}
+				} else if tc.elevenlabs {
+					account = elevenlabsAccount{baseURL: "http://127.0.0.1:1", models: schemas.WhiteList{}}
 				}
 				client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: account, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
 				require.NoError(t, err)
@@ -2440,6 +2475,13 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 					if stream {
 						body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 					}
+				} else if tc.elevenlabs {
+					NewElevenlabsRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+					path := "/elevenlabs/v1/text-to-speech/synthetic-voice"
+					if stream {
+						path += "/stream"
+					}
+					ctx.Request.SetRequestURI(path)
 				} else {
 					NewGenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
 					action := "generateContent"
@@ -2447,6 +2489,12 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 						action = "streamGenerateContent"
 					}
 					ctx.Request.SetRequestURI("/genai/v1beta/models/gemini/gemini-2.5-flash:" + action)
+					if tc.interactions {
+						ctx.Request.SetRequestURI("/genai/v1beta/interactions")
+						if stream {
+							body = strings.TrimSuffix(body, "}") + `,"stream":true}`
+						}
+					}
 					ctx.Request.Header.Set("x-model-provider", "gemini")
 				}
 				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
@@ -2455,8 +2503,18 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 				r.Handler(&ctx)
 				require.NotNil(t, plugin.request, string(ctx.Response.Body()))
 				require.True(t, plugin.raw, "the real native forwarding path was not exercised")
-				require.True(t, plugin.normalized, "a parsed native request was indistinguishable from an opaque raw-only call")
+				require.True(t, plugin.classified, "a parsed native request was indistinguishable from an opaque raw-only call")
+				if tc.affinity != schemas.RequestAffinityUnknown {
+					require.Equal(t, tc.affinity, plugin.affinity)
+				}
 				require.Equal(t, tc.required, plugin.required, "conversion changed whether the request can move to another credential")
+				if tc.requestType != "" {
+					wantType := tc.requestType
+					if stream {
+						wantType = schemas.RequestType(string(wantType) + "_stream")
+					}
+					require.Equal(t, wantType, plugin.request.RequestType, "the intended native converter was not exercised")
+				}
 			})
 		}
 	}

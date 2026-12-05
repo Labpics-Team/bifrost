@@ -154,12 +154,17 @@
       "TestSessionAffinitySingleKeyBindingIsRefreshed",
       "TestSessionAffinityLateOutcomeKeepsNewBinding",
       "TestSessionAffinityDeclinedBindingChangesOnlyOnSuccess",
+      "TestSessionAffinityEmptyEligiblePoolObservesGeneration",
       "TestSessionAffinityLateFallbackKeepsNewKeyBinding",
       "TestSessionAffinityLegacyStoreKeepsFirstWriter",
       "TestSessionAffinityExpiredAttemptCannotBindAgain",
       "TestScenarioSingleKeyProviderRefreshesTheKeyBinding",
       "TestResponsesFallbackDoesNotMoveEncryptedContent",
-      "TestRequestRequiresAffinityResourceInputs"
+      "TestRequestRequiresAffinityResourceInputs",
+      "TestRequestRequiresAffinityNativePlacement",
+      "TestRequestRequiresAffinityMediaParams",
+      "TestRequestRequiresAffinityReplayMetadata",
+      "TestRequestRequiresAffinityVoice"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -215,7 +220,9 @@
     ],
     "github.com/maximhq/bifrost/core/providers/anthropic": [
       "TestToAnthropicChatCompletionError",
-      "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage"
+      "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage",
+      "TestAnthropicRequestAffinity",
+      "TestAnthropicTextRequestAffinity"
     ],
     "github.com/maximhq/bifrost/framework/configstore": [
       "TestOIDCConfig",
@@ -352,7 +359,9 @@
       "TestMCPDiscoverySkipsAmbiguousListEntries"
     ],
     "github.com/maximhq/bifrost/core/providers/vertex": [
-      "TestVertexInteractionsResolveContinuationKeys"
+      "TestVertexInteractionsResolveContinuationKeys",
+      "TestVertexInteractionsContinuationKeysUseDispatch",
+      "TestUseVertexInteractions"
     ],
     "github.com/maximhq/bifrost/framework/kvstore": [
       "TestStoreVersionedUpdatesFenceReplacedAndRemoteValues",
@@ -362,7 +371,11 @@
     "github.com/maximhq/bifrost/core/providers/gemini": [
       "TestGenAINativeHistoryPreservesPlacementState",
       "TestGenAINativeToolHistoryIsNotTrailingReasoning",
-      "TestGenAINativeThoughtImageKeepsPayload"
+      "TestGenAINativeThoughtImageKeepsPayload",
+      "TestNativeRequestAffinity"
+    ],
+    "github.com/maximhq/bifrost/core/providers/bedrock": [
+      "TestBedrockConverseRequestAffinity"
     ]
   }
 }

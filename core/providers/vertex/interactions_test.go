@@ -61,6 +61,13 @@ func TestUseVertexInteractions(t *testing.T) {
 	routed.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
 	assert.True(t, useVertexInteractions(routed, &schemas.BifrostResponsesRequest{Model: "gemini-3.8-flash"}))
 	assert.False(t, useVertexInteractions(routed, &schemas.BifrostResponsesRequest{Model: "claude-sonnet-5-5"}))
+	routed.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{
+		ModelID: "gemini-3.8-flash",
+		VertexAliasCfg: &schemas.VertexAliasCfg{VertexEndpoint: &schemas.VertexEndpoint{
+			EndpointID: "deployment", Format: schemas.VertexEndpointOpenAIChat,
+		}},
+	}})
+	assert.False(t, useVertexInteractions(routed, withPrevious("gemini-3.8-flash")), "an explicit serving endpoint takes precedence over Interactions")
 }
 
 // TestUseVertexInteractionsCustomAgent pins that an agent under the caller's own name, which the model
@@ -222,6 +229,10 @@ func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
 	aliased.Aliases = schemas.KeyAliases{"fast": {ModelID: model, ProjectID: schemas.NewSecretVar("alias-project"), Region: schemas.NewSecretVar("eu")}}
 	plain := p1
 	plain.Aliases = schemas.KeyAliases{"fast": {ModelID: model}}
+	endpoint := p2
+	endpoint.Aliases = schemas.KeyAliases{"fast": {ModelID: model, VertexAliasCfg: &schemas.VertexAliasCfg{
+		VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "deployment", Format: schemas.VertexEndpointOpenAIChat},
+	}}}
 	path := func(project, region string) string {
 		return "/v1beta1/projects/" + project + "/locations/" + region + "/interactions/" + previous
 	}
@@ -258,6 +269,8 @@ func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
 			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
 		{name: "unsupported model", home: "/", model: "claude-sonnet-5", previous: previous,
 			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
+		{name: "custom endpoint does not read or confirm an interaction", home: "/", model: "fast", previous: previous,
+			keys: []schemas.Key{endpoint}, want: []schemas.Key{endpoint}},
 		{name: "no previous turn", home: "/", model: model,
 			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
 	}
@@ -287,6 +300,91 @@ func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
 			assert.Same(t, staleAlias, schemas.GetResolvedAlias(ctx), "the lookup must not replace the caller's alias")
 			assert.Nil(t, ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders), "lookup headers stay off the request")
 		})
+	}
+}
+
+// TestVertexInteractionsContinuationKeysUseDispatch pins the proof to the actual
+// Responses surface of every returned key, even when their project and region match.
+func TestVertexInteractionsContinuationKeysUseDispatch(t *testing.T) {
+	const model = "gemini-3.6-flash"
+	const previous = "v1_previous"
+	const collection = "/v1beta1/projects/p1/locations/global/interactions"
+	for _, tc := range []struct {
+		name  string
+		alias schemas.AliasConfig
+	}{
+		{name: "different model family", alias: schemas.AliasConfig{ModelID: "claude-sonnet-5"}},
+		{name: "explicit model family", alias: schemas.AliasConfig{ModelID: model, ModelFamily: schemas.Ptr(schemas.ModelFamilyAnthropic)}},
+		{name: "custom endpoint", alias: schemas.AliasConfig{ModelID: model, VertexAliasCfg: &schemas.VertexAliasCfg{
+			VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "deployment", Format: schemas.VertexEndpointOpenAIChat},
+		}}},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(tc.name+"/stream="+strconv.FormatBool(stream), func(t *testing.T) {
+				var reads, creates atomic.Int32
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet {
+						reads.Add(1)
+						assert.Equal(t, collection+"/"+previous, r.URL.Path)
+					} else {
+						creates.Add(1)
+						assert.Equal(t, http.MethodPost, r.Method)
+						assert.Equal(t, collection, r.URL.Path, "a confirmed key must create through Interactions")
+						body, err := io.ReadAll(r.Body)
+						assert.NoError(t, err)
+						assert.Equal(t, previous, gjson.GetBytes(body, "previous_interaction_id").String(), "the dispatched turn must retain its stored parent")
+						assert.Equal(t, model, gjson.GetBytes(body, "model").String())
+						if stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = io.WriteString(w, "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"v1_next\",\"status\":\"in_progress\",\"model\":\""+model+"\"}}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"v1_next\",\"status\":\"completed\",\"model\":\""+model+"\"}}\n\n")
+							return
+						}
+					}
+					_, _ = io.WriteString(w, `{"id":"v1_next","object":"interaction","model":"`+model+`","status":"completed","steps":[]}`)
+				}))
+				defer server.Close()
+				client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) }, TLSConfig: &tls.Config{InsecureSkipVerify: true}}
+				provider := &VertexProvider{client: client, streamingClient: client}
+				config := &schemas.VertexKeyConfig{ProjectID: *schemas.NewSecretVar("p1"), Region: *schemas.NewSecretVar("global"), AuthCredentials: *schemas.NewSecretVar(`{"type":"service_account"}`)}
+				other := schemas.Key{ID: "other-surface", VertexKeyConfig: config, Aliases: schemas.KeyAliases{"fast": tc.alias}}
+				interaction := schemas.Key{ID: "interactions", VertexKeyConfig: config, Aliases: schemas.KeyAliases{"fast": {ModelID: model}}}
+				provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(interaction)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", TokenType: "Bearer"}))
+				request := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "fast", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr(previous)},
+					Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}}
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				for _, keys := range [][]schemas.Key{{other, interaction}, {interaction, other}} {
+					kept, placed, bifrostErr := provider.ResolveContinuationKeys(ctx, request, keys)
+					require.Nil(t, bifrostErr)
+					require.True(t, placed)
+					require.Equal(t, []schemas.Key{interaction}, kept, "shared location does not establish a shared serving surface")
+					for _, key := range kept {
+						// Apply the key alias as core does immediately before provider dispatch.
+						alias := key.Aliases.ResolveConfig(request.Model)
+						resolved := *request
+						resolved.Model = alias.ModelID
+						ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: request.Model, Config: alias})
+						if stream {
+							chunks, err := provider.ResponsesStream(ctx, func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+								return response, err
+							}, nil, key, &resolved)
+							require.Nil(t, err)
+							require.NotNil(t, chunks)
+							for chunk := range chunks {
+								require.Nil(t, chunk.BifrostError)
+							}
+						} else {
+							response, err := provider.Responses(ctx, key, &resolved)
+							require.Nil(t, err)
+							require.NotNil(t, response)
+						}
+					}
+				}
+				assert.EqualValues(t, 2, reads.Load())
+				assert.EqualValues(t, 2, creates.Load())
+			})
+		}
 	}
 }
 
