@@ -35,7 +35,7 @@ type VertexAuthType = "service_account" | "service_account_json" | "api_key" | "
 // Select value for "no key-level service tier"; Radix Select reserves the empty string.
 const NO_SERVICE_TIER = "__none__";
 
-const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer"];
+export const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer"];
 
 interface Props {
 	control: Control<any>;
@@ -425,7 +425,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							<FormItem>
 								<FormLabel>{t("providers.name")}</FormLabel>
 								<FormControl>
-									<Input placeholder={t("providers.keys.productionKeyPlaceholder")} type="text" {...field} />
+									<Input placeholder={t("providers.bulk.autoName")} type="text" {...field} />
 								</FormControl>
 								<FormMessage />
 							</FormItem>

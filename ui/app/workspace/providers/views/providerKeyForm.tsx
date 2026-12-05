@@ -26,7 +26,7 @@ interface Props {
 
 // Create a simple form schema using only ModelProviderKeySchema
 const providerKeyFormSchema = z.object({
-	key: modelProviderKeySchema,
+	key: modelProviderKeySchema.safeExtend({ name: z.string() }),
 });
 
 type ProviderKeyFormValues = z.infer<typeof modelProviderKeySchema>;

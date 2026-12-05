@@ -140,6 +140,72 @@ test.describe("Provider Key Management", () => {
     await providersPage.keyCancelBtn.click();
   });
 
+  test("imports, selects, edits and deletes a hundred keys as a batch", async ({ providersPage, page }) => {
+    const marker = `bulk-browser-test-${Date.now()}`;
+    const rows = page.getByTestId("select-provider-key");
+    const header = page.getByTestId("select-all-provider-keys");
+    const search = page.getByRole("textbox", { name: "Search keys or models" });
+    const sheet = page.getByTestId("provider-key-bulk-sheet");
+
+    try {
+      await page.getByTestId("import-provider-keys").click();
+      await sheet.locator('input[type="file"]').setInputFiles({
+        name: "synthetic.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify({
+          defaults: { enabled: false, models: [marker] },
+          keys: Array.from({ length: 100 }, (_, i) => ({
+            value: `synthetic-${marker}-${i}`,
+            weight: i % 2 ? 0.7 : 1,
+          })),
+        })),
+      });
+      await expect(sheet.getByText("Preview: 100 keys")).toBeVisible();
+      await sheet.getByRole("button", { name: /^Import/ }).last().click();
+      await expect(sheet).not.toBeVisible({ timeout: 30000 });
+
+      await search.fill(marker);
+      await expect(rows).toHaveCount(100);
+      await rows.first().scrollIntoViewIfNeeded();
+      const first = await rows.first().boundingBox();
+      const fourth = await rows.nth(3).boundingBox();
+      expect(first).not.toBeNull();
+      expect(fourth).not.toBeNull();
+      await page.mouse.move(first!.x + first!.width / 2, first!.y + first!.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(fourth!.x + fourth!.width / 2, fourth!.y + fourth!.height / 2, { steps: 10 });
+      await page.mouse.up();
+      await expect(page.getByText("Selected: 4", { exact: true })).toBeVisible();
+      await expect(header).toHaveAttribute("aria-checked", "mixed");
+
+      await header.click();
+      await expect(page.getByText("Selected: 100", { exact: true })).toBeVisible();
+      await page.getByTestId("edit-provider-keys").click();
+      await expect(sheet.locator("#bulk-key-weight")).toHaveAttribute("placeholder", "Mixed");
+      await sheet.locator("#bulk-key-weight").fill("0.25");
+      await sheet.getByRole("button", { name: "Save" }).click();
+      await expect(sheet).not.toBeVisible({ timeout: 30000 });
+      await expect(page.getByTestId("key-weight-value").filter({ hasText: "0.25" })).toHaveCount(100);
+
+      if (await header.getAttribute("aria-checked") !== "true") await header.click();
+      await page.getByTestId("delete-provider-keys").click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+      await expect(rows).toHaveCount(0, { timeout: 30000 });
+    } finally {
+      // Only remove rows carrying this test's unique model marker.
+      await page.keyboard.press("Escape");
+      await providersPage.goto();
+      await providersPage.selectProvider("openai");
+      await search.fill(marker);
+      if (await rows.count()) {
+        await header.click();
+        await page.getByTestId("delete-provider-keys").click();
+        await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+        await expect(rows).toHaveCount(0, { timeout: 30000 });
+      }
+    }
+  });
+
   test.describe("AWS SageMaker keys", () => {
     test("should create, reopen and edit a key with explicit AWS credentials", async ({ providersPage, page }) => {
       const keyName = `SageMaker-Key-${Date.now()}`;
