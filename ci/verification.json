@@ -71,6 +71,7 @@
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestNativeBetaHeaders",
+      "TestProviderKeyBatchManagement",
       "TestTracingMiddleware_StreamingRootSpanEndsAfterLLMSpan",
       "TestTracingMiddleware_RootSpanCarriesStableHTTPSemconv",
       "TestStreamingResponseSkipsDoneAfterErrorChunk",

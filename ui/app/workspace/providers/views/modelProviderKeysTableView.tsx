@@ -8,14 +8,19 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle,
 } from "@/components/ui/alertDialog";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { CardHeader, CardTitle } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getErrorMessage } from "@/lib/store";
 import {
+	useBatchProviderKeysMutation,
+	type ProviderKeyBatchChange,
 	useDeleteProviderKeyMutation,
 	useGetProviderKeysQuery,
 	useRefreshProviderKeyModelsMutation,
@@ -25,9 +30,10 @@ import {
 import { ModelProvider } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { AlertCircle, CheckCircle2, EllipsisIcon, PencilIcon, PlusIcon, RefreshCwIcon, TrashIcon } from "lucide-react";
-import { ReactNode, useState } from "react";
+import { AlertCircle, CheckCircle2, EllipsisIcon, PencilIcon, PlusIcon, RefreshCwIcon, TrashIcon, UploadIcon, XIcon } from "lucide-react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { BulkProviderKeySheet } from "../dialogs/bulkProviderKeySheet";
 import AddNewKeySheet from "../dialogs/addNewKeySheet";
 import { useTranslation } from "react-i18next";
 
@@ -118,6 +124,70 @@ export default function ModelProviderKeysTableView({ provider, className, header
 	const [showAddNewKeyDialog, setShowAddNewKeyDialog] = useState<{ show: boolean; keyId: string | null } | undefined>(undefined);
 	const [showDeleteKeyDialog, setShowDeleteKeyDialog] = useState<{ show: boolean; keyId: string } | undefined>(undefined);
 
+	const [batchProviderKeys, { isLoading: isBatchPending }] = useBatchProviderKeysMutation();
+	const [selected, setSelected] = useState<Set<string>>(new Set());
+	const [search, setSearch] = useState("");
+	const [filter, setFilter] = useState("all");
+	const [batchSheet, setBatchSheet] = useState<"import" | "edit" | null>(null);
+	const [deleteSelection, setDeleteSelection] = useState<string[] | null>(null);
+	const drag = useRef<{ order: string[]; last: string; checked: boolean } | null>(null);
+	const anchor = useRef<string | null>(null);
+	const visible = keys.filter((key) => {
+		const matches =
+			!search.trim() || [key.name, ...(key.models ?? [])].some((value) => value.toLowerCase().includes(search.trim().toLowerCase()));
+		const enabled = key.enabled !== false;
+		return (
+			matches &&
+			(filter === "all" ||
+				(filter === "enabled" && enabled) ||
+				(filter === "disabled" && !enabled) ||
+				(filter === "failed" && key.status === "list_models_failed"))
+		);
+	});
+	const visibleIds = visible.map((key) => key.id);
+	const selectedKeys = visible.filter((key) => selected.has(key.id));
+	const ids = selectedKeys.map((key) => key.id);
+	const canSelect = hasUpdateProviderAccess || hasDeleteProviderAccess;
+	const clearSelection = () => {
+		setSelected(new Set());
+		anchor.current = null;
+		drag.current = null;
+	};
+	const applyRange = (from: number, to: number, checked: boolean) => {
+		const range = visibleIds.slice(Math.min(from, to), Math.max(from, to) + 1);
+		setSelected((previous) => {
+			const next = new Set(previous);
+			for (const id of range) {
+				if (checked) next.add(id);
+				else next.delete(id);
+			}
+			return next;
+		});
+	};
+	useEffect(() => {
+		const stop = () => {
+			drag.current = null;
+		};
+		window.addEventListener("pointerup", stop);
+		window.addEventListener("pointercancel", stop);
+		window.addEventListener("blur", stop);
+		return () => {
+			window.removeEventListener("pointerup", stop);
+			window.removeEventListener("pointercancel", stop);
+			window.removeEventListener("blur", stop);
+		};
+	}, []);
+	const runBatch = async (change: ProviderKeyBatchChange) => {
+		try {
+			await batchProviderKeys({ provider: provider.name, change }).unwrap();
+			toast.success(t("providers.bulk.completed"));
+			return true;
+		} catch (error) {
+			toast.error(t("providers.bulk.failed"), { description: getErrorMessage(error) });
+			return false;
+		}
+	};
+
 	function handleAddKey() {
 		setShowAddNewKeyDialog({ show: true, keyId: null });
 	}
@@ -126,6 +196,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 	// running, so the whole group is disabled during either kind of refresh
 	// rather than letting a second click bounce off the backend.
 	const isRefreshing = isRefreshingProvider || refreshingKeyIds.size > 0;
+	const busy = isBatchPending || isMutatingProviderKey || isRefreshing;
 
 	async function handleRefreshProviderModels() {
 		try {
@@ -156,6 +227,52 @@ export default function ModelProviderKeysTableView({ provider, className, header
 
 	return (
 		<div className={cn("w-full", className)}>
+			{batchSheet && (
+				<BulkProviderKeySheet
+					mode={batchSheet}
+					provider={provider}
+					selected={selectedKeys}
+					busy={isBatchPending}
+					onClose={() => setBatchSheet(null)}
+					onSubmit={async (change) => {
+						const ok = await runBatch(change);
+						if (ok) {
+							setBatchSheet(null);
+							clearSelection();
+						}
+					}}
+				/>
+			)}
+			<AlertDialog
+				open={deleteSelection !== null}
+				onOpenChange={(open) => {
+					if (!open && !isBatchPending) setDeleteSelection(null);
+				}}
+			>
+				<AlertDialogContent>
+					<AlertDialogHeader>
+						<AlertDialogTitle>{t("providers.bulk.deleteTitle", { count: deleteSelection?.length ?? 0 })}</AlertDialogTitle>
+						<AlertDialogDescription>{t("providers.bulk.deleteDescription")}</AlertDialogDescription>
+					</AlertDialogHeader>
+					<AlertDialogFooter>
+						<AlertDialogCancel disabled={isBatchPending}>{tc("cancel")}</AlertDialogCancel>
+						<Button
+							variant="destructive"
+							isLoading={isBatchPending}
+							disabled={!hasDeleteProviderAccess}
+							onClick={async () => {
+								if (deleteSelection && (await runBatch({ action: "delete", ids: deleteSelection }))) {
+									setDeleteSelection(null);
+									clearSelection();
+								}
+							}}
+						>
+							{tc("delete")}
+						</Button>
+					</AlertDialogFooter>
+				</AlertDialogContent>
+			</AlertDialog>
+
 			{showDeleteKeyDialog && (
 				<AlertDialog open={showDeleteKeyDialog.show}>
 					<AlertDialogContent onClick={(e) => e.stopPropagation()}>
@@ -226,6 +343,13 @@ export default function ModelProviderKeysTableView({ provider, className, header
 								<TooltipContent className="max-w-xs">{t("providers.refreshTooltip")}</TooltipContent>
 							</Tooltip>
 						) : null}
+						{!isKeyless && hasUpdateProviderAccess && (
+							<Button variant="outline" disabled={busy} onClick={() => setBatchSheet("import")} data-testid="import-provider-keys">
+								<UploadIcon className="h-4 w-4" />
+								{t("providers.bulk.import")}
+							</Button>
+						)}
+
 						{!isKeyless && hasUpdateProviderAccess ? (
 							<Tooltip>
 								<TooltipTrigger asChild>
@@ -255,15 +379,130 @@ export default function ModelProviderKeysTableView({ provider, className, header
 				</div>
 			) : (
 				<div className="flex w-full flex-col gap-2 rounded-sm border">
+					<div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+						{ids.length > 0 ? (
+							<>
+								<div className="flex items-center gap-2 text-sm">
+									<span className="font-medium">{t("providers.bulk.selected", { count: ids.length })}</span>
+									<Button
+										variant="ghost"
+										size="icon"
+										className="size-7"
+										aria-label={t("providers.bulk.clear")}
+										onClick={clearSelection}
+										disabled={busy}
+									>
+										<XIcon className="size-4" />
+									</Button>
+								</div>
+								<div className="flex flex-wrap items-center gap-1">
+									{hasUpdateProviderAccess && (
+										<>
+											<Button
+												variant="outline"
+												size="sm"
+												disabled={busy}
+												onClick={() => setBatchSheet("edit")}
+												data-testid="edit-provider-keys"
+											>
+												<PencilIcon className="size-4" />
+												{tc("edit")}
+											</Button>
+											<DropdownMenu>
+												<DropdownMenuTrigger asChild>
+													<Button variant="outline" size="sm" disabled={busy}>
+														{t("providers.bulk.actions")}
+													</Button>
+												</DropdownMenuTrigger>
+												<DropdownMenuContent align="end">
+													<DropdownMenuItem onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: true } })}>
+														{t("providers.bulk.enable")}
+													</DropdownMenuItem>
+													<DropdownMenuItem onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: false } })}>
+														{t("providers.bulk.disable")}
+													</DropdownMenuItem>
+													<DropdownMenuItem
+														disabled={!selectedKeys.some((key) => key.enabled !== false)}
+														onSelect={() => void runBatch({ action: "refresh", ids })}
+													>
+														{t("providers.refreshModelList")}
+													</DropdownMenuItem>
+												</DropdownMenuContent>
+											</DropdownMenu>
+										</>
+									)}
+									{hasDeleteProviderAccess && (
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={busy}
+											onClick={() => setDeleteSelection(ids)}
+											data-testid="delete-provider-keys"
+										>
+											<TrashIcon className="size-4" />
+											{tc("delete")}
+										</Button>
+									)}
+								</div>
+							</>
+						) : (
+							<>
+								<Input
+									className="h-8 max-w-64"
+									placeholder={t("providers.bulk.search")}
+									aria-label={t("providers.bulk.search")}
+									value={search}
+									onChange={(event) => {
+										clearSelection();
+										setSearch(event.target.value);
+									}}
+								/>
+								<Select
+									value={filter}
+									onValueChange={(value) => {
+										clearSelection();
+										setFilter(value);
+									}}
+								>
+									<SelectTrigger className="h-8 w-auto" aria-label={t("providers.bulk.filter")}>
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="all">{t("providers.bulk.all")}</SelectItem>
+										<SelectItem value="enabled">{t("providers.enabled")}</SelectItem>
+										<SelectItem value="disabled">{t("providers.bulk.disabled")}</SelectItem>
+										<SelectItem value="failed">{t("providers.keyStatusFailed")}</SelectItem>
+									</SelectContent>
+								</Select>
+							</>
+						)}
+					</div>
+
 					<Table className="w-full min-w-[560px] table-fixed" data-testid="keys-table">
 						<colgroup>
-							<col className="w-[64%]" />
+							{canSelect && <col className="w-12" />}
+							<col className="w-auto" />
 							<col className="w-[12%]" />
 							<col className="w-[12%]" />
 							<col className="w-[12%]" />
 						</colgroup>
 						<TableHeader className="w-full">
 							<TableRow>
+								{canSelect && (
+									<TableHead className="w-12">
+										<Checkbox
+											aria-label={t("providers.bulk.selectAll")}
+											data-testid="select-all-provider-keys"
+											disabled={busy || visible.length === 0}
+											checked={ids.length > 0 && (ids.length === visible.length ? true : "indeterminate")}
+											onCheckedChange={(checked) => {
+												setSelected(checked === true ? new Set(visibleIds) : new Set());
+												anchor.current = null;
+											}}
+										/>
+									</TableHead>
+								)}
+
 								<TableHead>{isVLLM ? t("providers.colModel") : isOllamaOrSGL ? t("providers.colServer") : t("providers.apiKey")}</TableHead>
 								<TableHead>{t("providers.weight")}</TableHead>
 								<TableHead>{t("providers.enabled")}</TableHead>
@@ -271,22 +510,66 @@ export default function ModelProviderKeysTableView({ provider, className, header
 							</TableRow>
 						</TableHeader>
 						<TableBody>
-							{keys.length === 0 && (
+							{visible.length === 0 && (
 								<TableRow data-testid="keys-table-empty-state">
-									<TableCell colSpan={4} className="py-6 text-center">
+									<TableCell colSpan={canSelect ? 5 : 4} className="py-6 text-center">
 										{t("providers.noEntitiesFound", { entities: entityLabelPlural })}
 									</TableCell>
 								</TableRow>
 							)}
-							{keys.map((key) => {
+							{visible.map((key, index) => {
 								const isKeyEnabled = key.enabled ?? true;
 								return (
 									<TableRow
 										key={key.id}
 										data-testid={`key-row-${key.name}`}
-										className="text-sm transition-colors hover:bg-white"
-										onClick={() => {}}
+										className="text-sm"
+										data-state={selected.has(key.id) ? "selected" : undefined}
 									>
+										{canSelect && (
+											<TableCell
+												className="w-12 cursor-pointer select-none"
+												onPointerDown={(event) => {
+													if (busy || event.pointerType !== "mouse" || event.button !== 0) return;
+													event.preventDefault();
+													event.currentTarget.querySelector("button")?.focus({ preventScroll: true });
+													const checked = !selected.has(key.id);
+													const previous = anchor.current === null ? -1 : visibleIds.indexOf(anchor.current);
+													const start = event.shiftKey && previous >= 0 ? previous : index;
+													applyRange(start, index, checked);
+													anchor.current = key.id;
+													drag.current = { order: visibleIds, last: key.id, checked };
+												}}
+												onPointerEnter={(event) => {
+													if (!drag.current || event.buttons !== 1 || busy) return;
+													const gesture = drag.current;
+													if (gesture.order.length !== visibleIds.length || gesture.order.some((id, i) => id !== visibleIds[i])) {
+														drag.current = null;
+														return;
+													}
+													applyRange(visibleIds.indexOf(gesture.last), index, gesture.checked);
+													gesture.last = key.id;
+												}}
+												onClickCapture={(event) => {
+													if (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse") {
+														event.preventDefault();
+														event.stopPropagation();
+													}
+												}}
+											>
+												<Checkbox
+													aria-label={t("providers.bulk.selectKey", { name: key.name })}
+													data-testid="select-provider-key"
+													disabled={busy}
+													checked={selected.has(key.id)}
+													onCheckedChange={(checked) => {
+														applyRange(index, index, checked === true);
+														anchor.current = key.id;
+													}}
+												/>
+											</TableCell>
+										)}
+
 										<TableCell className="overflow-hidden">
 											<div className="flex min-w-0 items-center space-x-2">
 												{key.status === "success" && (
@@ -367,7 +650,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 												data-testid="key-enabled-switch"
 												checked={isKeyEnabled}
 												size="md"
-												disabled={!hasUpdateProviderAccess || togglingKeyIds.has(key.id)}
+												disabled={isBatchPending || !hasUpdateProviderAccess || togglingKeyIds.has(key.id)}
 												onAsyncCheckedChange={async (checked) => {
 													setTogglingKeyIds((prev) => new Set(prev).add(key.id));
 													await updateProviderKey({

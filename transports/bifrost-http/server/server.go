@@ -144,6 +144,8 @@ type ServerCallbacks interface {
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	OnKeysChanged(ctx context.Context, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) error
+	RefreshLiveModelsForKeys(ctx context.Context, provider schemas.ModelProvider, keyIDs []string) error
 	RefreshLiveModelsForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error
 	// Routing related callbacks
@@ -1368,42 +1370,30 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 	return nil
 }
 
-// OnKeyAdded refreshes the keyconfig snapshot and fetches list-models for the
-// new key only — 2 calls instead of ReloadProvider's 2×N. Called by the key
-// handler after a successful AddProviderKey write.
+// OnKeyAdded refreshes the key configuration and discovers just the added key.
 func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("model catalog not found")
-	}
-	keys, err := s.Config.GetProviderKeysRaw(provider)
-	if err != nil {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, err)
-	}
-	keyless := isKeylessProvider(provider, s.Config)
-	setKeyConfig(s.Config.ModelCatalog, provider, keys, keyless)
-	// Keyless providers: empty keyID sentinel.
-	keyID := key.ID
-	if keyless {
-		keyID = ""
-	}
-	// Skip the fetch for a disabled key — core rejects list-models calls
-	// scoped to a disabled key's ID, so it would just fail and fall back
-	// onto the (usually empty, for custom providers) static datasheet.
-	if !keyEnabled(key) {
-		return nil
-	}
-	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return nil
+	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{After: &key}})
 }
 
-// OnKeyUpdated invalidates the affected key's live entries (the gate may have
-// changed even when Value didn't), refreshes the keyconfig, then refetches
-// for just that key. 2 calls regardless of N keys on the provider.
 func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
+	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{Before: &key, After: &key}})
+}
+
+func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{Before: &schemas.Key{ID: keyID}}})
+}
+
+// OnKeysChanged publishes one catalog snapshot and discovers only affected,
+// enabled keys. Deletions and updates invalidate their old live entries.
+func (s *BifrostHTTPServer) OnKeysChanged(ctx context.Context, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) error {
 	if s.Config != nil && s.Config.AdaptiveRouter != nil {
 		defer func() {
-			if err := s.Config.AdaptiveRouter.ResetKey(provider, key.ID); err != nil {
-				logger.Warn("adaptive key reconciliation will retry: %v", err)
+			for _, change := range changes {
+				if change.Before != nil {
+					if err := s.Config.AdaptiveRouter.ResetKey(provider, change.Before.ID); err != nil {
+						logger.Warn("adaptive key reconciliation will retry: %v", err)
+					}
+				}
 			}
 		}()
 	}
@@ -1412,44 +1402,32 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 	}
 	keys, err := s.Config.GetProviderKeysRaw(provider)
 	if err != nil {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, err)
+		return err
 	}
 	keyless := isKeylessProvider(provider, s.Config)
 	setKeyConfig(s.Config.ModelCatalog, provider, keys, keyless)
-	keyID := key.ID
-	if keyless {
-		keyID = ""
-	}
-	s.Config.ModelCatalog.InvalidateLive(provider, keyID)
-	// Skip the fetch for a disabled key — the invalidate above still clears
-	// its stale cached entries, but re-fetching would just fail against core.
-	if !keyEnabled(key) {
-		return nil
-	}
-	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return nil
-}
-
-// OnKeyDeleted invalidates the deleted key's live entries and refreshes the
-// keyconfig. No list-models calls — the provider's remaining keys' cached
-// entries stay valid.
-func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
-	if s.Config != nil && s.Config.AdaptiveRouter != nil {
-		defer func() {
-			if err := s.Config.AdaptiveRouter.ResetKey(provider, keyID); err != nil {
-				logger.Warn("adaptive key reconciliation will retry: %v", err)
+	affected := make(map[string]struct{}, len(changes))
+	for _, change := range changes {
+		if change.Before != nil {
+			id := change.Before.ID
+			if keyless && change.After != nil {
+				id = ""
 			}
-		}()
+			s.Config.ModelCatalog.InvalidateLive(provider, id)
+		}
+		if change.After != nil {
+			affected[change.After.ID] = struct{}{}
+		}
 	}
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("model catalog not found")
+	selected := make([]schemas.Key, 0, len(affected))
+	for _, key := range keys {
+		if _, ok := affected[key.ID]; ok && keyEnabled(key) {
+			selected = append(selected, key)
+		}
 	}
-	keys, err := s.Config.GetProviderKeysRaw(provider)
-	if err != nil {
-		return fmt.Errorf("failed to read provider keys for %s: %w", provider, err)
+	if len(selected) > 0 {
+		s.RefreshLiveModelsForProvider(ctx, provider, selected)
 	}
-	setKeyConfig(s.Config.ModelCatalog, provider, keys, isKeylessProvider(provider, s.Config))
-	s.Config.ModelCatalog.InvalidateLive(provider, keyID)
 	return nil
 }
 
@@ -2294,6 +2272,12 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForKey(ctx context.Context, provide
 // of the provider on demand. It is the ModelsManager entrypoint behind the
 // provider-level refresh button.
 func (s *BifrostHTTPServer) RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error {
+	return s.RefreshLiveModelsForKeys(ctx, provider, nil)
+}
+
+// RefreshLiveModelsForKeys discovers selected keys under the same refresh
+// exclusion as an all-keys refresh. A nil selection retains the original API.
+func (s *BifrostHTTPServer) RefreshLiveModelsForKeys(ctx context.Context, provider schemas.ModelProvider, keyIDs []string) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil || s.Client == nil {
 		return fmt.Errorf("model catalog is not initialized")
 	}
@@ -2301,12 +2285,27 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForAllKeys(ctx context.Context, pro
 	if err != nil {
 		return err
 	}
+	if keyIDs != nil {
+		selected := make(map[string]struct{}, len(keyIDs))
+		for _, id := range keyIDs {
+			selected[id] = struct{}{}
+		}
+		matches := make([]schemas.Key, 0, len(selected))
+		for _, key := range keys {
+			if _, ok := selected[key.ID]; ok {
+				matches = append(matches, key)
+			}
+		}
+		if len(matches) != len(selected) || len(matches) == 0 {
+			return lib.ErrNotFound
+		}
+		keys = matches
+	}
 	release, ok := s.beginAllKeysRefresh(provider)
 	if !ok {
 		return handlers.ErrRefreshInProgress
 	}
 	defer release()
-
 	s.RefreshLiveModelsForProvider(ctx, provider, keys)
 	return nil
 }

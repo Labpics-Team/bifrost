@@ -1273,3 +1273,13 @@ Now that you understand provider configuration, explore these related topics:
 - **[Core Features](../../features/)** - Advanced Bifrost capabilities
 - **[Architecture](../../architecture/)** - How Bifrost works internally
 - **[Deployment](../../deployment-guides)** - Production setup and scaling
+
+## Managing multiple keys
+
+In **Configured Keys**, select rows with the checkboxes, drag across the checkbox column, or Shift-click to select a range. The header checkbox selects all matching rows. Use search and the status filter to narrow the selection before editing, enabling, disabling, refreshing, or deleting keys.
+
+Bulk editing changes only the specified fields. Model lists support replacing the list, adding entries, or removing entries; removing an individual entry from a wildcard requires an explicit list or a blacklist.
+
+Choose **Import keys** to paste newline-separated keys or load a TXT, CSV, or JSON file. Shared defaults apply to each row unless that row overrides them. CSV requires a `value` header and supports `name`, `weight`, `enabled`, `models`, `blacklisted_models`, `use_for_batch_api`, `service_tier`, and `config` (a JSON object). Use `|` to separate model names. JSON accepts an array of native key configurations or an object containing `defaults` and `keys`. Use native provider-specific configuration for credentials such as cloud service accounts.
+
+Omit the name when creating a key through the dashboard or provider-key API to generate a unique name. Existing names and IDs are preserved during bulk edits. Imports reject duplicate configurations rather than adding them again. Invalid rows or conflicting names reject the entire database transaction. A request can contain up to 1000 keys. The preview masks credential values, and the management API never returns raw keys.

@@ -878,7 +878,7 @@ func (m *MockConfigStore) GetProviderKeys(ctx context.Context, provider schemas.
 	return append([]schemas.Key(nil), config.Keys...), nil
 }
 
-func (m *MockConfigStore) GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (*schemas.Key, error) {
+func (m *MockConfigStore) GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, _ ...*gorm.DB) (*schemas.Key, error) {
 	config, ok := m.providers[provider]
 	if !ok {
 		return nil, configstore.ErrNotFound

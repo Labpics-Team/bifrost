@@ -1,12 +1,16 @@
 package handlers
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
+	bifrost "github.com/maximhq/bifrost/core"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -728,13 +732,34 @@ func TestValidateProviderKeyOAuthKeyConfig(t *testing.T) {
 		{"jwt_bearer missing audience", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.Audience = "" })}, "audience is required"},
 		{"jwt_bearer literal key is not a PEM", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar("not a key") })}, "RSA or EC private key"},
 		{"jwt_bearer env-backed key is not shape checked", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar("env.IDP_KEY") })}, ""},
-		{"an EC key under the default RS256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false)); c.SigningAlgorithm = "" })}, "signing_algorithm"},
-		{"an RSA key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(pkcs1TestPEM(t)); c.SigningAlgorithm = "ES256" })}, "signing_algorithm"},
-		{"a P-384 key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), false)); c.SigningAlgorithm = "ES256" })}, "signing_algorithm"},
-		{"a P-256 key with ES256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false)); c.SigningAlgorithm = "ES256" })}, ""},
-		{"a P-384 PKCS#8 key with ES384 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), true)); c.SigningAlgorithm = "ES384" })}, ""},
-		{"a P-521 key with ES512 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P521(), false)); c.SigningAlgorithm = "ES512" })}, ""},
-		{"an RSA key with PS256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(pkcs8TestPEM(t)); c.SigningAlgorithm = "PS256" })}, ""},
+		{"an EC key under the default RS256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false))
+			c.SigningAlgorithm = ""
+		})}, "signing_algorithm"},
+		{"an RSA key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(pkcs1TestPEM(t))
+			c.SigningAlgorithm = "ES256"
+		})}, "signing_algorithm"},
+		{"a P-384 key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), false))
+			c.SigningAlgorithm = "ES256"
+		})}, "signing_algorithm"},
+		{"a P-256 key with ES256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false))
+			c.SigningAlgorithm = "ES256"
+		})}, ""},
+		{"a P-384 PKCS#8 key with ES384 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), true))
+			c.SigningAlgorithm = "ES384"
+		})}, ""},
+		{"a P-521 key with ES512 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P521(), false))
+			c.SigningAlgorithm = "ES512"
+		})}, ""},
+		{"an RSA key with PS256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(pkcs8TestPEM(t))
+			c.SigningAlgorithm = "PS256"
+		})}, ""},
 		{"a half block behind a value is still refused", schemas.OpenAI, schemas.Key{Value: *schemas.NewSecretVar("sk"), OAuthKeyConfig: cc(func(c *schemas.OAuthKeyConfig) { c.GrantType = "" })}, "grant_type is required"},
 		{"refused on a provider that does not resolve it", schemas.Anthropic, schemas.Key{Value: *schemas.NewSecretVar("sk"), OAuthKeyConfig: cc(nil)}, "only supported on openai"},
 	}
@@ -2097,4 +2122,116 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 			t.Fatalf("the stored key must be untouched, got %+v", stored.OAuthKeyConfig)
 		}
 	})
+}
+
+func TestProviderKeyBatchManagement(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	db, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	provider := schemas.OpenAI
+	config := configstore.ProviderConfig{}
+	if err := db.AddProvider(ctx, provider, config); err != nil {
+		t.Fatal(err)
+	}
+	store := &lib.Config{ConfigStore: db, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}}
+	attachBifrostClient(t, store)
+	h := &ProviderHandler{inMemoryStore: store, dbStore: db, modelsManager: &mockModelsManager{}}
+	call := func(handler func(*fasthttp.RequestCtx), method string, body any, status int) *fasthttp.RequestCtx {
+		t.Helper()
+		payload, err := sonic.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := datasheetRequest(method, "/api/providers/openai/keys", string(payload))
+		r.SetUserValue("provider", string(provider))
+		handler(r)
+		if r.Response.StatusCode() != status {
+			t.Fatalf("%s: got %d want %d: %.300s", method, r.Response.StatusCode(), status, r.Response.Body())
+		}
+		return r
+	}
+	read := func(count int) []schemas.Key {
+		t.Helper()
+		keys, err := db.GetProviderKeys(ctx, provider)
+		if err != nil || len(keys) != count {
+			t.Fatalf("persisted count %d want %d: %v", len(keys), count, err)
+		}
+		return keys
+	}
+	rows := make([]map[string]any, 100)
+	for i := range rows {
+		rows[i] = map[string]any{"value": fmt.Sprintf("synthetic-key-%03d-canary-1234567890", i), "weight": 1, "models": []string{"*"}}
+	}
+	body := map[string]any{"keys": rows}
+	r := call(h.createProviderKey, "POST", body, 200)
+	if strings.Contains(string(r.Response.Body()), "canary-1234567890") {
+		t.Fatal("import response disclosed secret")
+	}
+	keys := read(100)
+	names := make(map[string]bool)
+	for _, key := range keys {
+		if !strings.HasPrefix(key.Name, "openai-") || names[key.Name] {
+			t.Fatalf("invalid generated name %q", key.Name)
+		}
+		names[key.Name] = true
+	}
+	call(h.createProviderKey, "POST", body, 409)
+	read(100)
+	call(h.createProviderKey, "POST", map[string]any{"keys": []map[string]any{
+		{"value": "synthetic-new-canary", "weight": 1},
+		{"value": "synthetic-invalid-canary", "weight": -1},
+	}}, 400)
+	read(100)
+	// Force the second write to violate a DB constraint after the first write.
+	// The conflicting name is stored by another provider absent from this snapshot.
+	if err := db.AddProvider(ctx, schemas.Anthropic, configstore.ProviderConfig{Keys: []schemas.Key{
+		{ID: "external-key", Name: "conflicting-name", Value: *schemas.NewSecretVar("synthetic-other-canary"), Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	call(h.createProviderKey, "POST", map[string]any{"keys": []map[string]any{
+		{"name": "new-unique-name", "value": "synthetic-new-canary", "weight": 1},
+		{"name": "conflicting-name", "value": "synthetic-conflict-canary", "weight": 1},
+	}}, 409)
+	read(100)
+	selected := []string{keys[0].ID, keys[1].ID}
+	call(h.updateProviderKeyBatch, "PUT", map[string]any{"key_ids": selected, "patch": map[string]any{
+		"enabled": false, "weight": 0.25, "models": map[string]any{"operation": "replace", "values": []string{"gpt-4o"}},
+	}}, 200)
+	after := read(100)
+	beforeByID := make(map[string]schemas.Key)
+	for _, key := range keys {
+		beforeByID[key.ID] = key
+	}
+	for _, key := range after {
+		before := beforeByID[key.ID]
+		if before.Name != key.Name || before.Value.GetValue() != key.Value.GetValue() {
+			t.Fatal("unrelated credential data changed")
+		}
+		if key.ID == selected[0] || key.ID == selected[1] {
+			if key.Weight != 0.25 || key.Enabled == nil || *key.Enabled || !reflect.DeepEqual([]string(key.Models), []string{"gpt-4o"}) {
+				t.Fatal("selected key not patched")
+			}
+		} else if key.Weight != 1 {
+			t.Fatal("unselected key changed")
+		}
+	}
+	call(h.deleteProviderKeyBatch, "DELETE", map[string]any{"key_ids": []string{selected[0], "missing"}}, 404)
+	read(100)
+	call(h.deleteProviderKeyBatch, "DELETE", map[string]any{"key_ids": selected}, 200)
+	read(98)
+	call(h.createProviderKey, "POST", map[string]any{"value": "synthetic-single-canary", "weight": 1, "models": []string{"*"}}, 200)
+	for _, key := range read(99) {
+		if key.Value.GetValue() == "synthetic-single-canary" && !strings.HasPrefix(key.Name, "openai-") {
+			t.Fatal("single create did not generate name")
+		}
+	}
 }
