@@ -145,6 +145,8 @@ func TestGenAIFallbackToAnotherProviderIsConverted(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
 	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	// The native HTTP router supplies this after converting the same plaintext body.
+	ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyNormalized, true)
 	req := scenarioRequest(provGemini, "m", []schemas.Fallback{{Provider: provB, Model: "m"}})
 	req.RawRequestBody = []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":8}}`)
 

@@ -51,7 +51,7 @@
 		"configured": "Configurado",
 		"unconfigured": "Sin configurar",
 		"unconfiguredHelp": "Guarda los ajustes para activar un perfil de enrutamiento adaptativo. Hasta entonces, Bifrost usa su selección nativa de proveedores y claves.",
-		"healthHelp": "El estado se mide a partir del tráfico de este nodo. La puntuación de clave de 0 a 100 combina errores, latencia relativa, carga y recuperación.",
+		"healthHelp": "El estado se mide a partir del tráfico de este nodo. La puntuación de clave de 0 a 100 combina errores, cambios de latencia en solicitudes comparables, carga y recuperación. Cada solicitud también compara las claves disponibles para su carga de trabajo.",
 		"routeHealth": "Estado actual de las rutas",
 		"historyTitle": "Historial de incidentes",
 		"historyRange": "Intervalo de tiempo",

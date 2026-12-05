@@ -31,19 +31,24 @@ func (r *route) observeLatency(measured float64) {
 	r.BaselineLatencyMS += baselineDecay * (measured - r.BaselineLatencyMS)
 }
 
-func (r *route) latencyRatio(peerBaseline float64) float64 {
+func (r *route) latencyRatio(now time.Time) float64 {
 	ratio := 1.0
+	if r.measurementCount > 0 {
+		for _, m := range r.measurements[:r.measurementCount] {
+			if m.BaselineMS > 0 && now.Sub(m.ObservedAt) <= measurementFreshness {
+				ratio = max(ratio, m.LatencyMS/m.BaselineMS)
+			}
+		}
+		return ratio
+	}
 	if r.BaselineLatencyMS > 0 {
 		ratio = max(ratio, r.LatencyMS/r.BaselineLatencyMS)
-	}
-	if peerBaseline > 0 {
-		ratio = max(ratio, r.LatencyMS/peerBaseline)
 	}
 	return ratio
 }
 
 func latencyFactor(ratio float64) float64 {
-	return 0.5 + 0.5/math.Sqrt(max(1, ratio))
+	return 1 / math.Sqrt(max(1, ratio))
 }
 
 // A transient cooldown excludes traffic only until its deadline. Expiry is not
@@ -57,14 +62,12 @@ func (r *route) recovering() bool {
 	return !r.FailedUntil.IsZero() || r.Recovering && r.Recoveries < 5
 }
 
-func (r *route) score(peerBaseline float64) float64 {
-	// Errors dominate substantial degradation. Latency is relative to both
-	// the eligible peers and this key's own recent performance. Keep load
-	// a smaller, bounded adjustment rather than letting long streams
-	// eliminate an otherwise healthy key from rotation.
+func (r *route) needsRecovery(now time.Time) bool {
+	return r.recovering() || r.ErrorRate > 0.05 || r.latencyRatio(now) >= degradedLatencyRatio
+}
+
+func (r *route) healthWeight() float64 {
 	w := math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
-	w *= latencyFactor(r.latencyRatio(peerBaseline))
-	w *= 1 - 0.2*float64(r.Inflight)/(1+float64(r.Inflight))
 	if r.recovering() {
 		w *= 0.1 + 0.18*float64(r.Recoveries)
 	}
@@ -72,28 +75,17 @@ func (r *route) score(peerBaseline float64) float64 {
 }
 
 func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline float64) float64 {
-	if c.holdLocked(id, now) != nil {
-		return 0
-	}
-	r := c.routes[id]
-	if r == nil {
-		return 1
-	}
-	if r.failed(now) {
-		return 0
-	}
-	return r.score(peerBaseline)
+	return c.estimateLocked(id, workload{}, now, peerBaseline).weight
 }
 
-// recoveryDueLocked grants a stale unhealthy route one live observation through
-// the existing probe lease. Ranking alone can otherwise starve a route after
-// its first success, before it has earned a healthy score again.
+// recoveryDueLocked grants a stale idle route one live observation through the
+// existing probe lease. Ranking alone would never notice an improvement in a
+// healthy but slower peer. A warm session never has to move for this check.
 func (c *Controller) recoveryDueLocked(r *route, now time.Time) bool {
 	if r == nil || r.failed(now) || r.ProbeUntil.After(now) || c.holdLocked(r.routeID, now) != nil {
 		return false
 	}
 	// Load affects the score, but a stalled physical request must not prevent
 	// future observations after the current admission lease expires.
-	return now.Sub(r.LastSeen) >= recoveryInterval &&
-		(r.recovering() || r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio)
+	return now.Sub(r.LastSeen) >= recoveryInterval && (r.Inflight == 0 || r.needsRecovery(now))
 }

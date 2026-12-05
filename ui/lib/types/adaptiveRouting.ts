@@ -15,6 +15,8 @@ export interface AdaptiveRouteStatus {
 	samples: number;
 	error_rate: number;
 	latency_ms: number;
+	latency_samples?: number;
+	load_factor?: number;
 	inflight: number;
 	last_seen: string;
 	hold_until?: string;

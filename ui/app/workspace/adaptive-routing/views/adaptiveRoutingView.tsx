@@ -72,7 +72,7 @@ function RouteKey({ row, now, openIncident }: { row: AdaptiveRouteStatus; now: n
 	const metrics = [
 		["score", observed ? number(row.score, 1) : missing],
 		["errorRate", observed ? row.error_rate.toLocaleString(locale, { style: "percent", maximumFractionDigits: 1 }) : missing],
-		["firstResponse", observed && row.latency_ms > 0 ? t("adaptiveRouting.milliseconds", { value: number(row.latency_ms) }) : missing],
+		["firstResponse", row.latency_ms > 0 ? t("adaptiveRouting.milliseconds", { value: number(row.latency_ms) }) : missing],
 		["inflight", number(row.inflight)],
 		["samples", number(row.samples)],
 		["lastSeen", row.last_seen && !row.last_seen.startsWith("0001-") ? new Date(row.last_seen).toLocaleString(locale) : missing],

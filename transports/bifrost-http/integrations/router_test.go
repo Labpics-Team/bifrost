@@ -2384,6 +2384,84 @@ func (*codexPassthroughReceipt) PostLLMHook(_ *schemas.BifrostContext, resp *sch
 	return resp, err, nil
 }
 
+type placementReceipt struct {
+	codexPassthroughReceipt
+	raw        bool
+	normalized bool
+	required   bool
+}
+
+func (*placementReceipt) GetName() string { return "synthetic-placement-receipt" }
+
+func (p *placementReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.raw, _ = ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	p.normalized, _ = ctx.Value(schemas.BifrostContextKeyRawRequestBodyNormalized).(bool)
+	p.required = bifrost.RequestRequiresAffinity(ctx, req)
+	return p.codexPassthroughReceipt.PreLLMHook(ctx, req)
+}
+
+// Native forwarding and its normalized projection describe the same placement
+// requirements. A plain native turn remains portable; a stored or signed turn
+// cannot become portable because the converter omitted one of its native parts.
+func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		anthropic bool
+		required  bool
+	}{
+		{name: "Gemini plain text", body: `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`},
+		{name: "Gemini signed reasoning", required: true, body: `{"contents":[{"role":"model","parts":[{"thought":true,"text":"reasoning","thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
+		{name: "Gemini signed image", required: true, body: `{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="},"thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
+		{name: "Gemini signed function call", required: true, body: `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
+		{name: "Gemini stored file", required: true, body: `{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/example"}},{"text":"read"}]}]}`},
+		{name: "Gemini project retrieval", required: true, body: `{"contents":[{"role":"user","parts":[{"text":"find"}]}],"tools":[{"retrieval":{"vertexAiSearch":{"datastore":"projects/example/locations/global/collections/default_collection/dataStores/test"}}}]}`},
+		{name: "Anthropic plain text", anthropic: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}`},
+		{name: "Anthropic signed reasoning", anthropic: true, required: true, body: `{"model":"anthropic/claude-haiku-4-5","max_tokens":128,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"signature"}]},{"role":"user","content":"continue"}]}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				plugin := &placementReceipt{}
+				var account schemas.Account = geminiPassthroughAccount{}
+				if tc.anthropic {
+					account = passthroughTestAccount{baseURL: "http://127.0.0.1:1"}
+				}
+				client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: account, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+				require.NoError(t, err)
+				defer client.Shutdown()
+				r := router.New()
+				var ctx fasthttp.RequestCtx
+				body := tc.body
+				if tc.anthropic {
+					NewAnthropicRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+					ctx.Request.SetRequestURI("/anthropic/v1/messages")
+					ctx.Request.Header.Set("user-agent", "claude-code/1.0")
+					ctx.Request.Header.Set("x-api-key", "sk-ant-test")
+					if stream {
+						body = strings.TrimSuffix(body, "}") + `,"stream":true}`
+					}
+				} else {
+					NewGenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+					action := "generateContent"
+					if stream {
+						action = "streamGenerateContent"
+					}
+					ctx.Request.SetRequestURI("/genai/v1beta/models/gemini/gemini-2.5-flash:" + action)
+					ctx.Request.Header.Set("x-model-provider", "gemini")
+				}
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.SetBodyString(body)
+				r.Handler(&ctx)
+				require.NotNil(t, plugin.request, string(ctx.Response.Body()))
+				require.True(t, plugin.raw, "the real native forwarding path was not exercised")
+				require.True(t, plugin.normalized, "a parsed native request was indistinguishable from an opaque raw-only call")
+				require.Equal(t, tc.required, plugin.required, "conversion changed whether the request can move to another credential")
+			})
+		}
+	}
+}
+
 // TestChatGPTPassthroughStreamsWithoutBodyFlag reproduces a server buffering a Codex WebSocket bridge's native response when stream is omitted.
 // The reported logs contain no raw body: these requests and the policy denial are synthetic, not captured production payloads.
 func TestChatGPTPassthroughStreamsWithoutBodyFlag(t *testing.T) {

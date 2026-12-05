@@ -132,8 +132,20 @@ func InteractionsKeys(keys []schemas.Key, model, project, location string) []sch
 // are when every place answered that it has no such run, so Google answers for it. When some did not answer, the turn
 // goes to the only one left, or the lookup's error is returned: any of them may hold the run. keys is not modified.
 func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError) {
-	if len(keys) < 2 || request == nil || request.Params == nil || request.Params.PreviousResponseID == nil || *request.Params.PreviousResponseID == "" {
-		return keys, nil
+	keys, _, err := provider.continuationKeys(ctx, request, keys, false)
+	return keys, err
+}
+
+// ResolveContinuationKeys reports an established placement only after reading
+// the previous interaction successfully. A single key, matching key locations,
+// an invalid id, or a run no key found do not establish its location.
+func (provider *VertexProvider) ResolveContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError) {
+	return provider.continuationKeys(ctx, request, keys, true)
+}
+
+func (provider *VertexProvider) continuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key, resolve bool) ([]schemas.Key, bool, *schemas.BifrostError) {
+	if len(keys) == 0 || !resolve && len(keys) < 2 || request == nil || request.Params == nil || request.Params.PreviousResponseID == nil || *request.Params.PreviousResponseID == "" {
+		return keys, false, nil
 	}
 	type location struct{ project, region string }
 	places := make([]schemas.Key, len(keys))
@@ -144,8 +156,8 @@ func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, re
 		locations[i] = location{interactionsProject(places[i]), interactionsRegion(places[i])}
 		distinct = distinct || locations[i] != locations[0]
 	}
-	if !distinct {
-		return keys, nil
+	if !distinct && !resolve {
+		return keys, false, nil
 	}
 	// The read is the provider's own: what it learns, and an alias a failed attempt left, stay off the request.
 	readCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
@@ -180,14 +192,14 @@ func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, re
 		if bifrostErr == nil {
 			bifrostErr = provider.evictOnInteractionsAuthError(places[i], gemini.InteractionsExists(readCtx, target, *request.Params.PreviousResponseID))
 			if bifrostErr != nil && bifrostErr.StatusCode != nil && *bifrostErr.StatusCode == fasthttp.StatusBadRequest {
-				return keys, nil // the id names no stored run anywhere; the create is refused for it
+				return keys, false, nil // the id names no stored run anywhere; the create is refused for it
 			}
 		}
 		if bifrostErr == nil {
-			return at(i), nil
+			return at(i), true, nil
 		}
 		if ctx.Err() != nil {
-			return nil, bifrostErr
+			return nil, false, bifrostErr
 		}
 		if providerUtils.IsNotFoundError(bifrostErr) {
 			asked[locations[i]] = true
@@ -202,11 +214,11 @@ func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, re
 	}
 	switch len(undecided) {
 	case 0:
-		return keys, nil
+		return keys, false, nil
 	case 1:
-		return at(undecided[0]), nil
+		return at(undecided[0]), false, nil
 	}
-	return nil, undecidedErr
+	return nil, false, undecidedErr
 }
 
 // lookupInteraction runs a call on a stored run in each place key's runs can live until one has it. The

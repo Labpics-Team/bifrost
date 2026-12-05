@@ -18,25 +18,22 @@ type adaptiveAffinity struct {
 	schemas.SessionAffinity
 }
 
+type affinityRequiredContextKey struct{}
+
+func requiresAffinity(ctx *schemas.BifrostContext) bool {
+	required, _ := ctx.Value(affinityRequiredContextKey{}).(bool)
+	return required
+}
+
 func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) []schemas.Route {
 	if ctx == nil || requested.Provider != "" || len(chain) < 2 {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
-	adaptive := a.Enabled() && supportsRequest(ctx)
+	adaptive := a.Enabled() && supportsRequest(ctx) && !requiresAffinity(ctx)
 	access := routingAccess(ctx)
 	allowed := ctx.RoutingAllowedProviders(access == nil)
 	if !adaptive && access == nil && allowed == nil {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
-	}
-	// The next real request that can check a due provider belongs to that
-	// check, not to the previous session binding.
-	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && adaptive && lease.Provider == chain[0].Provider && lease.Model == chain[0].Model {
-		a.mu.Lock()
-		current := a.reservationCurrentLocked(lease, a.now())
-		a.mu.Unlock()
-		if current {
-			return chain
-		}
 	}
 	// Only restrict affinity, not the caller's fallback chain. Unknown health
 	// is not a failure and stays eligible.
@@ -91,7 +88,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 }
 
 func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, keys []schemas.Key) (schemas.Key, bool) {
-	if !a.Enabled() || !supportsRequest(ctx) {
+	if !a.Enabled() || !supportsRequest(ctx) || requiresAffinity(ctx) {
 		return a.SessionAffinity.ResolveKey(ctx, provider, model, keys)
 	}
 	for _, key := range keys {
@@ -105,16 +102,8 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 		id := routeID{provider, model, key.ID}
 		hold := a.holdLocked(id, now)
 		r := a.routes[id]
-		// A due check must have a chance even if all requests are sticky.
-		if hold != nil && !hold.HoldUntil.After(now) && !hold.ProbeUntil.After(now) ||
-			adaptiveKeys && a.recoveryDueLocked(r, now) {
-			a.mu.Unlock()
-			return schemas.Key{}, false
-		}
-		if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && !lease.providerOnly && lease.routeID == id && a.reservationCurrentLocked(lease, now) {
-			a.mu.Unlock()
-			return schemas.Key{}, false
-		}
+		// Health may retire a failed binding. Load and optional rechecks may
+		// not move a healthy session away from its warm cache and provider state.
 		if hold != nil || adaptiveKeys && r != nil && r.failed(now) {
 			if eligible == nil {
 				eligible = make([]schemas.Key, 0, len(keys)-1)

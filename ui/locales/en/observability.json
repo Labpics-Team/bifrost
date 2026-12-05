@@ -51,7 +51,7 @@
 		"configured": "Configured",
 		"unconfigured": "Not configured",
 		"unconfiguredHelp": "Save these settings to enable an adaptive routing profile. Until then, Bifrost keeps its native provider and key selection.",
-		"healthHelp": "Health is measured from this node's traffic. The 0–100 key score combines errors, relative latency, load and recovery.",
+		"healthHelp": "Health is measured from this node's traffic. The 0–100 key score combines errors, latency changes for comparable requests, load and recovery. Each request also compares eligible peers for its workload.",
 		"routeHealth": "Current route health",
 		"historyTitle": "Incident history",
 		"historyRange": "Time range",

@@ -41,6 +41,111 @@ func observeWithContext(c *Controller, ctx *schemas.BifrostContext, provider sch
 
 var testKeys = []schemas.Key{{ID: "a", Name: "A", Weight: 1}, {ID: "b", Name: "B", Weight: 1}}
 
+func TestAdaptiveStreamingLatencyWaitsForUsefulOutput(t *testing.T) {
+	for _, event := range []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+	} {
+		t.Run(string(event), func(t *testing.T) {
+			c, now := testController()
+			a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p", Model: "m", KeyID: "a", RequestType: schemas.ResponsesStreamRequest})
+			defer a.End()
+			*now = now.Add(10 * time.Millisecond)
+			metadata := &schemas.BifrostResponsesStreamResponse{Type: event}
+			if event == schemas.ResponsesStreamResponseTypeOutputItemAdded {
+				kind := schemas.ResponsesMessageTypeReasoning
+				metadata.Item = &schemas.ResponsesMessage{Type: &kind, ResponsesReasoning: &schemas.ResponsesReasoning{}}
+			}
+			a.Observe(&schemas.BifrostResponse{ResponsesStreamResponse: metadata}, nil)
+			if got := c.Status()[0].LatencySamples; got != 0 {
+				t.Fatalf("startup metadata counted as useful output: %d", got)
+			}
+			*now = now.Add(990 * time.Millisecond)
+			delta := "reasoning"
+			a.Observe(&schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, Delta: &delta}}, nil)
+			status := c.Status()[0]
+			if status.LatencyMS != 1000 || status.LatencySamples != 1 || status.Samples != 0 || status.Inflight != 1 {
+				t.Fatalf("first output was not observed independently of stream completion: %+v", status)
+			}
+		})
+	}
+}
+
+func TestAdaptiveBusyKeyLeavesRoomForIdlePeer(t *testing.T) {
+	c, now := testController()
+	for _, key := range testKeys {
+		observe(c, "p", "m", key.ID, nil)
+	}
+	c.routes[routeID{"p", "m", "a"}].Inflight = 100
+	busy := c.keyWeightLocked(routeID{"p", "m", "a"}, *now, 0)
+	idle := c.keyWeightLocked(routeID{"p", "m", "b"}, *now, 0)
+	if busy/(busy+idle) > 0.02 {
+		t.Fatalf("busy key still receives %.1f%% of new work with an idle peer", 100*busy/(busy+idle))
+	}
+}
+
+func TestAdaptiveInjectedStreamDoesNotChargeToolWaitToProvider(t *testing.T) {
+	c, now := testController()
+	ctx := testContext()
+	a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", KeyID: "a", RequestType: schemas.ResponsesStreamRequest})
+	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, true)
+	*now = now.Add(time.Minute)
+	delta := "done"
+	a.Observe(&schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: &delta}}, nil)
+	a.End()
+	status := c.Status()[0]
+	if status.LatencySamples != 0 || status.LatencyMS != 0 || status.Samples != 1 || status.Inflight != 0 || status.ErrorRate != 0 {
+		t.Fatalf("local tool wait changed upstream latency or lost the outcome: %+v", status)
+	}
+}
+
+func TestAdaptiveAmbientCredentialsKeepAttemptIdentity(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Bedrock, schemas.BedrockMantle, schemas.SageMaker} {
+		t.Run(string(provider), func(t *testing.T) {
+			c, _ := testController()
+			catalog := schemas.Key{ID: "ambient"}
+			c.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+				return []schemas.Key{catalog}, nil
+			}, nil)
+			key := catalog
+			switch provider {
+			case schemas.Bedrock:
+				key.BedrockKeyConfig = &schemas.BedrockKeyConfig{}
+			case schemas.BedrockMantle:
+				key.BedrockMantleKeyConfig = &schemas.BedrockMantleKeyConfig{}
+			case schemas.SageMaker:
+				key.SageMakerKeyConfig = &schemas.SageMakerKeyConfig{}
+			}
+			a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: provider, Model: "m", KeyID: key.ID, Key: key})
+			if a == nil {
+				t.Fatal("native ambient default lost adaptive observation")
+			}
+			a.Observe(nil, responseError(429))
+			a.End()
+			if status := c.Status()[0]; status.State != "held" || status.Samples != 1 {
+				t.Fatalf("ambient refusal was not recorded: %+v", status)
+			}
+		})
+	}
+}
+
+func TestAdaptiveFirstResponseIsVisibleBeforeAttemptEnds(t *testing.T) {
+	c, now := testController()
+	a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p", Model: "m", KeyID: "a"})
+	*now = now.Add(100 * time.Millisecond)
+	a.Observe(&schemas.BifrostResponse{}, nil)
+	s := c.Status()[0]
+	if s.LatencyMS != 100 || s.Samples != 0 || s.Inflight != 1 {
+		t.Fatalf("first response must update latency without fabricating a completed attempt: %+v", s)
+	}
+	a.Observe(nil, responseError(503))
+	a.End()
+	s = c.Status()[0]
+	if s.Samples != 1 || s.ErrorRate != 1 || s.Inflight != 0 {
+		t.Fatalf("early progress hid terminal failure: %+v", s)
+	}
+}
+
 func TestAdaptiveKeyRefusalsAndRealRecovery(t *testing.T) {
 	c, now := testController()
 	observe(c, schemas.OpenAI, "model", "a", responseError(401))

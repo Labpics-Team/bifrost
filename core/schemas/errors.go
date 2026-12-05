@@ -9,6 +9,8 @@ const (
 	ProviderConnectionFailed = "provider_connection_failed"
 	// Classification reads the declaration core makes at the same site, not this.
 	NoKeySupportsModel = "no_key_supports_model"
+	// The known session placement cannot serve this request's stored or signed state.
+	SessionAffinityUnavailable = "session_affinity_unavailable"
 )
 
 // ErrorType is the normalized reason a request failed, used as the error_type metric

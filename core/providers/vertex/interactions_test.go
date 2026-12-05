@@ -205,11 +205,97 @@ func TestVertexInteractionsContinuationKeys(t *testing.T) {
 	assert.Equal(t, "a2", kept[0].ID)
 }
 
+// TestVertexInteractionsResolveContinuationKeys pins the evidence for a continued turn's placement:
+// only reading its previous run establishes a project and location, even when there is only one key.
+func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
+	const model = "gemini-3.6-flash"
+	const previous = "v1_previous"
+	key := func(id, project, region string) schemas.Key {
+		return schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar(project), Region: *schemas.NewSecretVar(region),
+			AuthCredentials: *schemas.NewSecretVar(`{"type":"service_account"}`),
+		}}
+	}
+	p1, p2 := key("p1", "p1", "global"), key("p2", "p2", "global")
+	p2b, p2eu := key("p2b", "p2", ""), key("p2eu", "p2", "eu")
+	aliased := key("aliased", "own", "us-central1")
+	aliased.Aliases = schemas.KeyAliases{"fast": {ModelID: model, ProjectID: schemas.NewSecretVar("alias-project"), Region: schemas.NewSecretVar("eu")}}
+	plain := p1
+	plain.Aliases = schemas.KeyAliases{"fast": {ModelID: model}}
+	path := func(project, region string) string {
+		return "/v1beta1/projects/" + project + "/locations/" + region + "/interactions/" + previous
+	}
+	cases := []struct {
+		name, home, model, previous string
+		keys                        []schemas.Key
+		want                        []schemas.Key
+		paths                       []string
+		placed                      bool
+	}{
+		{name: "stored project", home: path("p2", "global"), model: model, previous: previous,
+			keys: []schemas.Key{p1, p2, p2b, p2eu}, want: []schemas.Key{p2, p2b},
+			paths: []string{path("p1", "global"), path("p2", "global")}, placed: true},
+		{name: "stored location", home: path("p2", "eu"), model: model, previous: previous,
+			keys: []schemas.Key{p2, p2b, p2eu}, want: []schemas.Key{p2eu},
+			paths: []string{path("p2", "global"), path("p2", "eu")}, placed: true},
+		{name: "model alias chooses project and location", home: path("alias-project", "eu"), model: "fast", previous: previous,
+			keys: []schemas.Key{plain, aliased}, want: []schemas.Key{aliased},
+			paths: []string{path("p1", "global"), path("alias-project", "eu")}, placed: true},
+		{name: "all places answered not found", home: "/projects/absent/", model: model, previous: previous,
+			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2},
+			paths: []string{path("p1", "global"), path("p2", "global")}},
+		{name: "one key reads stored run", home: path("p2", "global"), model: model, previous: previous,
+			keys: []schemas.Key{p2}, want: []schemas.Key{p2}, paths: []string{path("p2", "global")}, placed: true},
+		{name: "one key cannot establish a missing run", home: "/projects/absent/", model: model, previous: previous,
+			keys: []schemas.Key{p2}, want: []schemas.Key{p2}, paths: []string{path("p2", "global")}},
+		{name: "one place reads stored run", home: path("p2", "global"), model: model, previous: previous,
+			keys: []schemas.Key{p2, p2b}, want: []schemas.Key{p2, p2b}, paths: []string{path("p2", "global")}, placed: true},
+		{name: "one place cannot establish a missing run", home: "/projects/absent/", model: model, previous: previous,
+			keys: []schemas.Key{p2, p2b}, want: []schemas.Key{p2, p2b}, paths: []string{path("p2", "global")}},
+		{name: "generateContent response has no stored run", home: "/", model: model, previous: "resp_previous",
+			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
+		{name: "invalid resource id", home: "/", model: model, previous: "../v1_previous",
+			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
+		{name: "unsupported model", home: "/", model: "claude-sonnet-5", previous: previous,
+			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
+		{name: "no previous turn", home: "/", model: model,
+			keys: []schemas.Key{p1, p2}, want: []schemas.Key{p1, p2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, seen := vertexInteractionsServer(t, tc.home, func(r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method, "placement is established by reading the previous run")
+			})
+			for _, k := range tc.keys {
+				provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(k)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", TokenType: "Bearer"}))
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			staleAlias := &schemas.ResolvedAlias{Config: &schemas.AliasConfig{ProjectID: schemas.NewSecretVar("stale"), Region: schemas.NewSecretVar("us-central1")}}
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, staleAlias)
+			request := &schemas.BifrostResponsesRequest{Model: tc.model, Params: &schemas.ResponsesParameters{}}
+			if tc.previous != "" {
+				request.Params.PreviousResponseID = &tc.previous
+			}
+			before := slices.Clone(tc.keys)
+			kept, placed, bifrostErr := provider.ResolveContinuationKeys(ctx, request, tc.keys)
+			require.Nil(t, bifrostErr)
+			assert.Equal(t, tc.placed, placed)
+			assert.Equal(t, tc.want, kept)
+			assert.Equal(t, tc.paths, seen(), "reads use the requested previous response at the key's resolved placement")
+			assert.Equal(t, before, tc.keys, "the caller's key pool is unchanged")
+			assert.Same(t, staleAlias, schemas.GetResolvedAlias(ctx), "the lookup must not replace the caller's alias")
+			assert.Nil(t, ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders), "lookup headers stay off the request")
+		})
+	}
+}
+
 // TestVertexInteractionsContinuationUndecided pins a lookup that a place did not answer: the turn goes to the one
 // place not ruled out, and when more than one is left the lookup's error is returned, since any of them may hold
 // the run.
 func TestVertexInteractionsContinuationUndecided(t *testing.T) {
-	run := func(codes map[string]int) ([]string, *schemas.BifrostError) {
+	run := func(t *testing.T, codes map[string]int, resolve bool) ([]string, *schemas.BifrostError) {
+		t.Helper()
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			for project, code := range codes {
@@ -228,27 +314,41 @@ func TestVertexInteractionsContinuationUndecided(t *testing.T) {
 			provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(k)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", TokenType: "Bearer"}))
 			keys = append(keys, k)
 		}
-		kept, bifrostErr := provider.ContinuationKeys(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
-			&schemas.BifrostResponsesRequest{Model: "gemini-3.6-flash", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("v1_x")}}, keys)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		request := &schemas.BifrostResponsesRequest{Model: "gemini-3.6-flash", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("v1_x")}}
+		var kept []schemas.Key
+		var bifrostErr *schemas.BifrostError
+		if resolve {
+			var placed bool
+			kept, placed, bifrostErr = provider.ResolveContinuationKeys(ctx, request, keys)
+			assert.False(t, placed, "an undecided place does not prove access to the stored run")
+		} else {
+			kept, bifrostErr = provider.ContinuationKeys(ctx, request, keys)
+		}
 		var ids []string
 		for _, k := range kept {
 			ids = append(ids, k.ID)
 		}
 		return ids, bifrostErr
 	}
-	for _, code := range []int{403, 429, 500} {
-		ids, bifrostErr := run(map[string]int{"p1": 404, "p2": code, "p3": 404})
-		require.Nil(t, bifrostErr, code)
-		assert.Equal(t, []string{"p2"}, ids, code)
+	for name, resolve := range map[string]bool{"legacy selection": false, "confirmed placement": true} {
+		t.Run(name, func(t *testing.T) {
+			for _, code := range []int{403, 429, 500} {
+				ids, bifrostErr := run(t, map[string]int{"p1": 404, "p2": code, "p3": 404}, resolve)
+				require.Nil(t, bifrostErr, code)
+				assert.Equal(t, []string{"p2"}, ids, code)
 
-		ids, bifrostErr = run(map[string]int{"p1": 404, "p2": code, "p3": code})
-		require.NotNil(t, bifrostErr, code)
-		assert.Equal(t, code, *bifrostErr.StatusCode)
-		assert.Empty(t, ids)
+				ids, bifrostErr = run(t, map[string]int{"p1": 404, "p2": code, "p3": code}, resolve)
+				require.NotNil(t, bifrostErr, code)
+				assert.Equal(t, code, *bifrostErr.StatusCode)
+				assert.Empty(t, ids)
+			}
+			ids, bifrostErr := run(t, map[string]int{"p1": 404, "p2": 404, "p3": 404}, resolve)
+			require.Nil(t, bifrostErr)
+			assert.Len(t, ids, 3, "Google answers for a run no key reaches")
+		})
 	}
-	ids, bifrostErr := run(map[string]int{"p1": 404, "p2": 404, "p3": 404})
-	require.Nil(t, bifrostErr)
-	assert.Len(t, ids, 3, "Google answers for a run no key reaches")
 }
 
 // BenchmarkVertexInteractionsKeys measures narrowing a pool of keys with aliases, local work only.
@@ -288,11 +388,14 @@ func BenchmarkVertexInteractionsContinuationKeys(b *testing.B) {
 }
 
 // vertexInteractionsServer answers like Vertex for one run stored at home, and records the paths asked.
-func vertexInteractionsServer(t *testing.T, home string) (*VertexProvider, func() []string) {
+func vertexInteractionsServer(t *testing.T, home string, observe ...func(*http.Request)) (*VertexProvider, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var paths []string
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, f := range observe {
+			f(r)
+		}
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()

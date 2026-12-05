@@ -98,7 +98,14 @@ func TestProviderAttemptObserverSeesEachRetryAndStreamingTeardown(t *testing.T) 
 				t.Fatalf("incorrect attempt observations: %+v", seen)
 			}
 			for _, a := range seen {
-				if a.info.ProviderRevision == "" || a.info.Key.ID != a.info.KeyID {
+				wantType := schemas.ChatCompletionRequest
+				if streaming {
+					wantType = schemas.ChatCompletionStreamRequest
+				}
+				if a.info.RequestType != wantType {
+					t.Fatalf("attempt request type = %s, want %s", a.info.RequestType, wantType)
+				}
+				if a.info.ProviderRevision == "" || a.info.Key.ID != a.info.KeyID || a.info.ResolvedModel != "m" {
 					t.Fatalf("attempt lost actual provider/key configuration: %+v", a.info)
 				}
 			}

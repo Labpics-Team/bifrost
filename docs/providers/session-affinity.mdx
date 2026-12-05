@@ -1,20 +1,24 @@
 ---
 title: "Session Affinity"
-description: "Keep a conversation on the provider and key that served it before, so multi-turn sessions and agent runs keep hitting the same provider prompt cache and rate-limit bucket, whatever routing engine picked the provider."
+description: "Keep a conversation on the provider and key that served it before, preserve cache locality, and keep stored or signed provider state on a compatible placement."
 icon: "link"
 ---
 
-Session affinity, also called session stickiness, keeps a session on what served it before. A session is a conversation, an agent run, or any group of requests that share a session ID. Routing still decides which providers and keys a request may use; the session only decides which of them is tried first.
+Session affinity, also called session stickiness, keeps a session on what served it before. A session is a conversation, an agent run, or any group of requests that share a session ID. Routing still decides which providers and keys a request may use. A session prefers its last successful route and key. Requests that carry stored or signed provider state also need that placement to remain valid before they can move.
 
 It runs for every request that carries a session ID and works with every routing engine: routing rules, virtual key load balancing, the model catalog, and Adaptive Load Balancing. Coding harnesses such as Claude Code, Codex CLI, and OpenCode get it with no configuration, because Bifrost adopts the session header they already send.
 
+<Note>
+This page describes the native affinity policy in this fork. Sections marked **Enterprise** describe the separate upstream Enterprise policy; they do not establish the replication or invalidation guarantees of the native store. The fork's health policy is covered in [Adaptive Routing](/features/adaptive-routing).
+</Note>
+
 ## Why it matters
 
-- **Provider prompt caches** are per provider, and usually per API key or organization. A conversation that hops between OpenAI and Azure, or between two OpenAI keys, misses the cache it warmed a turn ago.
-- **Rate-limit buckets** are per key. A session that stays on one key uses one bucket predictably instead of spreading across several.
-- **Consistency** across a run: the same provider serves every turn, so tool behaviour and response style do not drift mid-conversation.
+- **Cache locality** improves when a conversation keeps the provider and key that served it. Moving can lose a warm prompt prefix; the cost depends on the provider's key, organization, project, region and cache policy.
+- **Rate limits** remain easier to attribute when a session keeps its key. Limits may be shared across keys, organizations, projects or models, so changing a key does not necessarily find another quota bucket.
+- **Stored and signed state** may only be usable where it was created. Another healthy key serving the same model does not establish access to a previous response, uploaded file, container or encrypted reasoning.
 
-Affinity does not create or manage provider caches. It makes sure a session keeps landing where its cache lives.
+Affinity reduces avoidable moves. It does not create provider caches or guarantee a cache hit: the prompt prefix, routing inside the provider and cache expiry still matter.
 
 ## What counts as a session
 
@@ -29,14 +33,14 @@ A session ID may be at most 255 runes. An explicit `x-bf-session-id` that is lon
 Bindings are scoped to who the request is attributed to: the virtual key and the user behind it, as resolved by governance, plus the session ID. The same session ID under two different virtual keys is two independent sessions. A request with no virtual key and no user is scoped by its session ID alone.
 
 <Tip>
-Claude Code subagents send the same session ID as their parent, so an agent run with parallel subagents stays on one provider and one key.
+Requests sharing a session ID reuse an established binding. The first parallel burst can still reach different providers or keys before any response establishes that binding; see [Lifecycle of a binding](#lifecycle-of-a-binding).
 </Tip>
 
 ## Two levels of affinity
 
 ### Provider level
 
-When the caller asks for a bare model (`gpt-4o`) and routing offers more than one provider for it, the route that last served the session, provider and model together, is tried first, as long as routing still offers that exact route. A chain that offers the same provider on a different model does not offer it: the binding is dropped and the routing decision stands. Routing engines build the chain of providers; affinity reorders that chain, and nothing else. A provider that routing excluded, for budget, rate limits, model allowance, or health, is never brought back by a session.
+When the caller asks for a bare model (`gpt-4o`) and routing offers more than one provider for it, the route that last served the session, provider and model together, is tried first, as long as routing still offers that exact route. A chain that offers the same provider on a different model does not offer it. For a request without provider state, routing stands and a successful response can replace the binding. Merely declining the old route leaves the binding intact. For a request with provider state, an unavailable known route returns `409 session_affinity_unavailable` before dispatch. Routing engines build the chain; affinity reorders only routes in that chain. A provider that routing excluded, for budget, rate limits, model allowance, or health, is never brought back by a session.
 
 The binding is keyed by what the caller asked for, so a session that asks for `gpt-4o` and later for `gpt-4o-mini` holds one binding per model.
 
@@ -50,39 +54,63 @@ A request that pins one of the routed provider's keys, by ID (`x-bf-api-key-id`)
 
 Within the provider that serves the request, the key that last served the session for that provider and model is used again while it stays in the eligible pool. The pool is what key selection would otherwise choose from: the keys enabled for the provider that allow the model.
 
-A provider with a single key has nothing to choose, so its key binding is not followed, but it is checked: a binding to a key that has left the pool is deleted, and the next served request binds the remaining key, so the removed key coming back does not take the session with it. The first request the provider serves writes a binding, and later requests it serves as the primary leave it as it is; a request it serves as a fallback rewrites it and restarts its TTL, as a fallback does on any provider. If a second key is added to the provider, a session bound before that keeps its first key while that key stays eligible, and each request served on it restarts the TTL, so the binding lasts until the session goes quiet for the TTL; new sessions pick between both keys.
+A provider with one eligible key still follows an existing binding and refreshes its TTL after a served request. Adding a second key does not move an active session off its first key. New sessions choose from the eligible pool.
 
-A key that leaves the pool, because it was disabled, removed, or stopped allowing the model, loses its binding and a key is picked normally.
+A key disabled, removed or no longer allowed for the model cannot be used. For a request without provider state, selection can choose another key and replace the old binding after success. A failed or cancelled detour leaves the old binding intact. A request carrying provider state keeps its known placement or returns `409 session_affinity_unavailable`; eligibility alone does not establish that another key can continue it.
 
 ## Lifecycle of a binding
 
-Bindings are written only when a request is served. A failed request writes nothing, so a session is never bound to a provider or key that did not deliver.
+Bindings are created or moved only when a request is served. A failure never binds a provider or key that did not deliver. The native store applies the changes below only to the generation the request observed; a late outcome cannot replace or delete a newer binding.
 
-| Event                                                  | Provider binding                                                       | Key binding                                                          |
-| ------------------------------------------------------ | ---------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| First served request of the session                    | Written to the provider that served                                    | Written to the key that served                                       |
-| Served request that followed the binding               | TTL refreshed                                                          | TTL refreshed                                                        |
-| Served by a fallback provider                          | Moved to the fallback provider                                         | The key the primary followed is deleted; moved to the key the fallback used |
-| Served by a fallback provider, the request carried a direct key | Not written; a binding the request followed is deleted, and the next request follows the routing decision | Moved to the key the fallback used |
-| Bound key rejected outright (credential, quota, model access, retired model, region), a sibling key on the same provider served | TTL refreshed | Moved to the sibling key that served |
-| Served by the first provider on the caller's direct key | Written or refreshed (bare model only) | Not written |
-| Served on a pinned key (`x-bf-api-key-id`, `x-bf-api-key`, or a routing-rule pin) | Written only if none exists (bare model only) | Written only if none exists; an existing binding is neither replaced nor refreshed |
-| Failed after following the binding                     | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
-| Cancelled by the caller after following the binding    | Unchanged, the failure is not the provider's                           | Unchanged                                                            |
-| Request failed on every attempt without following a binding | Untouched                                                              | Untouched                                                            |
-| Request refused by governance before routing           | Untouched                                                              | Untouched                                                            |
-| Bound route not in the chain routing built (provider and model) | Deleted, the routing decision stands, the next served request rebinds  | Unchanged                                                            |
-| Bound key not in the eligible pool                     | Unchanged                                                              | Deleted, a key is picked normally, the next served request rebinds   |
-| TTL expires with no served request                     | Gone                                                                   | Gone                                                                 |
-| Request sent with `x-bf-session-affinity: off`         | Neither read nor written                                               | Neither read nor written                                             |
+| Event | Provider binding | Key binding |
+| --- | --- | --- |
+| First served request | First successful write establishes the route (bare model only) | First successful write establishes the key |
+| Served request that followed a binding | TTL refreshed | TTL refreshed, including a one-key pool |
+| Request without provider state served by a fallback | Moved to the fallback route | The failed primary binding is deleted; the fallback's observed binding is replaced or a new one is created |
+| Fallback served a request carrying a direct key | Not written; a followed binding is deleted | Bound to the fallback's configured key |
+| Request without provider state moved to a sibling key after a rate limit or per-key refusal | TTL refreshed | Moved to the sibling that served |
+| First provider served on the caller's direct key | Written or refreshed (bare model only) | Not written |
+| Served on an explicit caller or routing-rule key pin | Written only if none exists (bare model only) | Written only if none exists; an existing binding is not replaced or refreshed |
+| Request without provider state failed after following a binding | Observed binding deleted | Observed binding deleted |
+| Request carrying provider state failed | Unchanged | Unchanged |
+| Caller cancelled, or request failed without following a binding | Unchanged | Unchanged |
+| Governance refused the request before routing | Unchanged | Unchanged |
+| Bound route or key is outside the eligible chain or pool | Kept until a successful replacement; provider state requires a confirmed placement or returns `409` | Kept until a successful replacement; provider state requires a confirmed placement or returns `409` |
+| Late outcome for an observed binding generation that has since changed or expired | No change | No change |
+| TTL expires without a successful refresh | Gone | Gone |
+| Request sent with `x-bf-session-affinity: off` | Neither read nor written | Neither read nor written |
 
 A [direct key](/providers/request-options#direct-api-key) is tried only on the first provider of the chain; fallback providers run on their configured keys. A fallback that served such a request therefore says nothing about where the caller's key works, and binding the session to it would send the caller's key to that provider first on the next request. When the first provider serves on the caller's key, the session binds that provider but no key: the caller's key is not one of the pool's, so a key binding naming it could never be followed.
 
-A request refused by governance outright, because its credential is inactive or expired, or because the provider or model it asked for is not allowed, is refused before any routing engine builds a chain. Affinity never sees it, so the session keeps whatever binding it had. Revoking a session's access to the provider it is bound to therefore leaves that binding in the trail until it expires, even though no request can follow it. Narrowing access instead, so routing still offers some other provider, deletes the binding on the next request and rebinds the session to whatever serves it.
+A request refused by governance outright, because its credential is inactive or expired, or because the provider or model it asked for is not allowed, is refused before any routing engine builds a chain. Affinity never sees it, so the session keeps whatever binding it had. Revoking a session's access to the provider it is bound to therefore leaves that binding in the trail until it expires, even though no request can follow it. Narrowing access so another provider remains eligible lets a request without provider state use that route; only a served response replaces the old binding. A request with provider state is refused when its known placement is unavailable. Neither path bypasses the revised access policy.
 
-The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` (a duration string such as `30m`, or a number of seconds). Every served request that follows a binding refreshes it, so an active session does not expire mid-conversation.
+The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` (a duration string such as `30m`, or a number of seconds). Every served request that follows the current binding refreshes it, including on a single-key provider. Failures do not extend the TTL. Custom stores without versioned updates have the more conservative behavior described below.
 
-When several requests of a brand-new session arrive in parallel, they can land on different providers or keys before any of them is served. The first one to be served writes the binding, the rest of that burst is already in flight, and every request after it follows the winner.
+When several requests of a brand-new session arrive in parallel, they can land on different providers or keys before any is served. The first successful binding write wins in that store. Requests already in flight keep their original placement, and their outputs may belong to different upstream scopes. Writing the binding does not move or reinterpret that state. An expired binding, an empty store or a session first seen on another node has the same unknown-origin limitation.
+
+## Stored and signed provider state
+
+Core uses one request-level rule for both unary and streaming requests. A request requires its placement when it carries `previous_response_id`, a `conversation`, encrypted or signed reasoning, compaction state, native replay fragments, or references to stored files, containers and other provider resources. Plain text history, ordinary tool arguments and prompt-cache hints alone do not require it.
+
+For these requests, a rate limit, rejected credential, model refusal or server error does not establish that another key can read the state. Automatic credential rotation stops unless the provider has positively resolved a compatible placement. A failed turn retains its known binding. A configured fallback chain also does not establish access to the state: the chain is kept as configured, but core returns the primary error instead of dispatching it to another route.
+
+A provider's existing compatibility repair may retry a rejected reasoning token on the same key. The request keeps its original placement requirement even when that repair removes an unverifiable token; the repair does not authorize a later fallback to another origin.
+
+Native HTTP integrations determine provider state from the request they already parsed. Their normalized projection preserves signatures, native replay and scoped resource references. A raw-only SDK request with `UseRawRequestBody` has no such projection evidence and is treated as opaque; large payload passthrough is treated the same way. Core does not parse the raw body a second time to make a routing decision.
+
+A provider's placement lookup can confirm where a stored turn exists and restrict the request to keys that reach it. Only a successful read supplies that evidence, including when a single key or one project and location remains. An unchanged pool or a single remaining key does not establish placement by itself; an invalid identifier or a lookup that found nothing does not either. The existing Vertex `ContinuationKeys` API retains its single-placement fast path, which returns the pool without confirming the stored turn's origin. Evidence for a previous response alone does not establish portability of unrelated encrypted history or resource references carried beside it.
+
+When affinity resolves a known binding outside the eligible chain or pool, the request returns HTTP `409` with error type `session_affinity_unavailable` before an incompatible dispatch. Earlier admission errors still apply: for example, an empty native key pool returns `no_key_supports_model` before affinity is consulted. Neither path permits an automatic fallback for provider state. Restore the original placement, explicitly select a key known to reach the state, or start a new conversation without that stored state. Explicit caller key pins keep their selection priority; they do not make automatic retries or fallbacks portable.
+
+Restrictions on automatic key rotation and cross-route fallback also apply without a session header and when affinity is switched off. They cannot reconstruct a missing origin: without a binding or a positive provider lookup, the first selected key is not proof of where earlier state was created.
+
+## Atomic updates and storage topology
+
+The native KV store implements `schemas.VersionedKVStore`. Affinity reads a binding and its generation together, then compares that generation when refreshing, replacing or deleting it. A late success on A cannot overwrite a newer B, and a late failure on A cannot delete B. Even an A → B → A change produces a new generation, so an old request cannot mistake the new A for the one it followed. An expired generation cannot be refreshed by a late response. Provider and key bindings are separate records; their updates are not a transaction across both records.
+
+A custom `KVStore` can implement the optional versioned interface without changing the existing interface. Without it, native affinity uses first-writer bindings until their TTL expires: it does not refresh, replace or delete an existing binding through an unsafe read-then-write sequence. The gateway warns when such a store is installed.
+
+Atomicity belongs to the backing store. The native in-memory store compares generations under the same lock used by local writes, deletes and accepted remote updates. Its gossip replication uses last-write-wins timestamps and is not a globally linearizable store. Concurrent nodes may observe different bindings or establish different first bindings before replication converges. Local compare-and-swap prevents stale local updates; it does not establish one origin across a cluster.
 
 ## How it fits with routing
 
@@ -93,7 +121,7 @@ Affinity runs after every routing engine has had its say, and again inside each 
 3. The model catalog resolver fills in a provider for a bare model that nothing above resolved, with the other catalog providers as fallbacks.
 4. **Session affinity, provider level**: the bound provider moves to the front of the chain if it is in it.
 5. For each attempt, the key pool is built for the provider and filtered, then **session affinity, key level** reuses the bound key if it is in the pool.
-6. Fallbacks run in the resulting order when an attempt fails.
+6. Fallbacks run in the resulting order when an attempt fails and the request does not require a fixed provider placement.
 
 | Routing engine                        | What it decides                                                                  | What the session changes                                                                                                                                                  |
 | ------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -103,7 +131,7 @@ Affinity runs after every routing engine has had its say, and again inside each 
 | Model catalog                         | Any provider whose catalog lists the model, when nothing else picked one         | The session's provider comes first among the catalog candidates.                                                                                                          |
 | Circuit breaker (Enterprise)          | Which keys are held back from the pool                                           | A bound key that the circuit breaker removes from the pool loses its binding; a key is picked normally.                                                                    |
 | Routers and the Complexity Router     | The complexity tier, and for a router the tier's model                           | Independent. Session-aware routing keeps the tier stable per session; affinity keeps the provider and key stable. Both use the same session identity and neither reads the other's state. |
-| Fallbacks and retries                 | Which provider to try next, and how often to retry                               | Fallback attempts pick their keys freely unless the rule pinned a key for that entry. A pin belongs to the provider it was decided for, so when the session moves that provider elsewhere in the chain the pin moves with it. Retries of one attempt reuse the bound key until the provider rejects it outright, then move to a sibling key, which becomes the binding. Whatever finally serves becomes the session's new binding at both levels, except that a fallback serving a request with a direct key binds only its key, a request that names its provider writes no provider binding, and a pinned serve does not replace an existing binding.            |
+| Fallbacks and retries                 | Which provider to try next, and how often to retry                               | Requests without provider state may rotate a session key on a rate limit or per-key refusal and try configured fallbacks. Transient retries keep the key; explicit key pins stay fixed. Only success replaces a binding. Requests with provider state keep their placement unless the provider positively resolves compatible keys; configured cross-route fallbacks are not tried.            |
 
 ## Health-aware invalidation (Enterprise)
 
@@ -128,10 +156,10 @@ Bindings live in the shared KV store and replicate across the cluster, while hea
 | Binding TTL              | `x-bf-session-ttl`        | `BifrostContextKeySessionTTL`       | Duration string (`30m`, `2h`) or seconds. Default one hour.                        |
 | Affinity switch          | `x-bf-session-affinity`   | `BifrostContextKeySessionAffinity`  | `on`, `true`, `1` (default) or `off`, `false`, `0`. Applies to both levels.        |
 
-A request sent with the switch off is routed as if it had no session: it neither follows nor updates any binding. Any other value is ignored with a warning and the default applies. There is no stored default; the switch is per request.
+A request sent with the switch off neither follows nor updates a session binding. Checks that prevent moving stored or signed provider state still apply. Any other value is ignored with a warning and the default applies. There is no stored default; the switch is per request.
 
 <Note>
-Bindings live in Bifrost's KV store. The gateway always creates one, so nothing needs to be configured there. Go SDK users must set `KVStore` on `BifrostConfig`, otherwise affinity has nowhere to keep a binding and every request is routed as if it had no session. In an Enterprise cluster the KV store replicates, so a session can land on any node and still find its binding.
+Bindings live in Bifrost's KV store. The gateway always creates one, so nothing needs to be configured there. Go SDK users must set `KVStore` on `BifrostConfig`, otherwise affinity has nowhere to keep a binding and every request is routed as if it had no session. A replicated store may make bindings available on other nodes; its consistency and initial-sync behavior determine when they are visible. See [Atomic updates and storage topology](#atomic-updates-and-storage-topology).
 </Note>
 
 ```bash Gateway
@@ -156,18 +184,18 @@ Every decision affinity makes is written to the request's routing trail under th
 | `Session stays on azure/gpt-4o for gpt-4o; routing proposed openai/gpt-4o`                                                          | The bound route was moved ahead of the one routing put first.                                        |
 | `Session stays on azure/gpt-4o for gpt-4o, which routing also proposed`                                                              | The bound route was already first, so the chain was left as it is.                                   |
 | `Session reused key prod-eu-2 for azure/gpt-4o`                                                                                      | The bound key was used instead of running key selection.                                             |
-| `Session was last served by azure/gpt-4o for gpt-4o, which this request cannot use, so the routing decision stands and the session rebinds on its next served request` | Routing no longer offers the bound route, provider and model together, so the binding was deleted. |
+| `Session was last served by azure/gpt-4o for gpt-4o, which this request cannot use, so the routing decision stands and the session rebinds on its next served request` | Routing no longer offers the bound route; its generation is retained until another route serves the request. |
 | `Session moved the request from vertex to anthropic, so a key is picked normally there; the key pinned for vertex applies if vertex is tried as a fallback` | The session promoted another provider; the routing rule's pin stayed with the provider it was set for, now a fallback entry. |
 | `Request pins the caller's key on vertex, so the session keeps the routing decision for claude-opus-4-8` | The caller pinned one of the routed provider's keys, so the chain was left as routing built it. |
 | `The key this session followed for azure/gpt-4o failed, so the session forgets it and a key is picked normally next time`            | The request followed the key binding and did not serve on it, so the binding was deleted.            |
 | `The provider this session followed for gpt-4o failed, so the session forgets it and the next request follows the routing decision`  | The request followed the route binding and failed outright, so the binding was deleted.              |
 | `Fallback openai/gpt-4o served gpt-4o without the caller's own key, so the session does not bind to it and the next request follows the routing decision` | The request carried a direct key and a fallback served it on the gateway's keys, so no provider binding was written and any binding the request followed was deleted. |
-| `The key this session last used for azure/gpt-4o is no longer eligible, so one is being picked`                                      | The bound key left the pool, so the binding was deleted.                                             |
+| `The key this session last used for azure/gpt-4o is no longer eligible, so one is being picked`                                      | The bound key left the pool; the next served request can replace the observed binding.                                             |
 | `Request carries a session but asked not to follow it, so the routing decision stands for gpt-4o`                                    | The request sent `x-bf-session-affinity: off`, so no binding was read or written.                    |
 | `Session was last served by azure for gpt-4o, which is failing on this node, so the routing decision stands`                         | Enterprise only: the load balancer marks the provider as failed here, so the binding was dropped.    |
 | `The key this session last used for azure/gpt-4o is held back by the circuit breaker on this node, so one is being picked`           | Enterprise only: the circuit breaker removed the bound key from the pool, so the binding was dropped. |
 
-The last two entries are emitted only by Bifrost Enterprise; an open-source deployment never writes them, because it follows a binding until the request itself fails, and only then forgets it, which the two entries before them record.
+The last two entries describe the upstream Enterprise policy. The fork's native policy records a declined binding separately from a successful replacement. A request with stored or signed state also records when its known placement is retained after failure, or refused before dispatch as `session_affinity_unavailable`.
 
 Both levels record every binding they follow, whether or not it changed the outcome, so a session that agrees with routing is distinguishable in the trail from one that was never consulted.
 
@@ -177,15 +205,15 @@ In OpenTelemetry, the trace's root span carries the session ID as the `session.i
 
 ### A virtual key that load balances
 
-A virtual key allows `gpt-4o` on OpenAI with weight 70 and Azure with weight 30. Azure has two keys. A Claude Code session sends its session header on every request.
+A virtual key allows `gpt-4o` on OpenAI with weight 70 and Azure with weight 30. Azure has two keys. A session sends its header and ordinary text history on every request, without stored or signed provider state.
 
 1. **Turn 1**: governance rolls the weights and picks Azure, with OpenAI as the fallback. Key selection picks Azure key `prod-eu-2`. The request is served, and the session is bound to Azure for `gpt-4o` and to `prod-eu-2` on Azure.
-2. **Turn 2**: governance rolls OpenAI this time and builds the chain `[openai, azure]`. Affinity moves Azure to the front and the trail says `Session stays on azure/gpt-4o for gpt-4o; routing proposed openai/gpt-4o`. Key selection reuses `prod-eu-2`. The Azure prompt cache warmed by turn 1 is hit.
-3. **Turn 3**: the virtual key's Azure budget is exhausted, so governance excludes Azure and offers only OpenAI. The bound provider is not in the chain, so the binding is deleted with `…which this request cannot use…` in the trail. OpenAI serves and the session rebinds to OpenAI and to the OpenAI key that served.
+2. **Turn 2**: governance rolls OpenAI this time and builds the chain `[openai, azure]`. Affinity moves Azure to the front and the trail says `Session stays on azure/gpt-4o for gpt-4o; routing proposed openai/gpt-4o`. Key selection reuses `prod-eu-2`. The request keeps the placement that warmed the Azure cache; whether it hits depends on Azure's cache policy and the prompt prefix.
+3. **Turn 3**: the virtual key's Azure budget is exhausted, so governance excludes Azure and offers only OpenAI. The bound provider is not in the chain, so routing stands with `…which this request cannot use…` in the trail. The old binding remains until OpenAI serves, then the session rebinds to OpenAI and its serving key. With stored or signed state, this turn would instead return `409 session_affinity_unavailable`.
 
 ### A fallback that serves
 
-The same session is bound to Azure and `prod-eu-2`.
+The same session, still carrying only ordinary text history, is bound to Azure and `prod-eu-2`.
 
 1. Azure returns a server error on every retry. Retries reuse `prod-eu-2`, because the session is bound to it.
 2. The fallback attempt on OpenAI selects a key freely, say `openai-main`, and serves.
@@ -204,11 +232,11 @@ A three-node cluster. The session is bound to Azure and `prod-eu-2`.
 
 - **Explicit providers get no provider stickiness.** `openai/gpt-4o` is honoured as written. Use a bare model name and let routing offer several providers if you want the session to choose among them.
 - **A direct key goes to whichever provider comes first.** With a bare model, routing and the session's binding decide which provider that is, and neither knows which provider the caller's key is for. Name the provider (`openai/gpt-4o`) so the session never moves the request away from it.
-- **Weighted routing-rule targets with no fallbacks** are rolled on every request. Add fallbacks to the rule if the session should stick to the target that served it.
-- **A bound key is used for every retry.** A session with a key binding does not rotate keys on a rate limit; the retry policy runs on the bound key. A key the provider rejects outright (a rejected credential, exhausted quota, no model access, a retired model or a blocked region) moves the request to a sibling key, and the session rebinds there. A session with no key binding yet rotates like any other request.
-- **A new session's first parallel burst scatters once.** Requests already in flight when the first one is served keep the provider and key they were given.
+- **Weighted routing-rule targets with no fallbacks** are rolled on every request. Offer the established route in the chain if a session should keep it. A stateful request whose known route is omitted is refused instead of moved.
+- **Retries depend on the request's state.** Without provider state, a session preference can rotate on `429` within the configured retry budget; permanent per-key refusals use the native key walk. Transient retries keep the key. Stored or signed state prevents automatic movement without a positive placement result, including after `401`, `403` or a model refusal.
+- **A first parallel burst has no single-origin guarantee.** Requests already in flight keep their original provider and key. The winning binding cannot make the other responses' opaque state portable.
 - **Health checks are node-local (Enterprise).** A binding is refused where a node has seen the failure. A node that has not seen it follows the binding until the request fails or its own load balancer catches up. Keys held because the provider refused them are shared with every node, so this lag applies to error rates, not to refusals.
-- **A node that joins the cluster starts with an empty binding store.** It receives bindings written after it joined. A session that lands on it before then is treated as new, rebinds there, and that binding replicates to the other nodes.
+- **An empty or expired store cannot identify an earlier origin.** Affinity does not keep a separate mapping from response IDs or encrypted payloads to their creating credentials. Replication convergence is not a substitute for that information.
 - **Realtime and WebSocket Responses key selection reads but never writes.** These connection paths reuse a key bound by earlier requests of the session, but they do not create or refresh a binding themselves.
 - **The switch is per request.** There is no configuration that turns affinity off for a deployment; send `x-bf-session-affinity: off` on the requests that should not take part.
 
@@ -216,6 +244,7 @@ A three-node cluster. The session is bound to Azure and `prod-eu-2`.
 
 - **[Request Options](/providers/request-options#session-stickiness-session-id)** - Every session header, the coding-harness header list, and the Go SDK context keys
 - **[Provider Routing](/providers/provider-routing)** - How governance, Adaptive Load Balancing, and the model catalog build the chain affinity reorders
-- **[Adaptive Routing](/enterprise/adaptive-routing/how-it-works)**: the health signals Enterprise affinity checks before following a binding
+- **[Adaptive Routing](/features/adaptive-routing)** - The fork's health and load selection policy
+- **[Enterprise Adaptive Routing](/enterprise/adaptive-routing/how-it-works)** - The separate Enterprise health policy
 - **[Circuit Breaker](/enterprise/circuit-breaker)** - Key-level sub-circuits that take a bound key out of the pool
 - **[Routers](/features/routers#session-aware-routing)** - Session-stable complexity tiers that compose with affinity

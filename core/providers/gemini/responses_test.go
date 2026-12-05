@@ -2631,6 +2631,131 @@ func TestGenAIFunctionResponseSiblingFieldsSurviveRoundTrip(t *testing.T) {
 	}
 }
 
+// Native SDK ingress must expose the same signed and opaque history that the provider receives.
+func TestGenAINativeHistoryPreservesPlacementState(t *testing.T) {
+	const signature = "c2lnbmF0dXJl"
+	cases := []struct {
+		name, part string
+		signed     bool
+		native     bool
+	}{
+		{"plain text", `{"text":"hello"}`, false, false},
+		{"unsigned thought", `{"thought":true,"text":"Thinking summary"}`, false, false},
+		{"signed text", `{"text":"hello","thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"signed thought", `{"thought":true,"text":"Thinking summary","thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"empty signed thought", `{"thought":true,"text":"","thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"signed image", `{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="},"thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"signed audio", `{"inlineData":{"mimeType":"audio/wav","data":"YXVkaW8="},"thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"signed stored file", `{"fileData":{"mimeType":"application/pdf","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/stored"},"thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"standalone signature", `{"text":"","thoughtSignature":"c2lnbmF0dXJl"}`, true, false},
+		{"native tool call", `{"toolCall":{"id":"tool_1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["weather"]}},"thoughtSignature":"c2lnbmF0dXJl"}`, true, true},
+		{"native tool response", `{"toolResponse":{"id":"tool_1","toolType":"GOOGLE_SEARCH_WEB","response":{"results":["sunny"]}},"thoughtSignature":"c2lnbmF0dXJl"}`, true, true},
+		{"unsigned native tool call", `{"toolCall":{"id":"tool_1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["weather"]}}}`, false, true},
+	}
+	for _, tc := range cases {
+		for _, raw := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/raw=%t", tc.name, raw), func(t *testing.T) {
+				body := []byte(`{"model":"gemini/gemini-3-pro","contents":[{"role":"model","parts":[` + tc.part + `]},{"role":"user","parts":[{"text":"Continue"}]}]}`)
+				var request GeminiGenerationRequest
+				require.NoError(t, json.Unmarshal(body, &request))
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+				normalized := request.ToBifrostResponsesRequest(ctx)
+				require.Len(t, normalized.Input, 2, "the native history and following user turn must both survive")
+				item := &normalized.Input[0]
+				var signatures []string
+				if item.ResponsesReasoning != nil && item.EncryptedContent != nil {
+					signatures = append(signatures, *item.EncryptedContent)
+				}
+				if item.Content != nil {
+					for _, block := range item.Content.ContentBlocks {
+						if block.Signature != nil {
+							signatures = append(signatures, *block.Signature)
+						}
+					}
+				}
+				if tc.signed {
+					assert.Equal(t, []string{signature}, signatures, "the normalized item must carry a typed signature")
+				} else {
+					assert.Empty(t, signatures)
+				}
+				if tc.native {
+					require.NotEmpty(t, item.ProviderNativeParts, "opaque native history must remain visible to core")
+					assert.Equal(t, request.Contents[0].Parts, nativePartsFromItem(item))
+				} else {
+					assert.Empty(t, item.ProviderNativeParts, "representable history needs no opaque copy")
+				}
+				out, err := ToGeminiResponsesRequest(ctx, normalized)
+				require.NoError(t, err)
+				var replay []*Part
+				for _, content := range out.Contents {
+					if content.Role == "model" {
+						replay = append(replay, content.Parts...)
+					}
+				}
+				require.Len(t, replay, 1, "history is replayed once without a duplicate signature-only part")
+				assert.Equal(t, request.Contents, out.Contents, "the original part, its signature and the following user turn must retain their order")
+				assert.Equal(t, schemas.Ptr("Continue"), normalized.Input[1].Content.ContentBlocks[0].Text)
+			})
+		}
+	}
+}
+
+func TestGenAINativeThoughtImageKeepsPayload(t *testing.T) {
+	var request GeminiGenerationRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"gemini/gemini-3-pro","contents":[{"role":"model","parts":[{"thought":true,"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="},"thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"Continue"}]}]}`), &request))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	normalized := request.ToBifrostResponsesRequest(ctx)
+	require.Len(t, normalized.Input, 2)
+	require.NotNil(t, normalized.Input[0].Content)
+	require.Len(t, normalized.Input[0].Content.ContentBlocks, 1)
+	block := normalized.Input[0].Content.ContentBlocks[0]
+	require.Equal(t, schemas.ResponsesInputMessageContentBlockTypeImage, block.Type, "a thought marker does not replace the part's media payload")
+	assert.Equal(t, schemas.Ptr("data:image/png;base64,aW1hZ2U="), block.ImageURL)
+	assert.Equal(t, schemas.Ptr("c2lnbmF0dXJl"), block.Signature)
+}
+
+func TestGenAINativeToolHistoryIsNotTrailingReasoning(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		t.Run(string(provider), func(t *testing.T) {
+			var request GeminiGenerationRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[{"text":"Search"}]},{"role":"model","parts":[{"toolCall":{"id":"tool_1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["weather"]}}}]}]}`), &request))
+			request.Model = string(provider) + "/gemini-3-pro"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			normalized := request.ToBifrostResponsesRequest(ctx)
+			require.Len(t, normalized.Input, 2)
+			out, err := ToGeminiResponsesRequest(ctx, normalized)
+			require.NoError(t, err)
+			require.Len(t, out.Contents, 2, "native history cannot be trimmed as an interrupted thought")
+			assert.Equal(t, request.Contents[1].Parts, out.Contents[1].Parts)
+		})
+	}
+}
+
+func BenchmarkGenAINativeHistoryNormalization(b *testing.B) {
+	for name, part := range map[string]string{
+		"plaintext":    `{"text":"hello"}`,
+		"signed_image": `{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="},"thoughtSignature":"c2lnbmF0dXJl"}`,
+		"native_tool":  `{"toolCall":{"id":"tool_1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["weather"]}},"thoughtSignature":"c2lnbmF0dXJl"}`,
+	} {
+		b.Run(name, func(b *testing.B) {
+			var request GeminiGenerationRequest
+			if err := json.Unmarshal([]byte(`{"model":"gemini/gemini-3-pro","contents":[{"role":"model","parts":[`+part+`]},{"role":"user","parts":[{"text":"Continue"}]}]}`), &request); err != nil {
+				b.Fatal(err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = request.ToBifrostResponsesRequest(ctx)
+			}
+		})
+	}
+}
+
 // GenAI clients (e.g. Antigravity) omit functionCall.id; minted call IDs must be unique and
 // each functionResponse must pair with the oldest unanswered call of the same name.
 func TestConvertGeminiContentsToResponsesMessages_MintsUniqueCallIDsWhenMissing(t *testing.T) {

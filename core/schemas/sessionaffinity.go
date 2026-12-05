@@ -42,9 +42,11 @@ func IsSessionAffinityActive(ctx *BifrostContext) bool {
 // SessionAffinity keeps a request that carries a session id on what served that session
 // before. Core asks it at three points and applies the answers; the policy behind them
 // belongs to the implementation. The one Bifrost ships keeps a session on the provider and
-// key that last served it, as far as the request's own outcome shows, forgets a binding the
-// request followed into a failure, and is installed when nothing else is. A deployment that knows more, such as the health of its providers and
-// keys, registers its own through BifrostConfig.SessionAffinity.
+// key that last served it, as far as the request's own outcome shows. It forgets a
+// failed binding only if the request carries no stored or signed provider state
+// and the observed generation still matches. A deployment that knows more, such
+// as the health of its providers and keys, registers its own through
+// BifrostConfig.SessionAffinity.
 //
 // Core asks only for requests IsSessionAffinityActive reports as taking part: ones that carry
 // a session id and have not switched affinity off. Every method receives the request context,
@@ -59,9 +61,12 @@ type SessionAffinity interface {
 	// ResolveKey is asked once the eligible key pool for a provider attempt has been built. It
 	// answers with the key the session's state settles on, or with ok=false to leave the choice
 	// to ordinary key selection. A pool of one key is offered too, so a binding to a key that
-	// left the pool can be dropped; its answer is ignored, since that one key is used. A returned key is used for
-	// every attempt of the request until the provider rejects it outright (a credential, quota
-	// or model-access failure); the request then continues on another eligible key.
+	// left the pool can be remembered for replacement after success and an existing
+	// binding refreshed; its selection answer is ignored, since that one key is used.
+	// A returned key is used for transient retry. A rate limit or per-key refusal
+	// lets a portable request continue on another eligible key; explicit caller and
+	// rule pins remain fixed. Stored or signed provider state requires the existing
+	// placement unless the provider positively resolves compatible keys.
 	ResolveKey(ctx *BifrostContext, provider ModelProvider, model string, eligible []Key) (key Key, ok bool)
 	// Observe is told how the request ended, once: for a unary request when its response is
 	// in, for a stream once the upstream has accepted it and started streaming.

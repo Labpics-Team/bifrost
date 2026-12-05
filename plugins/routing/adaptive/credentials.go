@@ -26,6 +26,17 @@ func normalizeKey(key schemas.Key) schemas.Key {
 	key.UseForBatchAPI = withoutDefaultBool(key.UseForBatchAPI, false)
 	key.UseAnthropicEndpoints = withoutDefaultBool(key.UseAnthropicEndpoints, false)
 	key.UseOpenAIEndpoints = withoutDefaultBool(key.UseOpenAIEndpoints, false)
+	// Core materializes empty AWS configs for ambient authentication. The
+	// accepted attempt and its live catalog must describe the same credential.
+	if key.BedrockKeyConfig != nil && *key.BedrockKeyConfig == (schemas.BedrockKeyConfig{}) {
+		key.BedrockKeyConfig = nil
+	}
+	if key.BedrockMantleKeyConfig != nil && *key.BedrockMantleKeyConfig == (schemas.BedrockMantleKeyConfig{}) {
+		key.BedrockMantleKeyConfig = nil
+	}
+	if key.SageMakerKeyConfig != nil && *key.SageMakerKeyConfig == (schemas.SageMakerKeyConfig{}) {
+		key.SageMakerKeyConfig = nil
+	}
 	return key
 }
 func withoutDefaultBool(value *bool, defaultValue bool) *bool {

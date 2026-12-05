@@ -1776,21 +1776,10 @@ func configureUpstream(account *MockAccount, provider schemas.ModelProvider, key
 	account.SetKeysForProvider(provider, []schemas.Key{key})
 }
 
-// TestResponsesFallbackHealsEncryptedContentRefusal walks the logged production
-// sequence end to end: the primary 429s through its whole retry budget, core falls
-// back, the fallback refuses the replayed encrypted_content minted by the primary's
-// identity, and the fail-soft strip earns one more attempt that succeeds with the
-// reasoning summary intact.
-//
-// Both fallback directions run, because a pool that lists two upstreams for one model
-// will sooner or later cross in each direction, and the two upstreams do not refuse
-// alike. Azure rejects on decryption and says so with the stable
-// invalid_encrypted_content code; Mantle rejects on prefix shape before decryption is
-// attempted and quotes neither a code the detector knows nor the field name. Only the
-// azure -> mantle direction reached users, which is precisely why the other direction
-// needs pinning too: it works today by a different branch of the same predicate, and
-// nothing but a test stops a later edit from taking that branch away.
-func TestResponsesFallbackHealsEncryptedContentRefusal(t *testing.T) {
+// Saturation must not send encrypted history to another provider and rely on a
+// rejection to strip it. The original turn keeps its placement and its refusal;
+// the independent same-key compatibility repair remains covered above.
+func TestResponsesFallbackDoesNotMoveEncryptedContent(t *testing.T) {
 	const primaryMaxRetries = 3
 
 	directions := []struct {
@@ -1807,7 +1796,7 @@ func TestResponsesFallbackHealsEncryptedContentRefusal(t *testing.T) {
 		{
 			// The logged incident: gpt-5.6-sol pinned to azure with a
 			// bedrock_mantle fallback, Claude Code replaying reasoning every turn.
-			name:             "azure primary falls back to mantle",
+			name:             "azure keeps its encrypted history",
 			primaryProvider:  schemas.Azure,
 			fallbackProvider: schemas.OpenAI,
 			primaryModel:     "gpt-5.6-sol",
@@ -1823,7 +1812,7 @@ func TestResponsesFallbackHealsEncryptedContentRefusal(t *testing.T) {
 		{
 			// The mirror image, which the same pool produces as soon as Mantle is
 			// the saturated side.
-			name:             "mantle primary falls back to azure",
+			name:             "mantle keeps its encrypted history",
 			primaryProvider:  schemas.OpenAI,
 			fallbackProvider: schemas.Azure,
 			primaryModel:     "openai.gpt-5.6-sol",
@@ -1893,58 +1882,27 @@ func TestResponsesFallbackHealsEncryptedContentRefusal(t *testing.T) {
 				},
 			})
 
-			if bifrostErr != nil {
-				t.Fatalf("the fallback should have healed after the strip, got %s (primary hits=%d, fallback hits=%d)",
-					bifrostErr.Error.Message, primaryHits.Load(), len(fallback.snapshot()))
+			if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("expected the saturated origin's 429, got %+v", bifrostErr)
 			}
-			if resp == nil {
-				t.Fatal("expected a response from the healed retry")
+			if resp != nil {
+				t.Fatal("an unconfirmed fallback served encrypted provider state")
 			}
-
-			// 1. The primary burned its whole retry budget on 429s before core gave up.
 			if got, want := int(primaryHits.Load()), primaryMaxRetries+1; got != want {
 				t.Errorf("primary attempts = %d, want %d (initial + %d retries)", got, want, primaryMaxRetries)
 			}
-
-			// 2. The fallback was attempted twice: the refusal, then the stripped
-			// retry. One hit is the production bug -- the 400 went straight to the client.
-			bodies := fallback.snapshot()
-			if len(bodies) != 2 {
-				t.Fatalf("fallback attempts = %d, want 2 (refusal + stripped retry); "+
-					"1 means the refusal was never recognized as an encrypted-reasoning rejection", len(bodies))
+			if got := len(fallback.snapshot()); got != 0 {
+				t.Fatalf("encrypted history reached a different provider %d times", got)
 			}
-
-			// 3. The first fallback attempt carried the primary's ciphertext, which
-			// is what earned the refusal.
-			if !strings.Contains(bodies[0], direction.encryptedContent) {
-				t.Errorf("first fallback body should replay the primary's ciphertext, got %s", bodies[0])
-			}
-
-			// 4. The retry reached the same upstream with the ciphertext gone and the
-			// visible narrative kept -- exactly what a client that never captured
-			// encrypted reasoning would have sent.
-			if strings.Contains(bodies[1], "encrypted_content") {
-				t.Errorf("stripped retry still carries encrypted_content: %s", bodies[1])
-			}
-			if !strings.Contains(bodies[1], "planning the run") {
-				t.Errorf("stripped retry dropped the reasoning summary: %s", bodies[1])
-			}
-			if strings.Contains(bodies[1], "rs_067d4968") {
-				t.Errorf("stripped retry kept the reasoning item id: %s", bodies[1])
-			}
-
-			// 5. The strip is auditable. The logged payload's routing_engine_logs is
-			// where an operator reconstructs a turn, so the fail-soft has to leave a
-			// mark there.
-			var stripLogged bool
-			for _, entry := range ctx.GetRoutingEngineLogs() {
-				if strings.Contains(entry.Message, "Stripped unverifiable encrypted reasoning content") {
-					stripLogged = true
-					break
+			for _, body := range primary.snapshot() {
+				if !strings.Contains(body, direction.encryptedContent) {
+					t.Error("a rate limit stripped the caller's encrypted history")
 				}
 			}
-			if !stripLogged {
-				t.Error("the fail-soft strip left no routing engine log entry for operators to trace")
+			for _, entry := range ctx.GetRoutingEngineLogs() {
+				if strings.Contains(entry.Message, "Stripped unverifiable encrypted reasoning content") {
+					t.Error("a cross-provider handoff attempted to repair state by removing it")
+				}
 			}
 		})
 	}

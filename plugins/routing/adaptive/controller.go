@@ -37,6 +37,7 @@ type route struct {
 	Samples           uint64               `json:"samples"`
 	ErrorRate         float64              `json:"error_rate"`
 	LatencyMS         float64              `json:"latency_ms"`
+	LatencySamples    uint64               `json:"latency_samples,omitempty"`
 	BaselineLatencyMS float64              `json:"baseline_latency_ms,omitempty"`
 	Inflight          int                  `json:"inflight"`
 	Consecutive       int                  `json:"consecutive_failures"`
@@ -47,6 +48,8 @@ type route struct {
 	Recovering        bool                 `json:"recovering"`
 	FailedUntil       time.Time            `json:"failed_until,omitempty"`
 	FailureClass      schemas.FailureClass `json:"failure_class,omitempty"`
+	measurements      [maxWorkloads]measurement
+	measurementCount  uint8
 }
 
 type RouteStatus struct {
@@ -59,6 +62,8 @@ type RouteStatus struct {
 	Samples         uint64                `json:"samples"`
 	ErrorRate       float64               `json:"error_rate"`
 	LatencyMS       float64               `json:"latency_ms"`
+	LatencySamples  uint64                `json:"latency_samples"`
+	LoadFactor      float64               `json:"load_factor"`
 	Inflight        int                   `json:"inflight"`
 	LastSeen        time.Time             `json:"last_seen"`
 	HoldUntil       *time.Time            `json:"hold_until,omitempty"`
@@ -101,6 +106,7 @@ type Controller struct {
 	providers          func(string) []schemas.ModelProvider
 	refineModel        func(schemas.ModelProvider, string) (string, error)
 	supports           func(schemas.ModelProvider, schemas.Key, string) bool
+	eligible           func(schemas.ModelProvider, schemas.Key, schemas.RequestType, string) bool
 }
 
 func New(config Config) *Controller {
@@ -124,6 +130,18 @@ func (c *Controller) SetCatalog(providers func(string) []schemas.ModelProvider, 
 func (c *Controller) Config() Config { return c.config.load() }
 func (c *Controller) SetProviderExists(exists func(schemas.ModelProvider) bool) {
 	c.providerExists = exists
+}
+
+// SetEligibility shares core's native request-specific credential admission.
+func (c *Controller) SetEligibility(eligible func(schemas.ModelProvider, schemas.Key, schemas.RequestType, string) bool) {
+	c.eligible = eligible
+}
+
+func (c *Controller) keyEligible(provider schemas.ModelProvider, key schemas.Key, w workload, model string) bool {
+	if c.eligible != nil {
+		return c.eligible(provider, key, w.RequestType, model)
+	}
+	return (key.Enabled == nil || *key.Enabled) && c.supports != nil && c.supports(provider, key, model)
 }
 func (c *Controller) Enabled() bool { return c.enabled.Load() }
 
@@ -206,6 +224,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 				}
 			}
 		}
+		c.cancelProbeLocked(reserved)
 		ctx.ClearValue(probeContextKey{})
 	}
 	var due []routeID
@@ -220,6 +239,13 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			}
 		}
 	}
+	sort.SliceStable(recovering, func(i, j int) bool {
+		a, b := recovering[i], recovering[j]
+		if a.needsRecovery(now) != b.needsRecovery(now) {
+			return a.needsRecovery(now)
+		}
+		return a.LastSeen.Before(b.LastSeen)
+	})
 	c.mu.Unlock()
 	for _, id := range due {
 		if c.reserveCondition(ctx, id) {
@@ -241,11 +267,13 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	}
 	c.mu.Lock()
 	adaptive := c.config.load().RouteSelectionEnabled
+	work := requestWorkload(ctx)
 	baseline := 0.0
 	if adaptive {
 		for _, key := range keys {
-			if r := c.routes[routeID{provider, model, key.ID}]; r != nil && r.LatencyMS > 0 && c.weightLocked(r.routeID, now) > 0 && (baseline == 0 || r.LatencyMS < baseline) {
-				baseline = r.LatencyMS
+			e := c.estimateLocked(routeID{provider, model, key.ID}, work, now, 0)
+			if e.latency > 0 && e.weight > 0 && (baseline == 0 || e.latency < baseline) {
+				baseline = e.latency
 			}
 		}
 	}
@@ -255,12 +283,9 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			return 0
 		}
 		if !adaptive {
-			if key.Weight > 0 && !math.IsInf(key.Weight, 0) && !math.IsNaN(key.Weight) {
-				return key.Weight
-			}
-			return 0
+			return configuredWeight(key)
 		}
-		return c.keyWeightLocked(id, now, baseline)
+		return c.estimateLocked(id, work, now, baseline).weight
 	}
 	selected := weightedKeyIndex(keys, weight)
 	if selected < 0 && adaptive {
@@ -305,6 +330,13 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	return key, nil
 }
 
+func configuredWeight(key schemas.Key) float64 {
+	if key.Weight > 0 && !math.IsInf(key.Weight, 0) && !math.IsNaN(key.Weight) {
+		return key.Weight
+	}
+	return 0
+}
+
 // weightedKeyIndex excludes zero-weight keys even if a float draw rounds to
 // the end of the total. It returns -1 when no key has positive weight.
 func weightedKeyIndex(keys []schemas.Key, weight func(schemas.Key) float64) int {
@@ -344,6 +376,13 @@ func weightedKeyIndex(keys []schemas.Key, weight func(schemas.Key) float64) int 
 // BeginProviderAttempt observes actual provider calls, including retries and
 // streaming teardown. Direct caller credentials never enter managed-key health.
 func (c *Controller) BeginProviderAttempt(ctx *schemas.BifrostContext, info schemas.ProviderAttemptInfo) schemas.ProviderAttempt {
+	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok &&
+		(lease.Provider != info.Provider || lease.Model != info.Model || !lease.providerOnly && lease.KeyID != info.KeyID) {
+		c.mu.Lock()
+		c.cancelProbeLocked(lease)
+		c.mu.Unlock()
+		ctx.ClearValue(probeContextKey{})
+	}
 	var providerProbe *probeReservation
 	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && lease.providerOnly {
 		ctx.ClearValue(probeContextKey{})
@@ -426,7 +465,11 @@ func (c *Controller) BeginProviderAttempt(ctx *schemas.BifrostContext, info sche
 	r.KeyRevision = k.revision
 	r.Inflight++
 	r.LastSeen = now
-	a := &attempt{controller: c, ctx: ctx, route: r, start: now, key: k, keyEpoch: k.epoch, modelEpoch: r.Epoch, probeID: probeID, providerRevision: info.ProviderRevision}
+	work := requestWorkload(ctx)
+	if info.RequestType != "" {
+		work.RequestType = info.RequestType
+	}
+	a := &attempt{controller: c, ctx: ctx, route: r, start: now, key: k, keyEpoch: k.epoch, modelEpoch: r.Epoch, probeID: probeID, providerRevision: info.ProviderRevision, workload: work, streaming: bifrost.IsStreamRequestType(work.RequestType)}
 	if providerProbe != nil && providerProbe.Provider == id.Provider && providerProbe.Model == id.Model && c.reservationCurrentLocked(*providerProbe, now) {
 		a.providerProbe = providerProbe
 		providerProbe = nil
@@ -460,6 +503,8 @@ type attempt struct {
 	holdID                        string
 	providerRevision              string
 	providerProbe                 *probeReservation
+	workload                      workload
+	streaming                     bool
 }
 
 func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostError) {
@@ -468,15 +513,30 @@ func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostE
 	if a.done {
 		return
 	}
-	if result != nil && !a.hasResponse {
-		a.first = a.controller.now().Sub(a.start)
-		// Native provider latency excludes local injected-tool work. Prefer it
-		// when present; the first stream response stays the latency sample.
-		if extra := result.GetExtraFields(); extra != nil && extra.Latency > 0 {
-			a.first = time.Duration(extra.Latency) * time.Millisecond
-		}
-		a.hasResponse = true
+	if result != nil {
 		a.observed = true
+		if !a.hasResponse && (!a.streaming || hasOutput(result)) {
+			now := a.controller.now()
+			a.first = now.Sub(a.start)
+			// Stream Latency can be inter-chunk time. First output is measured
+			// from this attempt's start, never from a preceding metadata event.
+			if !a.streaming {
+				if extra := result.GetExtraFields(); extra != nil && extra.Latency > 0 {
+					a.first = time.Duration(extra.Latency) * time.Millisecond
+				}
+			}
+			a.hasResponse = true
+			c := a.controller
+			c.mu.Lock()
+			injected, _ := a.ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
+			// An injected tool can hide the first model turn and spend time in
+			// local/MCP execution before the next visible stream. That wall time
+			// is not evidence that the upstream key became slower.
+			if c.attemptCurrentLocked(a) && a.ctx.Err() == nil && a.failure == "" && (!a.streaming || !injected) {
+				a.route.observeWorkload(a.workload, float64(a.first)/float64(time.Millisecond), now)
+			}
+			c.mu.Unlock()
+		}
 	}
 	if err != nil {
 		a.failure = bifrost.ClassifyFailure(err)
@@ -503,11 +563,7 @@ func (a *attempt) End() {
 	if !a.observed || a.ignore {
 		failure = schemas.FailureClassCancelled
 	}
-	latency := a.first
-	if !a.hasResponse {
-		latency = now.Sub(a.start)
-	}
-	a.controller.complete(a, failure, a.retryAfter, latency, now)
+	a.controller.complete(a, failure, a.retryAfter, now)
 }
 
 func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) time.Duration {
@@ -530,7 +586,7 @@ func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) ti
 	return time.Duration(float64(min(30*time.Second*time.Duration(1<<min(max(0, failures-1), 12)), cap)) * (0.9 + rand.Float64()*0.2))
 }
 
-func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAfter int64, latency time.Duration, now time.Time) {
+func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAfter int64, now time.Time) {
 	r := a.route
 	c.mu.Lock()
 	if a.providerProbe != nil {
@@ -572,8 +628,6 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 		r.ErrorRate += decay * (sample - r.ErrorRate)
 	}
 	if failure == "" {
-		measured := float64(latency) / float64(time.Millisecond)
-		r.observeLatency(measured)
 		r.Consecutive = 0
 		r.Recoveries++
 		r.FailedUntil = time.Time{}
@@ -632,14 +686,19 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 		return "recovering"
 	case r.Samples == 0:
 		return "unknown"
-	case r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio:
+	case r.ErrorRate > 0.05 || r.latencyRatio(now) >= degradedLatencyRatio:
 		return "degraded"
 	}
 	return "healthy"
 }
 
-func (c *Controller) statusLocked(r *route, now time.Time, baseline float64) RouteStatus {
-	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now, baseline), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
+func (c *Controller) statusLocked(r *route, now time.Time) RouteStatus {
+	load := 1 / (1 + float64(max(0, r.Inflight)))
+	score := r.healthWeight() * latencyFactor(r.latencyRatio(now)) * load
+	if c.holdLocked(r.routeID, now) != nil || r.failed(now) {
+		score = 0
+	}
+	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * score, Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, LatencySamples: r.LatencySamples, LoadFactor: load, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
 	if h := c.holdLocked(r.routeID, now); h != nil {
 		status.applyHold(h, now)
 	} else {
@@ -670,18 +729,10 @@ func (c *Controller) Status() []RouteStatus {
 	defer c.mu.Unlock()
 	result := make([]RouteStatus, 0, len(c.routes)+len(c.conditions))
 	seen := make(map[routeID]bool)
-	// The dashboard and selection use the same key score. The dashboard's
-	// peers are the observed, usable keys of the provider/model; a request
-	// can narrow that set further through governance or explicit key pins.
-	baselines := make(map[routeID]float64)
+	// This is a health summary, independent of the next request's workload.
+	// Selection additionally compares only matching workloads in its own pool.
 	for id, r := range c.routes {
-		scope := routeID{Provider: id.Provider, Model: id.Model}
-		if r.LatencyMS > 0 && c.weightLocked(id, now) > 0 && (baselines[scope] == 0 || r.LatencyMS < baselines[scope]) {
-			baselines[scope] = r.LatencyMS
-		}
-	}
-	for id, r := range c.routes {
-		result = append(result, c.statusLocked(r, now, baselines[routeID{Provider: id.Provider, Model: id.Model}]))
+		result = append(result, c.statusLocked(r, now))
 		seen[id] = true
 		if c.wholeKeyHoldLocked(id, now) != nil {
 			seen[routeID{Provider: id.Provider, KeyID: id.KeyID}] = true

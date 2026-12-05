@@ -773,6 +773,7 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		// Note: config validation is performed at startup in RegisterRoutes
 		req := config.GetRequestTypeInstance(ctx)
 		var rawBody []byte
+		bodyParsed := false
 
 		// Execute the request through Bifrost
 		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
@@ -831,6 +832,7 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 					}
 				}
 			}
+			bodyParsed = !isLargePayload
 
 			// Extract the "extra_params" JSON key when passthrough is
 			// explicitly enabled via x-bf-passthrough-extra-params: true.
@@ -981,6 +983,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		}
 		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && sendRawRequestBody {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
+			// The native converter preserves routing-relevant state in the typed
+			// request. Raw-only SDK calls have no such projection; an opaque body
+			// cannot establish that a different credential can serve it.
+			bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyNormalized, bodyParsed)
 		}
 
 		// Extract and parse fallbacks from the request if present

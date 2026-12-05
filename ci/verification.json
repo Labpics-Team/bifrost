@@ -102,7 +102,8 @@
       "TestChatGPTPassthroughStreamEndsWithResponseFailedOnUpstreamError",
       "Test_handleStreaming_ConverterPanicIsRecovered",
       "Test_handleStreaming_TeardownPanicsAreRecovered",
-      "TestPassthroughStreamTeardownPanicIsRecovered"
+      "TestPassthroughStreamTeardownPanicIsRecovered",
+      "TestNativeRequestPlacementSurvivesNormalization"
     ],
     "github.com/maximhq/bifrost/core": [
       "TestStreamStartupDiagnostics",
@@ -141,7 +142,24 @@
       "TestAdmittedMCPMixedStream",
       "TestAdmittedMCPStreamPreservesCustomCall",
       "TestAdmittedMCPInterruptedStream",
-      "TestAdmittedMCPStreamShellOwnership"
+      "TestAdmittedMCPStreamShellOwnership",
+      "TestScenarioBoundKeyOnARateLimitRotatesBeforeFallback",
+      "TestKeySupportsRequestMatchesNativePool",
+      "TestSessionStatefulFailureKeepsPlacement",
+      "TestRequestRequiresAffinity",
+      "TestSessionStatefulRequestDoesNotFallback",
+      "TestSessionStatefulStreamKeepsItsLastUsableAttempt",
+      "TestSessionStatefulUnavailablePlacementRefusesBeforeDispatch",
+      "TestSessionContinuationPlacement",
+      "TestSessionAffinitySingleKeyBindingIsRefreshed",
+      "TestSessionAffinityLateOutcomeKeepsNewBinding",
+      "TestSessionAffinityDeclinedBindingChangesOnlyOnSuccess",
+      "TestSessionAffinityLateFallbackKeepsNewKeyBinding",
+      "TestSessionAffinityLegacyStoreKeepsFirstWriter",
+      "TestSessionAffinityExpiredAttemptCannotBindAgain",
+      "TestScenarioSingleKeyProviderRefreshesTheKeyBinding",
+      "TestResponsesFallbackDoesNotMoveEncryptedContent",
+      "TestRequestRequiresAffinityResourceInputs"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -307,7 +325,24 @@
       "TestAdaptiveDeniedNamedProviderDoesNotGainAnInferredFallback",
       "TestAdaptiveRoutingDoesNotIgnoreAnIndependentProviderRestriction",
       "TestAdaptiveNativeAffinityDoesNotPromoteARoutingRestrictedFallback",
-      "TestAdaptiveNativeAffinitySkipsAnEmptyKeyGrant"
+      "TestAdaptiveNativeAffinitySkipsAnEmptyKeyGrant",
+      "TestAdaptiveStatefulRequestKeepsKnownPlacementThroughHold",
+      "TestAdaptiveNativeAffinityKeepsWarmKeyDuringRechecks",
+      "TestAdaptiveStreamingLatencyWaitsForUsefulOutput",
+      "TestAdaptiveBusyKeyLeavesRoomForIdlePeer",
+      "TestAdaptiveInjectedStreamDoesNotChargeToolWaitToProvider",
+      "TestAdaptiveAmbientCredentialsKeepAttemptIdentity",
+      "TestAdaptiveFirstResponseIsVisibleBeforeAttemptEnds",
+      "TestAdaptiveProviderPredictsActualKeyPolicy",
+      "TestAdaptiveProviderChecksNativeEligibilityOnceOutsideTelemetryLock",
+      "TestAdaptiveIdleHealthyProviderGetsBoundedRecheck",
+      "TestAdaptiveOutputRequiresPayloadAcrossModalities",
+      "TestAdaptiveWorkloadsDoNotCompareUnrelatedLatency",
+      "TestAdaptiveWorkloadCountsAgentToolPayload",
+      "TestAdaptiveWorkloadSeparatesReasoningModes",
+      "TestAdaptiveWorkloadDistinguishesMediaAfterLongText",
+      "TestAdaptiveWorkloadSeparatesOutputBudgets",
+      "TestAdaptiveWorkloadHistoryIsBounded"
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",
@@ -315,6 +350,19 @@
       "TestConvertMCPToolToBifrostSchema_RetainsRootKeywords",
       "TestMCPDiscoveryKeepsExactSchemaConstraints",
       "TestMCPDiscoverySkipsAmbiguousListEntries"
+    ],
+    "github.com/maximhq/bifrost/core/providers/vertex": [
+      "TestVertexInteractionsResolveContinuationKeys"
+    ],
+    "github.com/maximhq/bifrost/framework/kvstore": [
+      "TestStoreVersionedUpdatesFenceReplacedAndRemoteValues",
+      "TestStoreVersionedConcurrentWritersHaveOneWinner",
+      "TestStoreVersionedUpdateCannotResurrectExpiredGeneration"
+    ],
+    "github.com/maximhq/bifrost/core/providers/gemini": [
+      "TestGenAINativeHistoryPreservesPlacementState",
+      "TestGenAINativeToolHistoryIsNotTrailingReasoning",
+      "TestGenAINativeThoughtImageKeepsPayload"
     ]
   }
 }
