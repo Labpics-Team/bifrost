@@ -379220,7 +379220,7 @@
               ]
             },
             {
-              "name": "428.12 gemini native signed IMAGE stream is unsupported without upstream replay [EXPECT-500] (session-placement)",
+              "name": "428.12 gemini native signed IMAGE stream is unsupported without upstream replay [EXPECT-400] (session-placement)",
               "request": {
                 "method": "POST",
                 "header": [
@@ -379367,8 +379367,8 @@
                       "(async function () {",
                       "  try {",
                       "    if (!state || !state.a || !state.b || !state.f) throw new Error('fixture keys were not created');",
-                      "    status('native IMAGE streaming retains its unsupported-operation refusal', pm.response, 500);",
-                      "    pm.test('the refusal names the unsupported native IMAGE stream', function () { pm.expect(pm.response.json().error.message).to.match(/image.*stream.*not supported.*gemini provider/i); });",
+                      "    status('native IMAGE streaming retains its unsupported-operation refusal', pm.response, 400);",
+                      "    pm.test('the refusal preserves the unsupported native IMAGE error', function () { const error = pm.response.json().error; pm.expect(error.code).to.equal(500); pm.expect(error.message).to.match(/image.*stream.*not supported.*gemini provider/i); });",
                       "    var response = await call('GET', FIXTURE + '/__hits', null);",
                       "    status('read actual local upstream attempts', response, 200);",
                       "    var hits = response.json().data[0].hits;",
