@@ -210,7 +210,7 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 	if r := req.SpeechRequest; r != nil && r.Params != nil &&
 		(len(r.Params.PronunciationDictionaryLocators) > 0 || affinityExtraParams(r.Params.ExtraParams) ||
 			r.Params.VoiceConfig != nil && affinityReference(r.Params.VoiceConfig.Voice) &&
-			(r.Provider == schemas.Elevenlabs || !slices.Contains(schemas.StandardProviders, r.Provider))) {
+				(r.Provider == schemas.Elevenlabs || !slices.Contains(schemas.StandardProviders, r.Provider))) {
 		return true
 	}
 	if r := req.TranscriptionRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {

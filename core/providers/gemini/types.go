@@ -1114,7 +1114,7 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		*Alias
 		// snake_case alternatives for the most commonly used fields
-		FileSearchSnake json.RawMessage `json:"file_search,omitempty"`
+		FileSearchSnake            json.RawMessage        `json:"file_search,omitempty"`
 		FunctionDeclarationsSnake  []*FunctionDeclaration `json:"function_declarations,omitempty"`
 		GoogleSearchSnake          *GoogleSearch          `json:"google_search,omitempty"`
 		GoogleSearchRetrievalSnake *GoogleSearchRetrieval `json:"google_search_retrieval,omitempty"`

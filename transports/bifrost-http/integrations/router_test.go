@@ -2386,10 +2386,10 @@ func (*codexPassthroughReceipt) PostLLMHook(_ *schemas.BifrostContext, resp *sch
 
 type placementReceipt struct {
 	codexPassthroughReceipt
-	raw bool
+	raw        bool
 	classified bool
-	affinity schemas.RequestAffinity
-	required bool
+	affinity   schemas.RequestAffinity
+	required   bool
 }
 
 func (*placementReceipt) GetName() string { return "synthetic-placement-receipt" }
@@ -2408,14 +2408,14 @@ func (p *placementReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 // cannot become portable because the converter omitted one of its native parts.
 func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		body        string
-		anthropic   bool
-		elevenlabs  bool
+		name         string
+		body         string
+		anthropic    bool
+		elevenlabs   bool
 		interactions bool
-		affinity schemas.RequestAffinity
-		required    bool
-		requestType schemas.RequestType
+		affinity     schemas.RequestAffinity
+		required     bool
+		requestType  schemas.RequestType
 	}{
 		{name: "Gemini plain text", body: `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`},
 		{name: "Gemini signed reasoning", required: true, body: `{"contents":[{"role":"model","parts":[{"thought":true,"text":"reasoning","thoughtSignature":"c2lnbmF0dXJl"}]},{"role":"user","parts":[{"text":"continue"}]}]}`},
