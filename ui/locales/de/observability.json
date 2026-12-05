@@ -51,7 +51,7 @@
 		"configured": "Konfiguriert",
 		"unconfigured": "Nicht konfiguriert",
 		"unconfiguredHelp": "Einstellungen speichern, um ein adaptives Routing-Profil zu aktivieren. Bis dahin verwendet Bifrost seine native Anbieter- und Schlüsselauswahl.",
-		"healthHelp": "Der Zustand wird aus dem Verkehr dieses Knotens gemessen. Der Schlüsselwert von 0–100 berücksichtigt Fehler, relative Latenz, Last und Erholung.",
+		"healthHelp": "Der Zustand wird aus dem Verkehr dieses Knotens gemessen. Der Schlüsselwert von 0–100 berücksichtigt Fehler, Latenzänderungen bei vergleichbaren Anfragen, Last und Erholung. Für jede Anfrage werden außerdem geeignete Schlüssel für ihre Arbeitslast verglichen.",
 		"routeHealth": "Aktueller Routenzustand",
 		"historyTitle": "Vorfallsverlauf",
 		"historyRange": "Zeitraum",

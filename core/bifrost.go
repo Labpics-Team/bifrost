@@ -5495,6 +5495,15 @@ func (bifrost *Bifrost) KeySupportsModel(providerKey schemas.ModelProvider, key 
 	return keySupportsModel(bifrost.baseProviderType(providerKey), &key, model)
 }
 
+// KeySupportsRequest applies the same credential, enabled, operation and model
+// checks as the native key pool. It checks a copy: provider defaults stay local
+// to the decision. Grants, explicit pins and stateful placement are applied by
+// their own request boundaries.
+func (bifrost *Bifrost) KeySupportsRequest(providerKey schemas.ModelProvider, key schemas.Key, requestType schemas.RequestType, model string) bool {
+	eligible, _ := keySupportsRequest(bifrost.baseProviderType(providerKey), &key, requestType, model)
+	return eligible
+}
+
 // baseProviderType returns the provider type a custom provider is built on, or providerKey itself.
 func (bifrost *Bifrost) baseProviderType(providerKey schemas.ModelProvider) schemas.ModelProvider {
 	if config, err := bifrost.account.GetConfigForProvider(providerKey); err == nil && config != nil &&
@@ -5896,8 +5905,9 @@ func (bifrost *Bifrost) getProviderByKey(providerKey schemas.ModelProvider) sche
 // key pool has no key for the model (no_key_supports_model, a 400 built before any upstream
 // call that says nothing about the request), a rejected key,
 // a rate limit, a 5xx or a network failure still falls back, since another provider can
-// succeed. Chains the caller or a routing config named keep falling back on any error.
-// The extra cost is one bool load on the first fallback, and classification only on that path.
+// succeed. A request carrying stored or signed provider state cannot cross routes:
+// a configured chain does not establish access to that state. Other requests keep
+// the caller's or routing config's fallback policy.
 func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, primaryErr *schemas.BifrostError) bool {
 	// If no primary error, we succeeded
 	if primaryErr == nil {
@@ -5922,6 +5932,14 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 	_, _, fallbacks := req.GetRequestFields()
 	if len(fallbacks) == 0 {
 		bifrost.logger.Debug("no fallbacks configured, we should not try fallbacks")
+		return false
+	}
+	// A configured chain expresses routing policy, not access to another
+	// provider's stored response or signed state. Keep the primary's refusal.
+	if requestRequiresAffinity(ctx, req) {
+		if ctx != nil {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, "Request carries stored or signed provider state; skipping fallbacks whose access to that state is not established")
+		}
 		return false
 	}
 
@@ -6256,7 +6274,12 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	provider, model, fallbacks = req.GetRequestFields()
 	// Empty provider/model after PreRequestHook means no plugin
 	// could pick a provider for this model — the caller's input is unresolvable.
-	validateErr := validateRequestAfterPreRequestHooks(req)
+	validateErr := sessionAffinityPlacementError(ctx)
+	if validateErr == nil {
+		validateErr = validateRequestAfterPreRequestHooks(req)
+	} else {
+		logSessionAffinityPlacementError(ctx, validateErr)
+	}
 	bifrost.endCoreSpan(preDispatchSpan)
 	if validateErr != nil {
 		// Returning before tryRequest skips the downstream log drain, so flush
@@ -6484,7 +6507,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	provider, model, fallbacks = req.GetRequestFields()
 	// Empty provider after PreRequestHook means no plugin
 	// could pick a provider for this model — the caller's input is unresolvable.
-	validateErr := validateRequestAfterPreRequestHooks(req)
+	validateErr := sessionAffinityPlacementError(ctx)
+	if validateErr == nil {
+		validateErr = validateRequestAfterPreRequestHooks(req)
+	} else {
+		logSessionAffinityPlacementError(ctx, validateErr)
+	}
 	bifrost.endCoreSpan(preDispatchSpan)
 	if validateErr != nil {
 		// Returning before tryStreamRequest skips the downstream log drain, so
@@ -6506,7 +6534,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		return firstTokenTimeout
 	}
 
-	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0))
+	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0 && !requestRequiresAffinity(ctx, req)))
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -7238,6 +7266,10 @@ var errAllKeysDead = errors.New("all configured keys returned permanent per-key 
 // condition (the filter/circuit breaker self-heals), so it surfaces as a 503 rather than a 502.
 var errAllKeysFiltered = errors.New("all eligible keys are temporarily suppressed by the key pool filter")
 
+// errKeyRequiresAffinity ends a key walk without claiming other credentials
+// failed: they have not demonstrated access to the request's provider state.
+var errKeyRequiresAffinity = errors.New("another key has no established placement for this request's provider state")
+
 // pickFromRotatingPool picks a key for one attempt of a request whose key can rotate: a weighted
 // choice among the pool's keys that are neither dead nor already tried this round, through the key
 // pool filter. When that leaves nothing, a new round starts over every live key the filter admits,
@@ -7583,6 +7615,10 @@ func executeRequestWithRetries[T any](
 				// because the pool filter admits none of the live ones, the last upstream
 				// error is the answer, as it was before the walk existed.
 				grantedAttempt := attempts > config.NetworkConfig.MaxRetries+extraAttempts-permanentGrants
+				if errors.Is(err, errKeyRequiresAffinity) && bifrostError != nil {
+					ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, "Request keeps its key for stored or signed provider state; another key has no established placement, so the provider's refusal is returned")
+					return zero, bifrostError
+				}
 				// Only collapse into 502 upstream_credentials_exhausted when keyProvider
 				// explicitly signals "every key is dead" via the errAllKeysDead sentinel.
 				// Any other error (custom selector failure, etc.) propagates unchanged so
@@ -8499,6 +8535,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// block, so a single span pair is safe; closed just before key acquisition below.
 		workerSetupSpan := bifrost.startCoreSpan(req.Context, "worker-setup")
 		_, model, _ := req.BifrostRequest.GetRequestFields()
+		if requestRequiresAffinity(req.Context, &req.BifrostRequest) {
+			req.Context.SetValue(requestAffinityRequiredKey, true)
+		}
 
 		var result *schemas.BifrostResponse
 		var stream chan *schemas.BifrostStreamChunk
@@ -8654,7 +8693,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 
 					var placeErr *schemas.BifrostError
-					if supportedKeys, placeErr = narrowContinuationKeys(req.Context, provider, &req.BifrostRequest, supportedKeys); placeErr != nil {
+					var placed bool
+					var boundKeyID string
+					if !canRotate && len(supportedKeys) > 0 {
+						boundKeyID = supportedKeys[0].ID
+					}
+					if supportedKeys, placed, placeErr = resolveContinuationKeys(req.Context, provider, &req.BifrostRequest, supportedKeys); placeErr != nil {
 						placeErr.ExtraFields.Provider = provider.GetProviderKey()
 						placeErr.ExtraFields.RequestType = req.RequestType
 						placeErr.ExtraFields.OriginalModelRequested = model
@@ -8662,29 +8706,61 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						bifrost.sendWorkerError(req, *placeErr)
 						continue
 					}
+					if placed {
+						// The provider read the requested stored turn in this pool.
+						// Its confirmed origin can replace a stale session preference.
+						req.Context.ClearValue(sessionAffinityErrorKey)
+					} else if boundKeyID != "" && !slices.ContainsFunc(supportedKeys, func(key schemas.Key) bool { return key.ID == boundKeyID }) {
+						setSessionAffinityUnavailable(req.Context, "The session's key is outside the request's continuation placement")
+					}
+					if placementErr := sessionAffinityPlacementError(req.Context); placementErr != nil {
+						logSessionAffinityPlacementError(req.Context, placementErr)
+						placementErr.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), model, model)
+						bifrost.sendWorkerError(req, *placementErr)
+						continue
+					}
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
 					} else if !canRotate {
-						// Fixed key (explicit ID/name, session stickiness): always
-						// return the same key — *unless* it has been marked permanently
-						// dead this request. A pin has nothing behind it, so surface
-						// errAllKeysDead and the caller emits 502
-						// upstream_credentials_exhausted instead of burning the remaining
-						// retries on the same bad credential. A session's pool carries the
-						// rest of the eligible keys behind its key, so the request moves to
-						// the same pick a rotating pool makes among them (pickFromRotatingPool),
-						// as one without a session would. The session then binds to the key
-						// that served.
+						// An explicit pin has a one-key pool. A session preference
+						// carries alternatives, limited by continuation placement above.
+						// A rate limit releases that preference for this request, so
+						// retries use the normal pool, its filter and adaptive selector.
+						// Transient retries never ask for another key.
 						fixedKey := supportedKeys[0]
-						rest := supportedKeys[1:]
+						pool := supportedKeys
 						provKey := provider.GetProviderKey()
 						mdl := model
+						holdPlacement := len(pool) > 1 && requestRequiresAffinity(req.Context, &req.BifrostRequest) && !placed
 						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
-							if !deadKeyIDs[fixedKey.ID] {
+							if holdPlacement && deadKeyIDs[fixedKey.ID] {
+								return schemas.Key{}, errKeyRequiresAffinity
+							}
+							if !deadKeyIDs[fixedKey.ID] && (holdPlacement || len(pool) == 1 || !usedKeyIDs[fixedKey.ID]) {
 								return fixedKey, nil
 							}
-							return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
+							return bifrost.pickFromRotatingPool(req.Context, pool, provKey, mdl, usedKeyIDs, deadKeyIDs)
+						}
+					} else if requestRequiresAffinity(req.Context, &req.BifrostRequest) && !placed {
+						// Without a binding, select normally once. Neither a 429 nor
+						// a permanent refusal proves another key can read this state.
+						pool := supportedKeys
+						provKey := provider.GetProviderKey()
+						mdl := model
+						var selected *schemas.Key
+						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
+							if selected != nil {
+								if deadKeyIDs[selected.ID] {
+									return schemas.Key{}, errKeyRequiresAffinity
+								}
+								return *selected, nil
+							}
+							key, err := bifrost.pickFromRotatingPool(req.Context, pool, provKey, mdl, usedKeyIDs, deadKeyIDs)
+							if err == nil {
+								selected = &key
+							}
+							return key, err
 						}
 					} else {
 						// Rotating pool: weighted selection with per-cycle exclusion.
@@ -11933,8 +12009,8 @@ func callAcrossKeys[T any](ctx *schemas.BifrostContext, key schemas.Key, keys []
 //   - Explicit BifrostContextKeyAPIKeyID / APIKeyName (user pinned a specific key)
 //   - Session affinity (the registered policy named a key for the request's session). The
 //     pool is that key followed by the rest of the eligible keys, which the request moves to
-//     only once the session's key is dead.
-//   - Single-key pool (only one eligible key — rotation is a no-op, KV write skipped)
+//     after a rate limit or per-key refusal, when provider state permits that move.
+//   - Single-key pool (only one eligible key — rotation is a no-op)
 //
 // canRotate=true is returned when there are two or more eligible keys and no pinning
 // or stickiness constraint is in effect.
@@ -11976,48 +12052,17 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 		keys = batchEnabledKeys
 	}
 
-	// Filter out keys that don't support the model: blacklisted_models wins over the models allow
-	// list, which allows only what it names (["*"] every model, an empty list none).
+	// Provider ranking and final key selection share the same eligibility
+	// boundary. The original model remains the key's allow-list/alias identity.
 	var supportedKeys []schemas.Key
-
-	// Skip model check conditions
-	// We can improve these conditions in the future
-	skipModelCheck := (model == "" && (isFileRequestType(requestType) || isBatchRequestType(requestType) || isContainerRequestType(requestType) || isCachedContentRequestType(requestType) || isModellessVideoRequestType(requestType) || isPassthroughRequestType(requestType) || requestType == schemas.LiveRequest || requestType == schemas.LiveContentRequest)) || requestType == schemas.ListModelsRequest || isResponsesLifecycleRequestType(requestType)
-	if skipModelCheck {
-		// When skipping model check: just verify keys are enabled and have values
-		for _, key := range keys {
-			// Skip disabled keys
-			if key.Enabled != nil && !*key.Enabled {
-				continue
-			}
-			if err := validateKey(baseProviderType, &key); err != nil {
-				bifrost.logger.Warn("error validating key %s (%s) for provider %s: %s, skipping key", key.Name, key.ID, providerKey, err.Error())
-				continue
-			}
-			if strings.TrimSpace(key.Value.GetValue()) != "" || keyValueMayBeEmpty(baseProviderType, &key) {
-				supportedKeys = append(supportedKeys, key)
-			}
+	for _, key := range keys {
+		eligible, err := keySupportsRequest(baseProviderType, &key, requestType, model)
+		if err != nil {
+			bifrost.logger.Warn("error validating key %s (%s) for provider %s: %s, skipping key", key.Name, key.ID, providerKey, err.Error())
+			continue
 		}
-	} else {
-		// When NOT skipping model check: do full model filtering
-		for _, key := range keys {
-			// Skip disabled keys
-			if key.Enabled != nil && !*key.Enabled {
-				continue
-			}
-			if err := validateKey(baseProviderType, &key); err != nil {
-				bifrost.logger.Warn("error validating key %s (%s) for provider %s: %s, skipping key", key.Name, key.ID, providerKey, err.Error())
-				continue
-			}
-			hasValue := strings.TrimSpace(key.Value.GetValue()) != "" || keyValueMayBeEmpty(baseProviderType, &key)
-			// ["*"] = allow all models; [] = deny all; specific list = allow only listed
-			// NOTE: Model filtering uses the original requested model (which may be an alias).
-			// key.Models and key.BlacklistedModels must therefore be expressed in alias keys.
-			// The provider-specific identifier is resolved later in the handler closure via key.Aliases.Resolve(model).
-			// keySupportsModel also resolves a per-key copy for vLLM because ModelName contains the identifier served by that key.
-			if hasValue && keySupportsModel(baseProviderType, &key, model) {
-				supportedKeys = append(supportedKeys, key)
-			}
+		if eligible {
+			supportedKeys = append(supportedKeys, key)
 		}
 	}
 	if len(supportedKeys) == 0 {
@@ -12066,7 +12111,7 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	supportedKeys = narrowVertexInteractionsKeys(ctx, baseProviderType, requestType, model, supportedKeys)
 
 	// Single key: no rotation possible, so the session cannot choose. It is still asked, so it can
-	// drop a binding to a key that left the pool, except by a realtime pick, which never writes
+	// refresh the binding or remember the generation to replace after success, except by a realtime pick, which never writes
 	// the session's bindings, and by a pool a second model or the batch and file APIs narrowed,
 	// which says nothing about the keys the session's own requests can use.
 	if len(supportedKeys) == 1 {
@@ -12082,8 +12127,8 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	}
 
 	// Session affinity: a request that takes part and already has a key here stays on it. The
-	// policy decides what that means; core honors the key it names, for every attempt until the
-	// provider rejects it outright, as long as that key is one of the eligible ones. A policy
+	// policy decides what that means; core honors the key until the provider rate limits or
+	// rejects it, as long as that key is one of the eligible ones. A policy
 	// naming anything else is ignored, so a disabled or model-incompatible key can never reach a
 	// request through it.
 	if schemas.IsSessionAffinityActive(ctx) {
@@ -12091,7 +12136,7 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			for _, eligible := range supportedKeys {
 				if eligible.ID == key.ID {
 					// The rest of the pool rides behind the session's key, for a request whose
-					// key turns out to be dead.
+					// key turns out to be refused or rate limited.
 					pool := []schemas.Key{eligible}
 					for _, other := range supportedKeys {
 						if other.ID != eligible.ID {
@@ -12135,13 +12180,71 @@ func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provid
 	if params == nil || params.PreviousResponseID == nil || *params.PreviousResponseID == "" {
 		return keys, nil
 	}
-	placer, ok := provider.(interface {
-		ContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError)
-	})
+	placer, ok := provider.(continuationKeyPlacer)
 	if !ok {
 		return keys, nil
 	}
 	return placer.ContinuationKeys(ctx, req.ResponsesRequest, keys)
+}
+
+type continuationKeyPlacer interface {
+	ContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError)
+}
+
+// A provider reports true only after reading the requested stored turn in the
+// returned pool. Implementing the interface alone is not a placement proof.
+type continuationPlacementResolver interface {
+	ResolveContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError)
+}
+
+func resolveContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError) {
+	if requestHasOnlyContinuationReference(ctx, req) && (len(keys) > 1 || sessionAffinityPlacementError(ctx) != nil) {
+		if resolver, ok := provider.(continuationPlacementResolver); ok {
+			return resolver.ResolveContinuationKeys(ctx, req.ResponsesRequest, keys)
+		}
+	}
+	keys, err := narrowContinuationKeys(ctx, provider, req, keys)
+	return keys, false, err
+}
+
+// The provider's placement contract covers the previous response, not unrelated
+// opaque history or resource references carried beside it.
+func requestHasOnlyContinuationReference(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	if req == nil || req.ResponsesRequest == nil || req.ResponsesRequest.Params == nil {
+		return false
+	}
+	r := *req.ResponsesRequest
+	p := *r.Params
+	if !affinityReference(p.PreviousResponseID) {
+		return false
+	}
+	switch rawRequestAffinity(ctx) {
+	case schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation:
+	default:
+		return false
+	}
+	p.PreviousResponseID = nil
+	r.Params = &p
+	return !typedRequestRequiresAffinity(&schemas.BifrostRequest{RequestType: req.RequestType, ResponsesRequest: &r})
+}
+
+// keySupportsRequest is the single native predicate for selectable credentials.
+// A provider may fill optional key configuration while validating its local copy.
+func keySupportsRequest(baseProvider schemas.ModelProvider, key *schemas.Key, requestType schemas.RequestType, model string) (bool, error) {
+	if key.Enabled != nil && !*key.Enabled {
+		return false, nil
+	}
+	if (isBatchRequestType(requestType) || isFileRequestType(requestType)) && (key.UseForBatchAPI == nil || !*key.UseForBatchAPI) {
+		return false, nil
+	}
+	if err := validateKey(baseProvider, key); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(key.Value.GetValue()) == "" && !keyValueMayBeEmpty(baseProvider, key) {
+		return false, nil
+	}
+	skipModelCheck := model == "" && (isFileRequestType(requestType) || isBatchRequestType(requestType) || isContainerRequestType(requestType) || isCachedContentRequestType(requestType) || isModellessVideoRequestType(requestType) || isPassthroughRequestType(requestType) || requestType == schemas.LiveRequest || requestType == schemas.LiveContentRequest) || requestType == schemas.ListModelsRequest || isResponsesLifecycleRequestType(requestType)
+	return skipModelCheck || keySupportsModel(baseProvider, key, model), nil
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

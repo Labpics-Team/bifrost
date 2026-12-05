@@ -773,6 +773,7 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		// Note: config validation is performed at startup in RegisterRoutes
 		req := config.GetRequestTypeInstance(ctx)
 		var rawBody []byte
+		bodyParsed := false
 
 		// Execute the request through Bifrost
 		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
@@ -831,6 +832,7 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 					}
 				}
 			}
+			bodyParsed = !isLargePayload
 
 			// Extract the "extra_params" JSON key when passthrough is
 			// explicitly enabled via x-bf-passthrough-extra-params: true.
@@ -954,6 +956,18 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			}
 			g.handleCachedContentRequest(ctx, config, req, cachedContentReq, bifrostCtx)
 			return
+		}
+
+		// Classify the parsed native body before a converter can omit state it
+		// does not represent. Keep only the result, never the body or a resource ID.
+		// An unparsed body or unknown native type has no portability contract.
+		bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityUnknown)
+		if bifrostCtx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true && bodyParsed {
+			if native, ok := req.(interface {
+				RequestAffinity() schemas.RequestAffinity
+			}); ok {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, native.RequestAffinity())
+			}
 		}
 
 		// Convert the integration-specific request to Bifrost format (inference requests).

@@ -159,7 +159,8 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
+	const nativeGemini = path.match(/^\/v1beta\/models\/([^/]+):(generateContent|streamGenerateContent)$/);
+	if (req.method !== "POST" || (!nativeGemini && path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -204,8 +205,41 @@ const server = http.createServer((req, res) => {
 		} catch {}
 		// A model that is not a string names no behaviour, so it is answered as an unknown model rather
 		// than reaching the string handling below, which would throw and stop the fixture.
-		const model = typeof parsed.model === "string" ? parsed.model : "";
+		const model = nativeGemini ? decodeURIComponent(nativeGemini[1]) : typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (nativeGemini) {
+			// Only fixed synthetic evidence leaves the native IMAGE fixture, never request bodies.
+			// The native gateway must retain the signed image and requested modalities even when
+			// its normalized image request cannot represent the replay signature.
+			const signedImage = parsed.contents?.some((content) => content.role === "model" &&
+				content.parts?.some((part) => part.thoughtSignature === "c2lnbmF0dXJl" &&
+					part.inlineData?.mimeType === "image/png" && part.inlineData?.data === "aW1hZ2U="));
+			const continuation = parsed.contents?.some((content) => content.role === "user" &&
+				content.parts?.some((part) => part.text === "Continue"));
+			const modalities = JSON.stringify(parsed.generationConfig?.responseModalities) === '["TEXT","IMAGE"]';
+			if (signedImage && continuation && modalities) {
+				const intact = model + ":native-image-state-intact";
+				hits[intact] = (hits[intact] || 0) + 1;
+			}
+			const behaviour = model.split("~")[0];
+			if (behaviour === "upstream-429-ms") {
+				return send(429, { "retry-after-ms": "2500" }, JSON.stringify({
+					error: { code: 429, message: "rate limit exceeded", status: "RESOURCE_EXHAUSTED" },
+				}));
+			}
+			if (behaviour !== "upstream-ok") {
+				return send(404, {}, JSON.stringify({ error: { code: 404, message: "unknown fixture model", status: "NOT_FOUND" } }));
+			}
+			const body = JSON.stringify({
+				candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: "aW1hZ2U=" } }] }, finishReason: "STOP" }],
+				usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+			});
+			if (nativeGemini[2] === "streamGenerateContent") {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				return res.end("data: " + body + "\n\n");
+			}
+			return send(200, {}, body);
+		}
 		// test-key is the only credential the fixture accepts. A request bearing any other key is refused
 		// with 401 before its model is looked at, which is how a provider refuses a caller's direct key.
 		const auth = req.headers.authorization;

@@ -7,19 +7,21 @@ import (
 	"strings"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 type direction struct {
-	provider schemas.ModelProvider
-	model    string
-	score    float64
-	latency  float64
-	due      *condition
-	recover  *route
-	eligible bool
-	known    bool
-	denied   bool
+	provider  schemas.ModelProvider
+	model     string
+	score     float64
+	latency   float64
+	due       *condition
+	recover   *route
+	eligible  bool
+	known     bool
+	denied    bool
+	exploring bool
 }
 type probeContextKey struct{}
 
@@ -65,10 +67,27 @@ func (c *Controller) pruneProviderChecksLocked(now time.Time) {
 }
 
 func (c *Controller) setProbeReservationLocked(ctx *schemas.BifrostContext, reserved probeReservation) {
-	if previous, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && previous.providerOnly {
-		c.finishProviderCheckLocked(previous, c.now())
+	if previous, ok := ctx.Value(probeContextKey{}).(probeReservation); ok {
+		c.cancelProbeLocked(previous)
 	}
 	ctx.SetValue(probeContextKey{}, reserved)
+}
+
+// A check that affinity or native admission did not dispatch has no outcome.
+// Release only its own generation so another unbound request can check it.
+func (c *Controller) cancelProbeLocked(reserved probeReservation) {
+	if !c.reservationCurrentLocked(reserved, c.now()) {
+		return
+	}
+	if reserved.providerOnly {
+		delete(c.providerChecks, reserved.routeID)
+	} else if h := c.holdLocked(reserved.routeID, c.now()); h != nil {
+		copy := *h
+		copy.ProbeID, copy.ProbeUntil = 0, time.Time{}
+		c.conditions[h.routeID] = &copy
+	} else if r := c.routes[reserved.routeID]; r != nil {
+		r.ProbeID, r.ProbeUntil = 0, time.Time{}
+	}
 }
 
 func (c *Controller) reserveProbe(ctx *schemas.BifrostContext, d direction) bool {
@@ -128,6 +147,7 @@ func directionAccess(access schemas.Access, provider schemas.ModelProvider, mode
 
 func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model, keyID string) direction {
 	d := direction{provider: provider, model: model}
+	work := requestWorkload(ctx)
 	keyID = strings.TrimSpace(keyID)
 	keyIDs, restricted, permitted := directionAccess(access, provider, model, keyID)
 	if !permitted {
@@ -146,16 +166,17 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		defer c.mu.Unlock()
 		d.known, d.eligible = true, true
 		id := routeID{Provider: provider, Model: model}
-		d.score = c.weightLocked(id, now)
+		estimate := c.estimateLocked(id, work, now, 0)
+		d.score, d.latency = estimate.weight, estimate.latency
 		if r := c.routes[id]; r != nil {
-			d.latency = r.LatencyMS
 			if c.recoveryDueLocked(r, now) {
 				d.recover = r
+				d.exploring = !r.needsRecovery(now)
 			}
 		}
 		return d
 	}
-	if c.keys == nil || c.supports == nil {
+	if c.keys == nil || c.supports == nil && c.eligible == nil {
 		return d
 	}
 	keys, err := c.keys(ctx, provider)
@@ -164,43 +185,99 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	}
 	// A successful empty lookup is unavailable; a failed lookup is unknown.
 	d.known = true
+	// Admission can consult native provider configuration. Do it once per key,
+	// outside the telemetry lock; the usual fully eligible pool allocates nothing.
+	var eligible []schemas.Key
+	for i, key := range keys {
+		allowed := (keyID == "" || key.ID == keyID) && (!restricted || slices.Contains(keyIDs, key.ID)) && c.keyEligible(provider, key, work, model)
+		if !allowed {
+			if eligible == nil {
+				eligible = make([]schemas.Key, 0, len(keys))
+				eligible = append(eligible, keys[:i]...)
+			}
+		} else if eligible != nil {
+			eligible = append(eligible, key)
+		}
+	}
+	if eligible != nil {
+		keys = eligible
+	}
 	for _, key := range keys {
 		c.syncKey(provider, key)
 	}
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, measured := 0, 0
-	total, latency := 0.0, 0.0
+	adaptiveKeys := c.Config().RouteSelectionEnabled
+	maxConfiguredWeight := 0.0
+	if !adaptiveKeys {
+		for _, key := range keys {
+			if c.holdLocked(routeID{provider, model, key.ID}, now) == nil {
+				maxConfiguredWeight = max(maxConfiguredWeight, configuredWeight(key))
+			}
+		}
+	}
+	baseline := 0.0
 	for _, key := range keys {
-		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
-			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
+		if !adaptiveKeys && maxConfiguredWeight > 0 && configuredWeight(key) == 0 {
 			continue
 		}
-		count++
+		e := c.estimateLocked(routeID{provider, model, key.ID}, work, now, 0)
+		if e.weight > 0 && e.latency > 0 && (baseline == 0 || e.latency < baseline) {
+			baseline = e.latency
+		}
+	}
+	count := len(keys)
+	total, quality, latency, measured := 0.0, 0.0, 0.0, 0.0
+	recent := false
+	for _, key := range keys {
 		id := routeID{provider, model, key.ID}
-		weight := c.weightLocked(id, now)
-		total += weight
+		e := c.estimateLocked(id, work, now, baseline)
+		weight := e.weight
+		selectionWeight := weight
+		if !adaptiveKeys && c.holdLocked(id, now) == nil {
+			if maxConfiguredWeight > 0 {
+				selectionWeight = configuredWeight(key) / maxConfiguredWeight
+			} else {
+				selectionWeight = 1
+			}
+		}
+		if selectionWeight > 0 {
+			total += selectionWeight
+			quality += selectionWeight * weight
+			if e.latency > 0 {
+				latency += e.latency * selectionWeight
+				measured += selectionWeight
+			}
+		}
 		if r := c.routes[id]; r != nil {
-			if weight > 0 && r.LatencyMS > 0 {
-				latency += r.LatencyMS
-				measured++
-			}
-			if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastSeen.Before(d.recover.LastSeen)) {
+			recent = recent || r.Inflight > 0 || r.ProbeUntil.After(now) || now.Sub(r.LastSeen) < recoveryInterval
+			if c.recoveryDueLocked(r, now) && (d.recover == nil || d.exploring && r.needsRecovery(now) || r.needsRecovery(now) == d.recover.needsRecovery(now) && r.LastSeen.Before(d.recover.LastSeen)) {
 				d.recover = r
+				d.exploring = !r.needsRecovery(now)
 			}
 		}
-		if h := c.holdLocked(id, now); h != nil && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
-			d.due = h
+		if h := c.holdLocked(id, now); h != nil {
+			recent = recent || h.ProbeUntil.After(now)
+			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+				d.due = h
+			}
 		}
+	}
+	if d.exploring && recent {
+		// Key selection can explore an idle peer while this provider already
+		// receives traffic. Only an idle direction needs a provider recheck.
+		d.recover = nil
 	}
 	if count > 0 {
 		d.eligible = true
-		d.score = total / float64(count)
-		// Comparing the inverse first-response latency is relative across the
-		// providers serving this same requested model, including aliases.
+		// Predict the key policy's actual choice. Held keys do not dilute the
+		// serving keys, and adding credentials does not invent independent quota.
+		if total > 0 {
+			d.score = quality / total
+		}
 		if measured > 0 {
-			d.latency = latency / float64(measured)
+			d.latency = latency / measured
 		}
 	}
 	return d
@@ -225,7 +302,18 @@ func sameDirection(a, b schemas.Fallback) bool {
 // generated directions and the request's native Access supplies pair/key admission.
 func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	cfg := c.Config()
-	if !c.enabled.Load() || !cfg.DirectionSelectionEnabled || c.providers == nil {
+	if !c.enabled.Load() {
+		return nil
+	}
+	if supportsRequest(ctx) {
+		prepareWorkload(ctx, req)
+		if bifrost.RequestRequiresAffinity(ctx, req) {
+			ctx.SetValue(affinityRequiredContextKey{}, true)
+			return nil // An inferred alternative has no proof it can read this state.
+		}
+		ctx.ClearValue(affinityRequiredContextKey{})
+	}
+	if !cfg.DirectionSelectionEnabled || c.providers == nil {
 		return nil
 	}
 	provider, model, fallbacks := req.GetRequestFields()
@@ -305,11 +393,13 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
 		// with healthy directions behind it. Only adaptive key selection or
 		// a held-key check may reserve a particular credential.
-		for _, d := range directions {
-			if c.reserveProbe(ctx, d) {
-				selected.Provider, selected.Model = d.provider, d.model
-				checking = true
-				break
+		for priority := 0; priority < 3 && !checking; priority++ {
+			for _, d := range directions {
+				if d.checkPriority() == priority && c.reserveProbe(ctx, d) {
+					selected.Provider, selected.Model = d.provider, d.model
+					checking = true
+					break
+				}
 			}
 		}
 	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 {
@@ -387,4 +477,14 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Adaptive routing selected %s/%s from observed key health; %d fallback(s)", selected.Provider, selected.Model, len(chain)))
 	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineLoadbalancing)
 	return nil
+}
+
+func (d direction) checkPriority() int {
+	if d.due != nil {
+		return 0
+	}
+	if d.recover != nil && !d.exploring {
+		return 1
+	}
+	return 2
 }

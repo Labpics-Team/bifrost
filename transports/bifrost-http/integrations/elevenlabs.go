@@ -38,6 +38,15 @@ type elevenlabsSpeechCall struct {
 // IsStreamingRequested makes the router serve the stream endpoint as a stream.
 func (c *elevenlabsSpeechCall) IsStreamingRequested() bool { return c.stream }
 
+// RequestAffinity includes the voice selected by the path. A voice ID may name
+// a private or cloned voice; another account's access cannot be inferred from it.
+func (c *elevenlabsSpeechCall) RequestAffinity() schemas.RequestAffinity {
+	if c.voice != "" {
+		return schemas.RequestAffinityRequired
+	}
+	return c.ElevenlabsSpeechRequest.RequestAffinity()
+}
+
 // isElevenlabsCall reports whether a call goes to ElevenLabs: its model names the provider, or has no prefix and is
 // an ElevenLabs model by name, which is how the Anthropic route tells a Claude model before the catalog resolves it.
 func isElevenlabsCall(provider schemas.ModelProvider, model string) bool {

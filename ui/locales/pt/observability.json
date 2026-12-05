@@ -51,7 +51,7 @@
 		"configured": "Configurado",
 		"unconfigured": "Não configurado",
 		"unconfiguredHelp": "Salve as configurações para ativar um perfil de roteamento adaptativo. Até lá, Bifrost usa sua seleção nativa de provedores e chaves.",
-		"healthHelp": "A saúde é medida pelo tráfego deste nó. A pontuação da chave de 0 a 100 combina erros, latência relativa, carga e recuperação.",
+		"healthHelp": "A saúde é medida pelo tráfego deste nó. A pontuação da chave de 0 a 100 combina erros, mudanças de latência em solicitações comparáveis, carga e recuperação. Cada solicitação também compara as chaves disponíveis para sua carga de trabalho.",
 		"routeHealth": "Saúde atual das rotas",
 		"historyTitle": "Histórico de incidentes",
 		"historyRange": "Período",

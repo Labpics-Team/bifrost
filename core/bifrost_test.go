@@ -1313,15 +1313,17 @@ func TestRunStreamPreHooks_ReturnsPreHookRequest(t *testing.T) {
 
 // mockKVStore implements schemas.KVStore for session stickiness tests.
 type mockKVStore struct {
-	mu   sync.RWMutex
-	data map[string]struct {
+	mu       sync.RWMutex
+	version  uint64
+	versions map[string]uint64
+	data     map[string]struct {
 		value any
 		ttl   time.Duration
 	}
 }
 
 func newMockKVStore() *mockKVStore {
-	return &mockKVStore{data: make(map[string]struct {
+	return &mockKVStore{versions: make(map[string]uint64), data: make(map[string]struct {
 		value any
 		ttl   time.Duration
 	})}
@@ -1339,6 +1341,8 @@ func (m *mockKVStore) Get(key string) (any, error) {
 func (m *mockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.version++
+	m.versions[key] = m.version
 	m.data[key] = struct {
 		value any
 		ttl   time.Duration
@@ -1352,6 +1356,8 @@ func (m *mockKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (bo
 	if _, ok := m.data[key]; ok {
 		return false, nil
 	}
+	m.version++
+	m.versions[key] = m.version
 	m.data[key] = struct {
 		value any
 		ttl   time.Duration
@@ -1367,6 +1373,41 @@ func (m *mockKVStore) Delete(key string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+func (m *mockKVStore) GetWithVersion(key string) (any, uint64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if e, ok := m.data[key]; ok {
+		return e.value, m.versions[key], nil
+	}
+	return nil, 0, fmt.Errorf("key not found")
+}
+
+func (m *mockKVStore) CompareAndSwapWithTTL(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, exists := m.data[key]
+	if exists && m.versions[key] != version || !exists && version != 0 {
+		return false, nil
+	}
+	m.version++
+	m.versions[key] = m.version
+	m.data[key] = struct {
+		value any
+		ttl   time.Duration
+	}{value: value, ttl: ttl}
+	return true, nil
+}
+
+func (m *mockKVStore) CompareAndDelete(key string, version uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.data[key]; !exists || version == 0 || m.versions[key] != version {
+		return false, nil
+	}
+	delete(m.data, key)
+	return true, nil
 }
 
 // Test selectKeyFromProviderForModelWithPool with session stickiness: nothing is bound until a
@@ -7240,13 +7281,11 @@ func TestScenarioDirectKeyGoesOnlyToTheFirstProvider(t *testing.T) {
 	})
 }
 
-// A session's key is used for every retry, so a rate limit does not rotate to a sibling; only the
-// fallback provider moves the session, and A's key binding is dropped. The same request without a
-// session rotates to a sibling on A (plan row IX-19).
-func TestScenarioBoundKeyOnARateLimitDoesNotRotate(t *testing.T) {
+// A rate limit releases a soft session preference within the native retry
+// budget. A healthy sibling serves before provider fallback, and becomes sticky.
+func TestScenarioBoundKeyOnARateLimitRotatesBeforeFallback(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
-	// a2 and a3 have weight 0: a free pick always lands on a1, a rotation on one of them.
 	client := scenarioClient(t, scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
 		provA: {scenarioKey("a1", 1), scenarioKey("a2", 0), scenarioKey("a3", 0)},
 		provB: {scenarioKey("b1", 1)},
@@ -7254,32 +7293,24 @@ func TestScenarioBoundKeyOnARateLimitDoesNotRotate(t *testing.T) {
 
 	served, err := scenarioChat(client, sessionCtx("s"), "", "m")
 	requireServed(t, served, err, provA)
-
 	u.answer("sk-a1", http.StatusTooManyRequests)
 	u.clearHits()
 	served, err = scenarioChat(client, sessionCtx("s"), "", "m")
-	requireServed(t, served, err, provB)
-	requireHits(t, u, map[string]int{"sk-a1": 3, "sk-a2": 0, "sk-a3": 0, "sk-b1": 1})
-	if entry := kv.data[SessionStateKey(sessionCtx("s"), SessionStateKindRoute, "", "m")]; entry.value != "prov-b/m" {
-		t.Fatalf("the session should move to the fallback that served, got %+v", entry)
-	}
-	if _, bound := kv.data[SessionStateKey(sessionCtx("s"), SessionStateKindKey, string(provA), "m")]; bound {
-		t.Fatal("the key binding the turn followed into a failure survived")
-	}
-
-	// Without a session the same rate limit rotates to a sibling on A.
-	u.clearHits()
-	served, err = scenarioChat(client, sessionCtx(""), "", "m")
 	requireServed(t, served, err, provA)
-	if u.count("sk-a2")+u.count("sk-a3") != 1 || u.count("sk-b1") != 0 {
-		t.Fatalf("a request without a session should rotate on A: a2=%d a3=%d b1=%d", u.count("sk-a2"), u.count("sk-a3"), u.count("sk-b1"))
+	if u.count("sk-a1") != 1 || u.count("sk-a2")+u.count("sk-a3") != 1 || u.count("sk-b1") != 0 {
+		t.Fatalf("rate limit did not rotate within the provider: a1=%d a2=%d a3=%d b1=%d", u.count("sk-a1"), u.count("sk-a2"), u.count("sk-a3"), u.count("sk-b1"))
 	}
+	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+	bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
+	if bound != "a2" && bound != "a3" {
+		t.Fatalf("session did not bind the sibling: %q", bound)
+	}
+	u.clearHits()
+	served, err = scenarioChat(client, sessionCtx("s"), "", "m")
+	requireServed(t, served, err, provA)
+	requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-a1": 0, "sk-b1": 0})
 }
 
-// A key bound to the session that starts answering 429, with no fallbacks: the retry policy runs on
-// the bound key, never its siblings, the turn returns the 429 and drops the key binding with a trail
-// line saying so, and the next turn picks a key normally and binds the one that serves (plan row
-// KS-04).
 func TestScenarioBoundKeyRateLimitedWithNoFallbacks(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -7290,22 +7321,19 @@ func TestScenarioBoundKeyRateLimitedWithNoFallbacks(t *testing.T) {
 	u.answer("sk-a1", http.StatusTooManyRequests)
 
 	ctx := sessionCtx("s")
-	_, err := scenarioChat(client, ctx, provA, "m")
-	requireStatus(t, err, http.StatusTooManyRequests, "")
-	requireHits(t, u, map[string]int{"sk-a1": 3, "sk-a2": 0, "sk-a3": 0})
-	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
-	if !strings.Contains(routingLogs(ctx), "The key this session followed for prov-a/m failed") {
-		t.Fatalf("the turn should report dropping the key binding it followed:\n%s", routingLogs(ctx))
-	}
-
-	// a1 still answers 429; the normal pick rotates off it when it lands there, and binds what serves.
-	u.clearHits()
-	served, err := scenarioChat(client, sessionCtx("s"), provA, "m")
+	served, err := scenarioChat(client, ctx, provA, "m")
 	requireServed(t, served, err, provA)
-	bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
-	if bound == "" || bound == "a1" || u.count("sk-"+bound) != 1 {
-		t.Fatalf("the session should bind the key that served, holds %q (a1=%d a2=%d a3=%d)", bound, u.count("sk-a1"), u.count("sk-a2"), u.count("sk-a3"))
+	if u.count("sk-a1") != 1 || u.count("sk-a2")+u.count("sk-a3") != 1 {
+		t.Fatal("the limited session key was retried before an eligible sibling")
 	}
+	bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
+	if bound == "" || bound == "a1" {
+		t.Fatalf("session binding is %q, want the serving sibling", bound)
+	}
+	u.clearHits()
+	served, err = scenarioChat(client, sessionCtx("s"), provA, "m")
+	requireServed(t, served, err, provA)
+	requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-a1": 0})
 }
 
 // Before a session has a key, a transient error is retried on the same key and never rotates: a key
@@ -8261,22 +8289,19 @@ func TestScenarioKeysAddedDuringASession(t *testing.T) {
 	}
 }
 
-// A provider with one key has nothing to choose, so the session's key level is not consulted on its
-// turns. Those turns still write a key binding to the one key, once (set if absent), and a later turn
-// on the single key does not consult it, so it is never refreshed. Once a second key is added, the
-// session stays on that first key, as KS-12 has a session stay on its key when keys are added (plan
-// row KS-13).
-func TestScenarioSingleKeyProviderSkipsTheKeyLevel(t *testing.T) {
+// A provider with one key still refreshes the session's established binding.
+// Adding a second key does not discard an active session's cache placement.
+func TestScenarioSingleKeyProviderRefreshesTheKeyBinding(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
 	account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provC: {scenarioKey("c1", 1)}})
 	client := scenarioClient(t, account, nil, kv)
-	for range 3 {
+	for i := range 3 {
 		ctx := sessionCtx("s")
 		served, err := scenarioChat(client, ctx, provC, "m")
 		requireServed(t, served, err, provC)
-		if logs := routingLogs(ctx); strings.Contains(logs, "Session reused key") || strings.Contains(logs, "no longer eligible") {
-			t.Fatalf("a single-key provider consulted the session's key binding:\n%s", logs)
+		if logs := routingLogs(ctx); i > 0 && !strings.Contains(logs, "Session reused key") {
+			t.Fatalf("a single-key provider did not follow its established binding:\n%s", logs)
 		}
 	}
 
@@ -10267,6 +10292,8 @@ func TestKeyAliasResolvesAdvisorToolModel(t *testing.T) {
 		defer ctx.Cancel()
 		if raw {
 			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			// newRequest supplies the parsed HTTP projection of this same body.
+			ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityPortable)
 		}
 		_, bifrostErr := client.ResponsesRequest(ctx, request)
 		return bifrostErr
@@ -11383,5 +11410,44 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+func TestKeySupportsRequestMatchesNativePool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    schemas.ModelProvider
+		requestType schemas.RequestType
+		model       string
+		key         schemas.Key
+		want        bool
+	}{
+		{name: "enabled credential", provider: schemas.OpenAI, requestType: schemas.ChatCompletionRequest, model: "m", key: schemas.Key{ID: "k", Models: []string{"*"}, Value: *schemas.NewSecretVar("sk")}, want: true},
+		{name: "disabled credential", provider: schemas.OpenAI, requestType: schemas.ChatCompletionRequest, model: "m", key: schemas.Key{ID: "k", Enabled: schemas.Ptr(false), Models: []string{"*"}, Value: *schemas.NewSecretVar("sk")}},
+		{name: "missing credential", provider: schemas.OpenAI, requestType: schemas.EmbeddingRequest, model: "m", key: schemas.Key{ID: "k", Models: []string{"*"}}},
+		{name: "empty model allowance", provider: schemas.OpenAI, requestType: schemas.ChatCompletionStreamRequest, model: "m", key: schemas.Key{ID: "k", Value: *schemas.NewSecretVar("sk")}},
+		{name: "blocked model", provider: schemas.OpenAI, requestType: schemas.ChatCompletionRequest, model: "m", key: schemas.Key{ID: "k", Models: []string{"*"}, BlacklistedModels: []string{"m"}, Value: *schemas.NewSecretVar("sk")}},
+		{name: "discovery skips model allowance", provider: schemas.OpenAI, requestType: schemas.ListModelsRequest, key: schemas.Key{ID: "k", Value: *schemas.NewSecretVar("sk")}, want: true},
+		{name: "file needs batch permission", provider: schemas.OpenAI, requestType: schemas.FileUploadRequest, key: schemas.Key{ID: "k", Models: []string{"*"}, Value: *schemas.NewSecretVar("sk")}},
+		{name: "file with batch permission", provider: schemas.OpenAI, requestType: schemas.FileUploadRequest, key: schemas.Key{ID: "k", UseForBatchAPI: schemas.Ptr(true), Value: *schemas.NewSecretVar("sk")}, want: true},
+		{name: "azure needs placement", provider: schemas.Azure, requestType: schemas.ChatCompletionRequest, model: "m", key: schemas.Key{ID: "k", Models: []string{"*"}, Value: *schemas.NewSecretVar("sk")}},
+		{name: "bedrock ambient credential", provider: schemas.Bedrock, requestType: schemas.ChatCompletionRequest, model: "m", key: schemas.Key{ID: "k", Models: []string{"*"}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := NewMockAccount()
+			account.SetKeysForProvider(tc.provider, []schemas.Key{tc.key})
+			client := &Bifrost{account: account, logger: NewDefaultLogger(schemas.LogLevelError)}
+			if got := client.KeySupportsRequest(tc.provider, tc.key, tc.requestType, tc.model); got != tc.want {
+				t.Fatalf("catalog eligibility = %v, want %v", got, tc.want)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			keys, _, err := client.selectKeyFromProviderForModelWithPool(ctx, tc.requestType, tc.provider, tc.model, tc.provider)
+			if got := err == nil && len(keys) == 1 && keys[0].ID == tc.key.ID; got != tc.want {
+				t.Fatalf("native eligibility = %v, want %v (keys=%d err=%v)", got, tc.want, len(keys), err)
+			}
+			if tc.provider == schemas.Bedrock && tc.key.BedrockKeyConfig != nil {
+				t.Fatal("eligibility changed the caller's key")
+			}
+		})
 	}
 }

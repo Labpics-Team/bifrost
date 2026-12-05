@@ -180,7 +180,8 @@ test('dashboard groups live keys and opens an overlapping incident on the select
       state: 'failed', failure_class: 'transient' },
     { ...heldIncident, model: 'small', key_id: '', key_name: '', state: 'unknown', failure_class: '' },
   ].map((row, index) => ({
-    ...row, score: 0, samples: index === 3 ? 0 : 7, error_rate: 0.5, latency_ms: 132, inflight: 0,
+    ...row, score: 0, samples: index === 3 ? 0 : 7, error_rate: 0.5, latency_ms: 132,
+    latency_samples: index === 3 ? 1 : 7, inflight: index === 3 ? 1 : 0,
   }))
   const beforeWindow: AdaptiveRoutingIncident = {
     ...heldIncident,
@@ -215,6 +216,10 @@ test('dashboard groups live keys and opens an overlapping incident on the select
   await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Model key' })).toContainText('Checking with live traffic')
   await expect(overview.getByTestId('adaptive-routing-key').filter({ hasText: 'Backup key' })).toContainText('Failed')
   await expect(overview.getByTestId('adaptive-routing-group').filter({ hasText: 'small' })).toContainText('Unobserved')
+  await overview.getByTestId('adaptive-routing-group').filter({ hasText: 'small' }).click()
+  const firstStream = overview.getByTestId('adaptive-routing-key').filter({ hasText: 'No API key' })
+  await expect(firstStream).toContainText('132 ms')
+  await expect(firstStream.locator('div').filter({ has: page.locator('dt', { hasText: 'Samples', exact: true }) }).last()).toContainText('0')
 
   const timeline = page.getByTestId('adaptive-routing-history')
   const span = timeline.getByTestId('adaptive-routing-incident-span')

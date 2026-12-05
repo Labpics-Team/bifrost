@@ -21,8 +21,15 @@ func (bifrost *Bifrost) beginProviderAttempt(ctx *schemas.BifrostContext, provid
 	if req != nil && isKeyScopedLookupRequest(req) {
 		return nil
 	}
+	var requestType schemas.RequestType
+	resolvedModel := model
+	if req != nil {
+		requestType = req.RequestType
+		_, resolvedModel, _ = req.GetRequestFields()
+	}
 	return bifrost.providerAttemptObserver.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{
 		Provider: provider, ProviderRevision: revision, Model: model, KeyID: key.ID, KeyName: key.Name, Key: key,
+		RequestType: requestType, ResolvedModel: resolvedModel,
 	})
 }
 

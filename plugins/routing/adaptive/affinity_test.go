@@ -46,17 +46,17 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	if key, ok := affinity.ResolveKey(ctx(), "p1", "m", testKeys); ok && key.ID == "a" {
 		t.Fatal("held key retained by affinity")
 	}
-	if _, found := bifrost.SessionStateString(kv, keyBinding); found {
-		t.Fatal("native binding not cleared")
+	if value, found := bifrost.SessionStateString(kv, keyBinding); !found || value != "a" {
+		t.Fatal("eligibility alone changed a binding before another key served")
 	}
 	observe(c, "p1", "m", "b", responseError(401))
 	if selected := affinity.ResolveRoute(ctx(), requested, chain); selected[0] != p2 || len(selected) != 2 {
 		t.Fatalf("failed route promoted or fallback pruned: %+v", selected)
 	}
-	if _, found := bifrost.SessionStateString(kv, routeBinding); found {
-		t.Fatal("native failed route binding not cleared")
+	if value, found := bifrost.SessionStateString(kv, routeBinding); !found || value != bifrost.RouteStateValue(p1) {
+		t.Fatal("eligibility alone changed a route before another provider served")
 	}
-	// A healthy session cannot steal a due real recovery check.
+	// A recovery check cannot take a warm session off its healthy provider.
 	if err := kv.SetWithTTL(routeBinding, bifrost.RouteStateValue(p2), time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -70,11 +70,75 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	if provider != "p1" {
 		t.Fatalf("due recovery not selected: %s", provider)
 	}
-	if selected := affinity.ResolveRoute(probeCtx, requested, []schemas.Route{p1, p2}); selected[0] != p1 {
-		t.Fatal("affinity displaced reserved check")
+	if selected := affinity.ResolveRoute(probeCtx, requested, []schemas.Route{p1, p2}); selected[0] != p2 {
+		t.Fatal("recovery displaced the healthy session provider")
 	}
-	if _, ok := affinity.ResolveKey(probeCtx, "p1", "m", testKeys); ok {
-		t.Fatal("affinity bypassed reserved key check")
+	lease := probeCtx.Value(probeContextKey{}).(probeReservation)
+	attempt := c.BeginProviderAttempt(probeCtx, schemas.ProviderAttemptInfo{Provider: "p2", Model: "m", KeyID: "a"})
+	if attempt == nil {
+		t.Fatal("healthy session lost observation")
+	}
+	defer attempt.End()
+	if probeCtx.Value(probeContextKey{}) != nil || c.reservationCurrentLocked(lease, *now) {
+		t.Fatal("unused recovery reservation blocked another request")
+	}
+}
+
+func TestAdaptiveStatefulRequestKeepsKnownPlacementThroughHold(t *testing.T) {
+	c, _ := providerController()
+	cfg := c.Config()
+	cfg.RerouteFailedDirections, cfg.AppendFallbacksToPinned = true, true
+	if err := c.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	failProvider(c, "p1")
+	previous := "stored-response"
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: "p1", Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: &previous}}}
+	ctx := testContext()
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "stored-session")
+	if err := c.Route(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if provider, _, fallbacks := req.GetRequestFields(); provider != "p1" || len(fallbacks) != 0 {
+		t.Fatalf("inferred alternative moved stored state: %s %+v", provider, fallbacks)
+	}
+	kv, err := kvstore.New(kvstore.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kv.Close()
+	if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m"), "a", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
+		t.Fatalf("health moved stored state to an unproven credential: %s %v", key.ID, ok)
+	}
+}
+
+func TestAdaptiveNativeAffinityKeepsWarmKeyDuringRechecks(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		c, now := providerController()
+		observe(c, "p1", "m", "a", nil)
+		observe(c, "p1", "m", "b", nil)
+		if held {
+			observe(c, "p1", "m", "a", responseError(429))
+		}
+		*now = now.Add(time.Minute)
+		kv, err := kvstore.New(kvstore.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer kv.Close()
+		ctx := testContext()
+		ctx.SetValue(schemas.BifrostContextKeySessionID, "warm-session")
+		if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m"), "b", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+		if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "b" {
+			t.Fatalf("held=%v: a recheck displaced the warm key: %s %v", held, key.ID, ok)
+		}
 	}
 }
 
@@ -236,7 +300,7 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 	}{
 		{name: "session binding", sticky: true},
 		{name: "configured weights", zeroWeight: true},
-		{name: "held key check", sticky: true, zeroWeight: true, held: true},
+		{name: "held key check", zeroWeight: true, held: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := providerController()
@@ -262,7 +326,13 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			observe(c, "p1", "m", "b", nil)
 			for _, key := range keys {
 				observe(c, "p2", "m", key.ID, nil)
+				r := c.routes[routeID{"p2", "m", key.ID}]
+				r.observeWorkload(workload{RequestType: schemas.ChatCompletionRequest}, 10, *now)
 			}
+			// The working peer is measurably faster. A refused zero-weight key
+			// no longer dilutes p1's score when its working key is what serves.
+			serving := c.routes[routeID{"p1", "m", "b"}]
+			serving.observeWorkload(workload{RequestType: schemas.ChatCompletionRequest}, 100, *now)
 			before := *c.routes[routeID{"p1", "m", "a"}]
 			*now = now.Add(time.Minute)
 

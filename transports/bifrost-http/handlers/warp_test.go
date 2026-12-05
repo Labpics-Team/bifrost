@@ -1117,18 +1117,29 @@ func TestWarpAdminRoutesAdmitRBACAuthorizedCaller(t *testing.T) {
 	require.Equal(t, fasthttp.StatusAccepted, startCtx.Response.StatusCode(), string(startCtx.Response.Body()))
 	require.Equal(t, 1, jobs.createdCount())
 
-	job := &tables.TableSidekiqJob{ID: "job-1", Kind: warp.BackfillJobKind, Status: tables.SidekiqStatusRunning, Metadata: `{}`}
-	jobs.jobs[job.ID] = job
-	jobs.inFlight = job
+	// Follow the admitted job through the API. Writing another fixture after
+	// startBackfill races with the runner reading the same store.
+	var started warpBackfillStatus
+	require.NoError(t, sonic.Unmarshal(startCtx.Response.Body(), &started))
+	require.NotEmpty(t, started.ID)
 
 	statusCtx := rbacAdminCtx("")
-	statusCtx.QueryArgs().Set("id", job.ID)
+	statusCtx.QueryArgs().Set("id", started.ID)
 	handler.backfillStatus(statusCtx)
 	require.Equal(t, fasthttp.StatusOK, statusCtx.Response.StatusCode(), string(statusCtx.Response.Body()))
+	var status warpBackfillStatus
+	require.NoError(t, sonic.Unmarshal(statusCtx.Response.Body(), &status))
+	require.Equal(t, started.ID, status.ID)
 
-	cancelCtx := rbacAdminCtx(`{"id":"job-1"}`)
+	cancelBody, err := sonic.Marshal(map[string]string{"id": started.ID})
+	require.NoError(t, err)
+	cancelCtx := rbacAdminCtx(string(cancelBody))
 	handler.cancelBackfill(cancelCtx)
 	require.Equal(t, fasthttp.StatusOK, cancelCtx.Response.StatusCode(), string(cancelCtx.Response.Body()))
+	var cancelled warpBackfillStatus
+	require.NoError(t, sonic.Unmarshal(cancelCtx.Response.Body(), &cancelled))
+	require.Equal(t, started.ID, cancelled.ID)
+	require.Equal(t, tables.SidekiqStatusCancelled, cancelled.Status)
 }
 
 // A zero role ID is what an unhydrated context carries. It must not count as

@@ -148,12 +148,8 @@ func sessionChat(t *testing.T, client *Bifrost) string {
 	return resp.ExtraFields.RoutingInfo.Key
 }
 
-// Once the session's key is rejected, a sibling already rate-limited by this request is passed
-// over for one that has not been tried, as a request without a session would.
-// TestFixedKeyRetriesTheSameKeyAfterATransientFailure pins that a key the request is held to, by a
-// caller's pin or by its session's binding, is retried after a rate limit or a server error rather
-// than swapped for a sibling. Only a key the provider refuses outright moves a fixed request to
-// another key (TestSessionKeyRejectedOutrightMovesToItsSibling).
+// Transient retries keep the key; a rate limit rotates a session preference but
+// never a caller's explicit pin.
 func TestFixedKeyRetriesTheSameKeyAfterATransientFailure(t *testing.T) {
 	for _, failure := range []struct {
 		name   string
@@ -214,16 +210,602 @@ func TestFixedKeyRetriesTheSameKeyAfterATransientFailure(t *testing.T) {
 				if bifrostErr != nil {
 					t.Fatalf("the retry should have served, got %v", bifrostErr.Error.Message)
 				}
-				if key := resp.ExtraFields.RoutingInfo.Key; key != "Key A" {
-					t.Fatalf("served by %q, want Key A", key)
+				wantName, wantToken := "Key A", "Bearer sk-a"
+				if failure.status == http.StatusTooManyRequests && hold == "session binding" {
+					wantName, wantToken = "Key B", "Bearer sk-b"
+				}
+				if key := resp.ExtraFields.RoutingInfo.Key; key != wantName {
+					t.Fatalf("served by %q, want %s", key, wantName)
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				if want := []string{"Bearer sk-a", "Bearer sk-a"}; !slices.Equal(used, want) {
-					t.Fatalf("upstream saw %v, want the held key twice: %v", used, want)
+				if want := []string{"Bearer sk-a", wantToken}; !slices.Equal(used, want) {
+					t.Fatalf("upstream saw %v, want %v", used, want)
 				}
 			})
 		}
+	}
+}
+
+// A stored turn or opaque replay is not evidence that another credential reaches
+// the same project. Refusals keep the selected key, even before a session has
+// acquired a binding, and do not erase an established placement.
+func TestSessionStatefulFailureKeepsPlacement(t *testing.T) {
+	for _, failure := range []struct {
+		status int
+		body   string
+	}{
+		{429, `{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`},
+		{401, `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`},
+		{403, `{"error":{"message":"Forbidden","type":"permission_error","code":"access_denied"}}`},
+		{404, `{"error":{"message":"The model does not exist or you do not have access to it","type":"invalid_request_error","code":"model_not_found"}}`},
+	} {
+		for _, state := range []string{"previous response", "conversation", "encrypted reasoning"} {
+			for _, bound := range []bool{false, true} {
+				for _, stream := range []bool{false, true} {
+					t.Run(fmt.Sprintf("status=%d/%s/bound=%v/stream=%v", failure.status, state, bound, stream), func(t *testing.T) {
+						var mu sync.Mutex
+						var used []string
+						upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							mu.Lock()
+							used = append(used, r.Header.Get("Authorization"))
+							mu.Unlock()
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(failure.status)
+							_, _ = w.Write([]byte(failure.body))
+						}))
+						t.Cleanup(upstream.Close)
+						account := NewMockAccount()
+						account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, upstream.URL)
+						account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+						account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+						account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = time.Millisecond
+						account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+							{ID: "key-a", Name: "Key A", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+							{ID: "key-b", Name: "Key B", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+						})
+						kv := newMockKVStore()
+						client, err := Init(context.Background(), schemas.BifrostConfig{
+							Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), KVStore: kv,
+							KeySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+								return keys[0], nil
+							},
+						})
+						if err != nil {
+							t.Fatalf("Init: %v", err)
+						}
+						t.Cleanup(client.Shutdown)
+						ctx := sessionCtx("stateful")
+						key := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4o")
+						if bound {
+							_ = kv.SetWithTTL(key, "key-a", time.Hour)
+						}
+						req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o",
+							Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+							Params: &schemas.ResponsesParameters{},
+						}
+						switch state {
+						case "previous response":
+							req.Params.PreviousResponseID = schemas.Ptr("resp_same_project")
+						case "conversation":
+							req.Params.Conversation = &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("conv_same_project")}
+						case "encrypted reasoning":
+							req.Input = append([]schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}}}, req.Input...)
+						}
+						var bifrostErr *schemas.BifrostError
+						if stream {
+							_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+						} else {
+							_, bifrostErr = client.ResponsesRequest(ctx, req)
+						}
+						if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != failure.status {
+							t.Fatalf("want original status %d, got %+v", failure.status, bifrostErr)
+						}
+						mu.Lock()
+						defer mu.Unlock()
+						want := []string{"Bearer sk-a"}
+						if failure.status == http.StatusTooManyRequests {
+							want = append(want, "Bearer sk-a")
+						}
+						if !slices.Equal(used, want) {
+							t.Errorf("stateful request crossed credentials: %v", used)
+						}
+						if bound {
+							if got, _ := SessionStateString(kv, key); got != "key-a" {
+								t.Errorf("failure erased the established placement: %q", got)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestRequestRequiresAffinity(t *testing.T) {
+	responses := func(input []schemas.ResponsesMessage, params *schemas.ResponsesParameters) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Input: input, Params: params}}
+	}
+	chat := func(input []schemas.ChatMessage, params *schemas.ChatParameters) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Input: input, Params: params}}
+	}
+	item := func(kind schemas.ResponsesMessageType) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{{Type: &kind}}
+	}
+	for _, tc := range []struct {
+		name string
+		req  *schemas.BifrostRequest
+		want bool
+	}{
+		{"nil", nil, false},
+		{"text history", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("earlier answer")}}}, nil), false},
+		{"prompt cache hint", responses(nil, &schemas.ResponsesParameters{PromptCacheKey: schemas.Ptr("cache")}), false},
+		{"empty previous id", responses(nil, &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("")}), false},
+		{"previous id", responses(nil, &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_1")}), true},
+		{"conversation string", responses(nil, &schemas.ResponsesParameters{Conversation: &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("conv_1")}}), true},
+		{"conversation object", responses(nil, &schemas.ResponsesParameters{Conversation: &schemas.ResponsesResponseConversation{ResponsesResponseConversationStruct: &schemas.ResponsesResponseConversationStruct{ID: "conv_1"}}}), true},
+		{"plaintext reasoning", responses([]schemas.ResponsesMessage{{ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Text: "plain"}}}}}, nil), false},
+		{"encrypted reasoning", responses([]schemas.ResponsesMessage{{ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}}}, nil), true},
+		{"item reference", responses(item(schemas.ResponsesMessageTypeItemReference), nil), true},
+		{"compaction", responses(item(schemas.ResponsesMessageTypeCompaction), nil), true},
+		{"new provider item", responses(item("provider_future_state"), nil), true},
+		{"plain function result", responses(item(schemas.ResponsesMessageTypeFunctionCallOutput), nil), false},
+		{"signed function call", responses([]schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1_ts_signature")}}}, nil), true},
+		{"signed function result", responses([]schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1_ts_signature")}}}, nil), true},
+		{"native replay", responses([]schemas.ResponsesMessage{{ProviderNativeParts: []byte(`{"thoughtSignature":"opaque"}`)}}, nil), true},
+		{"signed content", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Signature: schemas.Ptr("sig")}}}}}, nil), true},
+		{"uploaded input file", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{FileID: schemas.Ptr("file_1")}}}}}, nil), true},
+		{"provider file URI", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: schemas.Ptr("https://generativelanguage.googleapis.com/v1beta/files/abc")}}}}}}, nil), true},
+		{"provider image URI", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("https://generativelanguage.googleapis.com/v1beta/files/image")}}}}}}, nil), true},
+		{"public file URL", responses([]schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: schemas.Ptr("https://example.com/a.pdf")}}}}}}, nil), false},
+		{"tool result file", responses([]schemas.ResponsesMessage{{ResponsesToolMessage: &schemas.ResponsesToolMessage{Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{FileID: schemas.Ptr("file_1")}}}}}}, nil), true},
+		{"vector store", responses(nil, &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{ResponsesToolFileSearch: &schemas.ResponsesToolFileSearch{VectorStoreIDs: []string{"vs_1"}}}}}), true},
+		{"new auto container", responses(nil, &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: "auto"}}}}), false},
+		{"container reference", responses(nil, &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: "cntr_1"}}}}), true},
+		{"container files", responses(nil, &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: map[string]any{"type": "auto", "file_ids": []string{"file_1"}}}}}}), true},
+		{"shell container", responses(nil, &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{ResponsesToolShell: &schemas.ResponsesToolShell{Environment: &schemas.ResponsesToolShellEnvironment{ContainerID: schemas.Ptr("cntr_1")}}}}}), true},
+		{"chat text", chat([]schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("plain")}}}, nil), false},
+		{"chat signature", chat([]schemas.ChatMessage{{ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{{Signature: schemas.Ptr("sig")}}}}}, nil), true},
+		{"chat encrypted reasoning", chat([]schemas.ChatMessage{{ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{{Data: schemas.Ptr("opaque")}}}}}, nil), true},
+		{"chat native tool metadata", chat([]schemas.ChatMessage{{ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ExtraContent: []byte(`{"google":{"thought_signature":"sig"}}`)}}}}}, nil), true},
+		{"chat signed tool id", chat([]schemas.ChatMessage{{ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("call_1_ts_signature")}}}}}, nil), true},
+		{"chat signed tool result", chat([]schemas.ChatMessage{{ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call_1_ts_signature")}}}, nil), true},
+		{"chat file", chat([]schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{File: &schemas.ChatInputFile{FileID: schemas.Ptr("file_1")}}}}}}, nil), true},
+		{"chat container", chat(nil, &schemas.ChatParameters{Container: &schemas.ChatContainer{ContainerObject: &schemas.ChatContainerObject{ID: schemas.Ptr("cntr_1")}}}), true},
+		{"sampling extension", responses(nil, &schemas.ResponsesParameters{ExtraParams: map[string]any{"top_k": 40}}), false},
+		{"cached content extension", responses(nil, &schemas.ResponsesParameters{ExtraParams: map[string]any{"cached_content": "cachedContents/1"}}), true},
+		{"container extension", responses(nil, &schemas.ResponsesParameters{ExtraParams: map[string]any{"container": map[string]any{"id": "cntr_1"}}}), true},
+		{"compact previous turn", &schemas.BifrostRequest{CompactionRequest: &schemas.BifrostCompactionRequest{PreviousResponseID: schemas.Ptr("resp_1")}}, true},
+		{"compact plaintext", &schemas.BifrostRequest{CompactionRequest: &schemas.BifrostCompactionRequest{Input: item(schemas.ResponsesMessageTypeMessage)}}, false},
+		{"file upload", &schemas.BifrostRequest{RequestType: schemas.FileUploadRequest}, false},
+		{"file retrieval", &schemas.BifrostRequest{RequestType: schemas.FileRetrieveRequest}, true},
+		{"batch", &schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest}, true},
+		{"stored response", &schemas.BifrostRequest{RequestType: schemas.ResponsesRetrieveRequest}, true},
+		{"cached content", &schemas.BifrostRequest{RequestType: schemas.CachedContentUpdateRequest}, true},
+		{"container file", &schemas.BifrostRequest{RequestType: schemas.ContainerFileCreateRequest}, true},
+		{"video remix", &schemas.BifrostRequest{RequestType: schemas.VideoRemixRequest}, true},
+		{"opaque passthrough", &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RequestRequiresAffinity(nil, tc.req); got != tc.want {
+				t.Errorf("RequestRequiresAffinity = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	placed := responses(nil, &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_1")})
+	if !requestHasOnlyContinuationReference(nil, placed) {
+		t.Fatal("provider placement should permit its returned pool for a plain continuation")
+	}
+	placed.ResponsesRequest.Input = []schemas.ResponsesMessage{{ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}}}
+	if requestHasOnlyContinuationReference(nil, placed) {
+		t.Fatal("placing the previous response does not establish portability of opaque replay beside it")
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	plain := responses(nil, nil)
+	plain.ResponsesRequest.RawRequestBody = []byte(`{"previous_response_id":"resp_1"}`)
+	if !RequestRequiresAffinity(ctx, plain) {
+		t.Fatal("a raw-only SDK request has no complete typed projection")
+	}
+	ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityPortable)
+	plain.ResponsesRequest.RawRequestBody = []byte(`{"input":"ordinary text"}`)
+	if RequestRequiresAffinity(ctx, plain) {
+		t.Fatal("normalized native plaintext remains portable")
+	}
+}
+
+func TestRequestRequiresAffinityResourceInputs(t *testing.T) {
+	for name, request := range map[string]func(string) *schemas.BifrostRequest{
+		"embedding": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{File: &schemas.EmbeddingMediaPart{URL: &uri}}}}}}}
+		},
+		"OCR": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{OCRRequest: &schemas.BifrostOCRRequest{Document: schemas.OCRDocument{DocumentURL: &uri}}}
+		},
+		"image generation": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageGenerationRequest: &schemas.BifrostImageGenerationRequest{Params: &schemas.ImageGenerationParameters{InputImages: []string{uri}}}}
+		},
+		"image edit": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageEditRequest: &schemas.BifrostImageEditRequest{Input: &schemas.ImageEditInput{Images: []schemas.ImageInput{{URL: uri}}}}}
+		},
+		"video generation": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{VideoGenerationRequest: &schemas.BifrostVideoGenerationRequest{Input: &schemas.VideoGenerationInput{VideoURI: &uri}}}
+		},
+		"video edit": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{VideoEditRequest: &schemas.BifrostVideoEditRequest{Input: &schemas.VideoEditInput{Video: schemas.VideoInput{URL: uri}}}}
+		},
+		"decision": func(uri string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{DecisionRequest: &schemas.BifrostDecisionRequest{Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{URL: &uri}}}}}}}}
+		},
+	} {
+		for uri, want := range map[string]bool{
+			"https://generativelanguage.googleapis.com/v1beta/files/asset": true,
+			"gs://project-private/asset":                                   true, "s3://account-private/asset": true,
+			"https://example.com/image.png": false, "data:image/png;base64,ZW1iZWRkZWQ=": false,
+		} {
+			t.Run(name+"/"+uri, func(t *testing.T) {
+				if got := RequestRequiresAffinity(nil, request(uri)); got != want {
+					t.Fatalf("resource input affinity = %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionStatefulRequestDoesNotFallback(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		for _, state := range []string{"plain", "previous response", "encrypted repair", "raw SDK"} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("status=%d/state=%s/stream=%v", status, state, stream), func(t *testing.T) {
+					stateful := state != "plain"
+					var mu sync.Mutex
+					var used []string
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						key := r.Header.Get("Authorization")
+						mu.Lock()
+						used = append(used, key)
+						attempt := len(used)
+						mu.Unlock()
+						w.Header().Set("Content-Type", "application/json")
+						if key == "Bearer sk-a" {
+							if state == "encrypted repair" && attempt == 1 {
+								w.WriteHeader(http.StatusBadRequest)
+								_, _ = w.Write([]byte(`{"error":{"message":"Invalid encrypted reasoning content","type":"invalid_request_error","code":"invalid_encrypted_content"}}`))
+								return
+							}
+							w.WriteHeader(status)
+							_, _ = w.Write([]byte(`{"error":{"message":"Unavailable","type":"server_error"}}`))
+							return
+						}
+						response := `{"id":"resp_ok","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+						if stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", response)
+						} else {
+							_, _ = w.Write([]byte(response))
+						}
+					}))
+					t.Cleanup(upstream.Close)
+					account := NewMockAccount()
+					for i, provider := range []schemas.ModelProvider{provA, provB} {
+						account.AddProviderWithBaseURL(provider, 1, 10, upstream.URL)
+						account.configs[provider].NetworkConfig.MaxRetries = 0
+						account.SetCustomProviderConfig(provider, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+						account.SetKeysForProvider(provider, []schemas.Key{scenarioKey([]string{"a", "b"}[i], 1)})
+					}
+					client := scenarioClient(t, account, nil, nil)
+					req := &schemas.BifrostResponsesRequest{Provider: provA, Model: "m", Fallbacks: []schemas.Fallback{{Provider: provB, Model: "m"}},
+						Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}, Params: &schemas.ResponsesParameters{}}
+					if state == "previous response" {
+						req.Params.PreviousResponseID = schemas.Ptr("resp_same_project")
+					} else if state == "encrypted repair" {
+						req.Input = append(req.Input, schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{
+							EncryptedContent: schemas.Ptr("opaque"), Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "continue"}},
+						}})
+					}
+					ctx := sessionCtx("") // Provider state is not conditional on a session header.
+					if state == "raw SDK" {
+						ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+						req.RawRequestBody = []byte(`{"model":"m","previous_response_id":"resp_origin","input":"continue"}`)
+					}
+					var bifrostErr *schemas.BifrostError
+					if stream {
+						var chunks chan *schemas.BifrostStreamChunk
+						chunks, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+						if bifrostErr == nil {
+							for chunk := range chunks {
+								if chunk.BifrostError != nil {
+									bifrostErr = chunk.BifrostError
+								}
+							}
+						}
+					} else {
+						_, bifrostErr = client.ResponsesRequest(ctx, req)
+					}
+					want := []string{"Bearer sk-a"}
+					if state == "encrypted repair" {
+						want = append(want, "Bearer sk-a")
+					}
+					if stateful {
+						if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != status {
+							t.Errorf("want original refusal %d, got %+v", status, bifrostErr)
+						}
+					} else {
+						want = append(want, "Bearer sk-b")
+						if bifrostErr != nil {
+							t.Errorf("stateless fallback failed: %s", bifrostErr.GetErrorString())
+						}
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if !slices.Equal(used, want) {
+						t.Errorf("dispatched %v, want %v", used, want)
+					}
+					if len(req.Fallbacks) != 1 || req.Fallbacks[0].Provider != provB {
+						t.Fatal("the request's configured fallback policy was rewritten")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestSessionStatefulStreamKeepsItsLastUsableAttempt(t *testing.T) {
+	primary, fallback := newTTFTUpstream(), newTTFTUpstream()
+	client := newTTFTTestClient(t, primary.slowOpenAIHandler(100*time.Millisecond), fallback.slowAnthropicHandler(0))
+	req := ttftChatRequest(anthropicFallback)
+	req.Input = append(req.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{
+		ReasoningDetails: []schemas.ChatReasoningDetails{{Signature: schemas.Ptr("signed-history")}},
+	}})
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ttftContext(20*time.Millisecond), req)
+	if bifrostErr != nil {
+		t.Fatalf("a stateful primary cannot hand off to the configured fallback: %s", bifrostErr.GetErrorString())
+	}
+	if content, _ := drainChatStream(stream); content != "hello" {
+		t.Fatalf("content = %q, want hello", content)
+	}
+	if primary.hits.Load() != 1 || fallback.hits.Load() != 0 {
+		t.Fatalf("primary/fallback calls = %d/%d, want 1/0", primary.hits.Load(), fallback.hits.Load())
+	}
+}
+
+func TestSessionStatefulUnavailablePlacementRefusesBeforeDispatch(t *testing.T) {
+	for _, change := range []string{"key disabled", "key removed", "model blocked", "route omitted", "caller pin"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", change, stream), func(t *testing.T) {
+				u := newScenarioUpstream(t)
+				u.answer("sk-a", http.StatusTooManyRequests)
+				u.answer("sk-b", http.StatusTooManyRequests)
+				keys := []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)}
+				switch change {
+				case "key disabled", "caller pin":
+					keys[0].Enabled = schemas.Ptr(false)
+				case "key removed":
+					keys = keys[1:]
+				case "model blocked":
+					keys[0].BlacklistedModels = schemas.BlackList{"m"}
+				}
+				account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: keys, provB: {scenarioKey("b", 1)}})
+				setMaxRetries(account, provA, 0)
+				setMaxRetries(account, provB, 0)
+				var router *scenarioRouter
+				provider := provA
+				if change == "route omitted" {
+					provider = ""
+					router = &scenarioRouter{route: chainOf(provB)}
+				}
+				kv := newMockKVStore()
+				ctx := sessionCtx("unavailable")
+				key := SessionStateKey(ctx, SessionStateKindKey, string(provA), "m")
+				route := SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+				_ = kv.SetWithTTL(key, "a", time.Hour)
+				_ = kv.SetWithTTL(route, string(provA)+"/m", time.Hour)
+				if change == "caller pin" {
+					ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "b")
+				}
+				client := scenarioClient(t, account, router, kv)
+				req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_same_project")},
+					Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+				} else {
+					_, bifrostErr = client.ResponsesRequest(ctx, req)
+				}
+				if change == "caller pin" {
+					if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusTooManyRequests || u.count("sk-b") != 1 {
+						t.Fatalf("an explicit caller pin must retain priority, got %+v, calls=%d", bifrostErr, u.count("sk-b"))
+					}
+				} else {
+					if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusConflict || bifrostErr.Type == nil || *bifrostErr.Type != "session_affinity_unavailable" {
+						t.Errorf("want structured unavailable placement error, got %+v", bifrostErr)
+					}
+					if calls := u.count("sk-a") + u.count("sk-b"); calls != 0 {
+						t.Errorf("unavailable placement dispatched %d provider calls", calls)
+					}
+				}
+				if got, _ := SessionStateString(kv, key); got != "a" {
+					t.Errorf("unavailable key binding changed: %q", got)
+				}
+				if got, _ := SessionStateString(kv, route); got != string(provA)+"/m" {
+					t.Errorf("unavailable route binding changed: %q", got)
+				}
+			})
+		}
+	}
+}
+
+// The provider's confirmed placement is used both when admitting a continuation
+// and when retrying it. A narrowed pool without that confirmation proves neither.
+func TestSessionContinuationPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		bound        bool
+		disabled     bool
+		single       bool
+		opaque       bool
+		keep         string
+		placed       bool
+		wantStatus   int
+		wantKeys     []string
+		wantBinding  string
+		wantResolves int
+	}{
+		{name: "confirmed origin", bound: true, keep: "bc", placed: true, wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
+		{name: "confirmed origin replaces unavailable binding", bound: true, disabled: true, keep: "bc", placed: true, wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
+		{name: "single remaining key needs confirmation", bound: true, disabled: true, single: true, keep: "b", placed: true, wantKeys: []string{"b"}, wantBinding: "b", wantResolves: 1},
+		{name: "unconfirmed unavailable binding", bound: true, disabled: true, wantStatus: http.StatusConflict, wantBinding: "a", wantResolves: 1},
+		{name: "unconfirmed single remaining key", bound: true, disabled: true, single: true, wantStatus: http.StatusConflict, wantBinding: "a", wantResolves: 1},
+		{name: "unconfirmed lookup keeps warm binding", bound: true, wantStatus: http.StatusTooManyRequests, wantKeys: []string{"a", "a"}, wantBinding: "a", wantResolves: 1},
+		{name: "unconfirmed cold session holds its first key", wantStatus: http.StatusTooManyRequests, wantKeys: []string{"a", "a"}, wantResolves: 1},
+		{name: "unconfirmed narrowing cannot move a binding", bound: true, keep: "bc", wantStatus: http.StatusConflict, wantBinding: "a", wantResolves: 1},
+		{name: "unrelated opaque state is not placed", bound: true, opaque: true, placed: true, wantStatus: http.StatusTooManyRequests, wantKeys: []string{"a", "a"}, wantBinding: "a"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				var mu sync.Mutex
+				var used []string
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-")
+					mu.Lock()
+					used = append(used, key)
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					if key == "a" || key == "b" && !tc.single {
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`))
+						return
+					}
+					response := `{"id":"resp_ok","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", response)
+					} else {
+						_, _ = w.Write([]byte(response))
+					}
+				}))
+				t.Cleanup(upstream.Close)
+				account := NewMockAccount()
+				account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, upstream.URL)
+				config := account.configs[schemas.OpenAI]
+				config.NetworkConfig.MaxRetries = 1
+				config.NetworkConfig.RetryBackoffInitial = time.Millisecond
+				config.NetworkConfig.RetryBackoffMax = time.Millisecond
+				keys := []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1), scenarioKey("c", 1)}
+				if tc.disabled {
+					keys[0].Enabled = schemas.Ptr(false)
+				}
+				if tc.single {
+					keys = keys[:2]
+				}
+				account.SetKeysForProvider(schemas.OpenAI, keys)
+				kv := newMockKVStore()
+				ctx := sessionCtx("placement")
+				bindingKey := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "m")
+				if tc.bound {
+					_ = kv.SetWithTTL(bindingKey, "a", time.Hour)
+				}
+				client := scenarioClient(t, account, nil, kv)
+				client.keySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+					return keys[0], nil
+				}
+				provider := &sessionPlacementProvider{Provider: (*client.providers.Load())[0], keep: tc.keep, placed: tc.placed}
+				// Replace the idle worker with the provider's optional placement
+				// capability; the real HTTP adapter and request path stay in place.
+				queue, _ := client.requestQueues.Load(schemas.OpenAI)
+				queue.(*ProviderQueue).signalClosing()
+				workers, _ := client.waitGroups.Load(schemas.OpenAI)
+				workers.(*sync.WaitGroup).Wait()
+				pq := &ProviderQueue{queue: make(chan *ChannelMessage, 10), done: make(chan struct{})}
+				wg := &sync.WaitGroup{}
+				wg.Add(1)
+				client.requestQueues.Store(schemas.OpenAI, pq)
+				client.waitGroups.Store(schemas.OpenAI, wg)
+				go client.requestWorker(provider, config, pq, wg, "")
+				req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_origin")},
+					Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}}
+				if tc.opaque {
+					req.Input = append(req.Input, schemas.ResponsesMessage{ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}})
+				}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var chunks chan *schemas.BifrostStreamChunk
+					chunks, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+					if bifrostErr == nil {
+						for chunk := range chunks {
+							if chunk.BifrostError != nil {
+								bifrostErr = chunk.BifrostError
+							}
+						}
+					}
+				} else {
+					_, bifrostErr = client.ResponsesRequest(ctx, req)
+				}
+				if tc.wantStatus == 0 {
+					if bifrostErr != nil {
+						t.Errorf("confirmed placement failed: %s", bifrostErr.GetErrorString())
+					}
+				} else if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.wantStatus {
+					t.Errorf("want status %d, got %+v", tc.wantStatus, bifrostErr)
+				}
+				mu.Lock()
+				if !slices.Equal(used, tc.wantKeys) {
+					t.Errorf("upstream keys = %v, want %v", used, tc.wantKeys)
+				}
+				mu.Unlock()
+				if got, _ := SessionStateString(kv, bindingKey); got != tc.wantBinding {
+					t.Errorf("binding = %q, want %q", got, tc.wantBinding)
+				}
+				if provider.resolves != tc.wantResolves {
+					t.Errorf("placement resolutions = %d, want %d", provider.resolves, tc.wantResolves)
+				}
+			})
+		}
+	}
+}
+
+type sessionPlacementProvider struct {
+	schemas.Provider
+	keep     string
+	placed   bool
+	resolves int
+}
+
+func (p *sessionPlacementProvider) ContinuationKeys(_ *schemas.BifrostContext, _ *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError) {
+	if p.keep == "" {
+		return keys, nil
+	}
+	var kept []schemas.Key
+	for _, key := range keys {
+		if strings.Contains(p.keep, key.ID) {
+			kept = append(kept, key)
+		}
+	}
+	return kept, nil
+}
+
+func (p *sessionPlacementProvider) ResolveContinuationKeys(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError) {
+	p.resolves++
+	keys, err := p.ContinuationKeys(ctx, req, keys)
+	return keys, p.placed, err
+}
+
+func BenchmarkRequestRequiresAffinity(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		req  *schemas.BifrostRequest
+	}{
+		{"chat", &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Input: []schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}, Params: &schemas.ChatParameters{}}}},
+		{"responses", &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Input: []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}}}, Params: &schemas.ResponsesParameters{}}}},
+		{"continuation", &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_1")}}}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				RequestRequiresAffinity(nil, tc.req)
+			}
+		})
 	}
 }
 
@@ -653,8 +1235,12 @@ func TestSessionAffinityRebindsWhenBoundKeyLeavesThePool(t *testing.T) {
 	if _, ok := testAffinity(kv).ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool); ok {
 		t.Fatal("a binding to a key outside the pool produced a key")
 	}
-	if _, present := kv.data[stateKey]; present {
-		t.Fatal("stale binding was not deleted")
+	if got, _ := SessionStateString(kv, stateKey); got != "key-gone" {
+		t.Fatal("selection changed the binding before a replacement served")
+	}
+	testAffinity(kv).Observe(ctx, routeOf(schemas.OpenAI, "gpt-4o"), servedBy(routeOf(schemas.OpenAI, "gpt-4o"), "key-b", false))
+	if got, _ := SessionStateString(kv, stateKey); got != "key-b" {
+		t.Fatalf("served replacement did not bind: %q", got)
 	}
 	if !trailMentions(ctx, "no longer eligible") {
 		t.Fatal("stale binding was not explained in the trail")
@@ -699,7 +1285,7 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 	// A binding names a route, provider and model together. A chain that offers the provider on
 	// another model does not offer that route: a session served on azure/gpt-4o-old must not be
 	// moved onto azure/gpt-4o just because both are azure, the routing decision stands instead.
-	t.Run("a bound route whose model the chain does not offer is dropped, provider or not", func(t *testing.T) {
+	t.Run("a bound route whose model the chain does not offer is declined", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
 		ctx := sessionCtx("session-1")
@@ -707,13 +1293,13 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 		if got := a.ResolveRoute(ctx, requested, chain); !slices.Equal(got, chain) {
 			t.Fatalf("got %v, want the chain unchanged", got)
 		}
-		if _, bound := kv.data[SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4o")]; bound {
-			t.Fatal("a binding to a route the chain does not offer was kept")
+		if _, bound := kv.data[SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4o")]; !bound {
+			t.Fatal("selection deleted a binding before a replacement served")
 		}
 		if !trailMentions(ctx, "cannot use") {
 			t.Fatal("the dropped binding was not explained in the trail")
 		}
-		if _, recorded := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded {
+		if recorded, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded.route != "" {
 			t.Fatal("a binding outside the chain was recorded as followed")
 		}
 	})
@@ -735,7 +1321,7 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("bound provider the request cannot use leaves the chain and is dropped", func(t *testing.T) {
+	t.Run("bound provider the request cannot use is replaced only after serving", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
 		ctx := sessionCtx("session-1")
@@ -751,12 +1337,12 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 		if !slices.Contains(enginesUsed(ctx), schemas.RoutingEngineSessionAffinity) {
 			t.Fatalf("refusing a stale binding was not counted as a session decision: engines=%v", enginesUsed(ctx))
 		}
-		if _, recorded := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded {
+		if recorded, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded.route != "" {
 			t.Fatal("a binding outside the chain was recorded as followed")
 		}
 		routeKey := SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4o")
-		if _, present := kv.data[routeKey]; present {
-			t.Fatal("a binding outside the chain was kept")
+		if _, present := kv.data[routeKey]; !present {
+			t.Fatal("selection deleted a binding before a replacement served")
 		}
 		// The request that then serves binds the session afresh, so it converges there.
 		a.Observe(ctx, requested, servedBy(routeOf(schemas.OpenAI, "gpt-4o"), "oa-1", false))
@@ -765,7 +1351,7 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("a binding that cannot be read is dropped so the session can rebind", func(t *testing.T) {
+	t.Run("a binding that cannot be read is replaced when another route serves", func(t *testing.T) {
 		for _, unreadable := range []struct{ name, value string }{
 			{"no separator between provider and model", "azure"},
 			{"no provider", "/gpt-4o"},
@@ -778,7 +1364,7 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 				if got := a.ResolveRoute(ctx, requested, chain); !slices.Equal(got, chain) {
 					t.Fatalf("got %v, want the chain unchanged", got)
 				}
-				if _, recorded := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded {
+				if recorded, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); recorded.route != "" {
 					t.Fatal("a binding that names no route was recorded as followed")
 				}
 				// Nothing was decided and nothing is said, at either level: a binding that names no
@@ -787,11 +1373,10 @@ func TestSessionAffinityResolveRoute(t *testing.T) {
 					t.Fatalf("an unreadable binding was reported as a decision: engines=%v trail=%v", enginesUsed(ctx), ctx.GetRoutingEngineLogs())
 				}
 				routeKey := SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4o")
-				if _, present := kv.data[routeKey]; present {
-					t.Fatal("a binding that names no route was kept")
+				if _, present := kv.data[routeKey]; !present {
+					t.Fatal("selection changed an unreadable binding before success")
 				}
-				// Kept, it would refuse the first-writer bind below and strand the session on
-				// routing's pick until the binding expired.
+				// Success replaces only the unreadable generation this request saw.
 				a.Observe(ctx, requested, servedBy(routeOf(schemas.OpenAI, "gpt-4o"), "oa-1", false))
 				if entry := kv.data[routeKey]; entry.value != "openai/gpt-4o" {
 					t.Fatalf("session did not rebind to what served: %+v", entry)
@@ -998,11 +1583,10 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 		route, openaiKey, _ := keys(ctx)
 		_ = kv.SetWithTTL(route, "openai/gpt-4o", time.Minute)
 		_ = kv.SetWithTTL(openaiKey, "key-b", time.Minute)
-		// The caller named its provider, so the route binding was never consulted, and the key
-		// pool had one key, the bound one, so the key binding was not followed either.
+		// The caller named its provider and pinned its key, so neither binding
+		// was consulted by selection.
 		named := routeOf(schemas.OpenAI, "gpt-4o")
 		a.ResolveRoute(ctx, named, chain[:1])
-		a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool[1:2])
 		a.Observe(ctx, named, failed)
 		if entry := kv.data[route]; entry.value != "openai/gpt-4o" {
 			t.Fatalf("route binding touched by a request that never followed it: %+v", entry)
@@ -1061,8 +1645,8 @@ func TestSessionAffinityResolveKeyDeclines(t *testing.T) {
 	if _, ok := a.ResolveKey(nil, schemas.OpenAI, "gpt-4o", sessionTestPool); ok {
 		t.Fatal("nil context got a key")
 	}
-	if _, ok := a.ResolveKey(sessionCtx("session-1"), schemas.OpenAI, "gpt-4o", sessionTestPool[:1]); ok {
-		t.Fatal("single-key pool got a key")
+	if key, ok := a.ResolveKey(sessionCtx("session-1"), schemas.OpenAI, "gpt-4o", sessionTestPool[:1]); !ok || key.ID != "key-a" {
+		t.Fatal("the remaining eligible key did not report its existing binding")
 	}
 	fallback := sessionCtx("session-1")
 	fallback.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
@@ -2009,11 +2593,9 @@ func TestCallerKeyPinIsTriedOnTheFirstAttemptOnly(t *testing.T) {
 	}
 }
 
-// A single-key provider's key binding is not read, and a request it serves as the primary leaves
-// the binding as it is, but a request it serves as a fallback rewrites it with a fresh TTL, as a
-// fallback does on any provider. Once a second key exists, each request that follows the binding
-// and is served on it restarts the TTL, so the binding lasts until the session goes quiet.
-func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T) {
+// Every served request that follows a binding refreshes it. A provider with one
+// key must not lose an active session's binding before a second key is added.
+func TestSessionAffinitySingleKeyBindingIsRefreshed(t *testing.T) {
 	const seedTTL = time.Second // distinct from the session TTL, so a rewrite shows
 	route := routeOf(schemas.OpenAI, "gpt-4o")
 	single := []schemas.Key{{ID: "key-a", Name: "Key A"}}
@@ -2022,7 +2604,7 @@ func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T)
 		fallback    bool
 		wantRefresh bool
 	}{
-		{"served as the primary", false, false},
+		{"served as the primary", false, true},
 		{"served as a fallback", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2034,8 +2616,8 @@ func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T)
 			if tc.fallback {
 				ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
 			}
-			if _, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", single); ok {
-				t.Fatal("a single-key pool read its binding")
+			if _, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", single); ok == tc.fallback {
+				t.Fatal("only a primary attempt should report the existing binding")
 			}
 			a.Observe(ctx, route, servedBy(route, "key-a", tc.fallback))
 			if refreshed := kv.data[key].ttl != seedTTL; refreshed != tc.wantRefresh {
@@ -2059,6 +2641,23 @@ func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T)
 			t.Fatal("a followed binding was not refreshed")
 		}
 	})
+
+	t.Run("active single-key session survives the original expiry", func(t *testing.T) {
+		kv := newClockKVStore()
+		a := testAffinity(kv)
+		ctx := sessionCtx("active")
+		ctx.SetValue(schemas.BifrostContextKeySessionTTL, time.Minute)
+		key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+		_ = kv.SetWithTTL(key, "key-a", 10*time.Second)
+		kv.advance(5 * time.Second)
+		a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", single)
+		a.Observe(ctx, route, servedBy(route, "key-a", false))
+		kv.advance(6 * time.Second)
+		pool := []schemas.Key{{ID: "key-a", Name: "Key A"}, {ID: "key-b", Name: "Key B"}}
+		if got, ok := a.ResolveKey(sessionCtx("active"), schemas.OpenAI, "gpt-4o", pool); !ok || got.ID != "key-a" {
+			t.Fatalf("adding a key after the original TTL lost an active binding: %q, %v", got.ID, ok)
+		}
+	})
 }
 
 // Provider-level session scenarios and live configuration changes from the routing test plan: what
@@ -2070,15 +2669,17 @@ func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T)
 // clockKVStore is a session store whose entries expire on a clock the test moves, so a TTL can be
 // crossed without waiting for it.
 type clockKVStore struct {
-	mu   sync.Mutex
-	now  time.Time
-	data map[string]clockKVEntry
+	mu      sync.Mutex
+	now     time.Time
+	data    map[string]clockKVEntry
+	version uint64
 }
 
 // clockKVEntry is one stored value and the moment it expires.
 type clockKVEntry struct {
 	value   any
 	expires time.Time
+	version uint64
 }
 
 // newClockKVStore returns an empty store whose clock starts now.
@@ -2113,7 +2714,8 @@ func (s *clockKVStore) Get(key string) (any, error) {
 func (s *clockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl)}
+	s.version++
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
 	return nil
 }
 
@@ -2124,7 +2726,8 @@ func (s *clockKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (b
 	if _, ok := s.live(key); ok {
 		return false, nil
 	}
-	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl)}
+	s.version++
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
 	return true, nil
 }
 
@@ -2135,6 +2738,38 @@ func (s *clockKVStore) Delete(key string) (bool, error) {
 	_, ok := s.live(key)
 	delete(s.data, key)
 	return ok, nil
+}
+
+func (s *clockKVStore) GetWithVersion(key string) (any, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.live(key); ok {
+		return entry.value, entry.version, nil
+	}
+	return nil, 0, errors.New("key not found")
+}
+
+func (s *clockKVStore) CompareAndSwapWithTTL(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.live(key)
+	if exists && entry.version != version || !exists && version != 0 {
+		return false, nil
+	}
+	s.version++
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
+	return true, nil
+}
+
+func (s *clockKVStore) CompareAndDelete(key string, version uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.live(key)
+	if !exists || version == 0 || entry.version != version {
+		return false, nil
+	}
+	delete(s.data, key)
+	return true, nil
 }
 
 // deleteScenarioProvider deletes a provider from Bifrost as the gateway does: from the account that
@@ -2543,4 +3178,319 @@ func TestScenarioAffinityOffTurnsLeaveTheSession(t *testing.T) {
 	}
 	requireSessionState(t, kv, "off", SessionStateKindRoute, "", "m", "")
 	requireSessionState(t, kv, "off", SessionStateKindKey, provB, "m", "")
+}
+
+func TestSessionAffinityLateOutcomeKeepsNewBinding(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "returned binding"} {
+		t.Run(outcome, func(t *testing.T) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			ctx := sessionCtx("concurrent")
+			requested := routeOf("", "gpt-4o")
+			oldRoute, newRoute := routeOf(schemas.OpenAI, "gpt-4o"), routeOf(schemas.Azure, "gpt-4o")
+			routeKey := SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4o")
+			keyKey := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+			_ = kv.SetWithTTL(routeKey, RouteStateValue(oldRoute), time.Hour)
+			_ = kv.SetWithTTL(keyKey, "key-a", time.Hour)
+			a.ResolveRoute(ctx, requested, []schemas.Route{oldRoute, newRoute})
+			a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+			_ = kv.SetWithTTL(routeKey, RouteStateValue(newRoute), time.Hour)
+			_ = kv.SetWithTTL(keyKey, "key-b", time.Hour)
+			wantRoute, wantKey := RouteStateValue(newRoute), "key-b"
+			if outcome == "returned binding" {
+				// The same target can be bound again by another turn. Its new
+				// generation must not be deleted by the old attempt's failure.
+				_ = kv.SetWithTTL(routeKey, RouteStateValue(oldRoute), time.Hour)
+				_ = kv.SetWithTTL(keyKey, "key-a", time.Hour)
+				wantRoute, wantKey = RouteStateValue(oldRoute), "key-a"
+			}
+			if outcome == "success" {
+				a.Observe(ctx, requested, servedBy(oldRoute, "key-a", false))
+			} else {
+				a.Observe(ctx, requested, schemas.RouteOutcome{Err: &schemas.BifrostError{}})
+			}
+			if got, _ := SessionStateString(kv, routeKey); got != wantRoute {
+				t.Fatalf("late %s changed route to %q, want %q", outcome, got, wantRoute)
+			}
+			if got, _ := SessionStateString(kv, keyKey); got != wantKey {
+				t.Fatalf("late %s changed key to %q, want %q", outcome, got, wantKey)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityDeclinedBindingChangesOnlyOnSuccess(t *testing.T) {
+	for _, finish := range []string{"success", "failure", "cancelled"} {
+		t.Run(finish, func(t *testing.T) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			ctx := sessionCtx("declined")
+			route := routeOf(schemas.OpenAI, "gpt-4o")
+			key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+			_ = kv.SetWithTTL(key, "key-a", time.Hour)
+			if _, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool[1:]); ok {
+				t.Fatal("an ineligible binding was followed")
+			}
+			if got, _ := SessionStateString(kv, key); got != "key-a" {
+				t.Fatalf("selection changed the binding before a replacement served: %q", got)
+			}
+			outcome := schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+			want := "key-a"
+			if finish == "success" {
+				outcome = servedBy(route, "key-b", false)
+				want = "key-b"
+			} else if finish == "cancelled" {
+				outcome.Err.Error = &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled)}
+			}
+			a.Observe(ctx, route, outcome)
+			if got, _ := SessionStateString(kv, key); got != want {
+				t.Fatalf("%s left binding %q, want %q", finish, got, want)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityEmptyEligiblePoolObservesGeneration(t *testing.T) {
+	for _, finish := range []string{"success", "failure", "concurrent replacement"} {
+		t.Run(finish, func(t *testing.T) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			ctx := sessionCtx("cooldown")
+			route := routeOf(schemas.OpenAI, "gpt-4o")
+			key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+			_ = kv.SetWithTTL(key, "key-a", time.Hour)
+			// Adaptive filtering can decline every key while the ordinary
+			// selection path still serves the request on its sole key.
+			if _, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", nil); ok {
+				t.Fatal("empty pool returned a key")
+			}
+			if got, _ := SessionStateString(kv, key); got != "key-a" {
+				t.Fatalf("selection changed the binding: %q", got)
+			}
+			outcome := servedBy(route, "key-b", false)
+			want := "key-b"
+			if finish == "failure" {
+				outcome = schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+				want = "key-a"
+			} else if finish == "concurrent replacement" {
+				_ = kv.SetWithTTL(key, "key-c", time.Hour)
+				want = "key-c"
+			}
+			a.Observe(ctx, route, outcome)
+			if got, _ := SessionStateString(kv, key); got != want {
+				t.Fatalf("binding = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityLateFallbackKeepsNewKeyBinding(t *testing.T) {
+	kv := newMockKVStore()
+	a := testAffinity(kv)
+	ctx := sessionCtx("fallback")
+	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
+	key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+	_ = kv.SetWithTTL(key, "key-a", time.Hour)
+	a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+	_ = kv.SetWithTTL(key, "key-c", time.Hour)
+	a.Observe(ctx, routeOf("", "gpt-4o"), servedBy(routeOf(schemas.OpenAI, "gpt-4o"), "key-b", true))
+	if got, _ := SessionStateString(kv, key); got != "key-c" {
+		t.Fatalf("late fallback replaced the newer binding with %q", got)
+	}
+}
+
+func BenchmarkSessionAffinityBoundRequest(b *testing.B) {
+	kv := newMockKVStore()
+	a := testAffinity(kv)
+	requested := routeOf("", "gpt-4o")
+	route := routeOf(schemas.OpenAI, "gpt-4o")
+	chain := []schemas.Route{route, routeOf(schemas.Azure, "gpt-4o")}
+	seed := sessionCtx("benchmark")
+	a.Observe(seed, requested, servedBy(route, "key-a", false))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx := sessionCtx("benchmark")
+		a.ResolveRoute(ctx, requested, chain)
+		a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+		a.Observe(ctx, requested, servedBy(route, "key-a", false))
+	}
+}
+
+func TestSessionAffinityLegacyStoreKeepsFirstWriter(t *testing.T) {
+	kv := newMockKVStore()
+	// Expose the original interface only, as an existing external store does.
+	legacy := struct{ schemas.KVStore }{kv}
+	a := testAffinity(legacy)
+	ctx := sessionCtx("legacy")
+	route := routeOf(schemas.OpenAI, "gpt-4o")
+	key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+	a.Observe(ctx, route, servedBy(route, "key-a", false))
+	a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+	a.Observe(ctx, route, servedBy(route, "key-b", false))
+	a.Observe(ctx, route, schemas.RouteOutcome{Err: &schemas.BifrostError{}})
+	if got, _ := SessionStateString(kv, key); got != "key-a" {
+		t.Fatalf("legacy store changed an existing binding without atomic comparison: %q", got)
+	}
+}
+
+func TestSessionAffinityExpiredAttemptCannotBindAgain(t *testing.T) {
+	kv := newClockKVStore()
+	a := testAffinity(kv)
+	ctx := sessionCtx("expired")
+	route := routeOf(schemas.OpenAI, "gpt-4o")
+	key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+	_ = kv.SetWithTTL(key, "key-a", time.Second)
+	a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+	kv.advance(2 * time.Second)
+	a.Observe(ctx, route, servedBy(route, "key-a", false))
+	if got, ok := SessionStateString(kv, key); ok {
+		t.Fatalf("late attempt resurrected expired binding %q", got)
+	}
+	fresh := sessionCtx("expired")
+	a.ResolveKey(fresh, schemas.OpenAI, "gpt-4o", sessionTestPool)
+	a.Observe(fresh, route, servedBy(route, "key-b", false))
+	if got, _ := SessionStateString(kv, key); got != "key-b" {
+		t.Fatalf("fresh turn did not bind: %q", got)
+	}
+}
+
+func TestRequestRequiresAffinityNativePlacement(t *testing.T) {
+	for _, native := range []schemas.RequestAffinity{
+		schemas.RequestAffinityUnknown, schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation,
+		schemas.RequestAffinityRequired, schemas.RequestAffinity(99),
+	} {
+		t.Run(fmt.Sprint(native), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, native)
+			r := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{}}}
+			if got := RequestRequiresAffinity(ctx, r); got != (native != schemas.RequestAffinityPortable) {
+				t.Fatalf("native placement requirement = %v", got)
+			}
+			r.ResponsesRequest.Params.PreviousResponseID = schemas.Ptr("stored")
+			if !RequestRequiresAffinity(ctx, r) {
+				t.Fatal("native classification erased the typed continuation")
+			}
+			wantProof := native == schemas.RequestAffinityPortable || native == schemas.RequestAffinityContinuation
+			if got := requestHasOnlyContinuationReference(ctx, r); got != wantProof {
+				t.Fatalf("continuation-only proof = %v, want %v", got, wantProof)
+			}
+			r.ResponsesRequest.Params.ExtraParams = map[string]any{"environment_id": "stored-environment"}
+			if requestHasOnlyContinuationReference(ctx, r) {
+				t.Fatal("placing a continuation authorized an unrelated environment")
+			}
+		})
+	}
+	parent := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer parent.Cancel()
+	parent.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	parent.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityRequired)
+	parent.SetValue(requestAffinityRequiredKey, true)
+	child := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	defer child.Cancel()
+	ClearContextForInternalRequest(child)
+	plain := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{}}
+	if requestRequiresAffinity(child, plain) {
+		t.Fatal("an internal request inherited the caller's placement")
+	}
+	if child.Value(schemas.BifrostContextKeyRawRequestBodyAffinity) != nil {
+		t.Fatal("internal raw placement was not cleared")
+	}
+	if !requestRequiresAffinity(parent, plain) {
+		t.Fatal("clearing the child changed its parent")
+	}
+}
+
+func TestRequestRequiresAffinityMediaParams(t *testing.T) {
+	for name, request := range map[string]func(map[string]any) *schemas.BifrostRequest{
+		"speech": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{Params: &schemas.SpeechParameters{ExtraParams: p}}}
+		},
+		"transcription": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{TranscriptionRequest: &schemas.BifrostTranscriptionRequest{Params: &schemas.TranscriptionParameters{ExtraParams: p}}}
+		},
+		"image generation": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageGenerationRequest: &schemas.BifrostImageGenerationRequest{Params: &schemas.ImageGenerationParameters{ExtraParams: p}}}
+		},
+		"image edit": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ImageEditRequest: &schemas.BifrostImageEditRequest{Params: &schemas.ImageEditParameters{ExtraParams: p}}}
+		},
+		"video generation": func(p map[string]any) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{VideoGenerationRequest: &schemas.BifrostVideoGenerationRequest{Params: &schemas.VideoGenerationParameters{ExtraParams: p}}}
+		},
+	} {
+		for _, tc := range []struct {
+			name   string
+			params map[string]any
+			want   bool
+		}{
+			{"plain hints", map[string]any{"previous_text": "files/not-a-resource", "seed": 12}, false},
+			{"empty samples", map[string]any{"previous_request_ids": []string{}}, false},
+			{"previous sample", map[string]any{"previous_request_ids": []string{"stored"}}, true},
+			{"next sample", map[string]any{"next_request_ids": []any{"stored"}}, true},
+			{"cached content", map[string]any{"cached_content": "cachedContents/stored"}, true},
+			{"draft task", map[string]any{"draft_task_id": "stored"}, true},
+			{"environment", map[string]any{"environment_id": "stored"}, true},
+			{"credit", map[string]any{"fallback_credit_token": "opaque"}, true},
+			{"private audio", map[string]any{"cloud_storage_url": "s3://account/audio.wav"}, true},
+			{"public audio", map[string]any{"cloud_storage_url": "https://example.com/audio.wav"}, false},
+			{"private audio pointer", map[string]any{"cloud_storage_url": schemas.Ptr("s3://account/audio.wav")}, true},
+			{"public audio pointer", map[string]any{"cloud_storage_url": schemas.Ptr("https://example.com/audio.wav")}, false},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				if got := RequestRequiresAffinity(nil, request(tc.params)); got != tc.want {
+					t.Fatalf("affinity = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+	r := &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{Params: &schemas.SpeechParameters{PronunciationDictionaryLocators: []schemas.SpeechPronunciationDictionaryLocator{{PronunciationDictionaryID: "stored"}}}}}
+	if !RequestRequiresAffinity(nil, r) {
+		t.Fatal("a stored pronunciation dictionary was portable")
+	}
+}
+
+func TestRequestRequiresAffinityReplayMetadata(t *testing.T) {
+	for name, annotation := range map[string]schemas.ResponsesOutputMessageContentTextAnnotation{
+		"file":               {FileID: schemas.Ptr("stored")},
+		"container":          {ContainerID: schemas.Ptr("stored")},
+		"encrypted citation": {EncryptedIndex: schemas.Ptr("opaque")},
+		"public citation":    {URL: schemas.Ptr("https://example.com"), Text: schemas.Ptr("plain")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Input: []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{annotation}}}}}}}}}
+			if got := RequestRequiresAffinity(nil, r); got != (name != "public citation") {
+				t.Fatalf("citation affinity = %v", got)
+			}
+		})
+	}
+	for _, kind := range []string{"direct", "code_execution_20260120"} {
+		r := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{Caller: &schemas.ResponsesToolCaller{Type: kind}}}}}}
+		if got := RequestRequiresAffinity(nil, r); got != (kind != "direct") {
+			t.Fatalf("caller %s affinity = %v", kind, got)
+		}
+	}
+}
+
+func TestRequestRequiresAffinityVoice(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		want     bool
+	}{
+		{schemas.Elevenlabs, true},
+		{"speech-endpoint", true},
+		{"", true},
+		{schemas.OpenAI, false},
+		{schemas.Gemini, false},
+	} {
+		r := &schemas.BifrostRequest{SpeechRequest: &schemas.BifrostSpeechRequest{
+			Provider: tc.provider,
+			Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("selected-voice")}},
+		}}
+		if got := RequestRequiresAffinity(nil, r); got != tc.want {
+			t.Fatalf("%s voice affinity = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
 }

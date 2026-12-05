@@ -29,6 +29,96 @@ func failProvider(c *Controller, provider schemas.ModelProvider) {
 	}
 }
 
+func TestAdaptiveProviderPredictsActualKeyPolicy(t *testing.T) {
+	for _, mode := range []string{"held", "static failed", "static zero"} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := providerController()
+			keys := append([]schemas.Key(nil), testKeys...)
+			if mode != "held" {
+				cfg := c.Config()
+				cfg.RouteSelectionEnabled = false
+				if err := c.Apply(cfg); err != nil {
+					t.Fatal(err)
+				}
+				keys[0].Weight = 1000
+				if mode == "static zero" {
+					keys[0].Weight = 0
+				}
+			}
+			c.SetCatalog(c.providers, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return keys, nil }, c.supports)
+			for range 3 {
+				observe(c, "p1", "m", "a", responseError(503))
+			}
+			if mode == "held" {
+				observe(c, "p1", "m", "a", responseError(401))
+			}
+			observe(c, "p1", "m", "b", nil)
+			d := c.direction(testContext(), nil, "p1", "m", "")
+			if mode == "static failed" {
+				if d.score > .002 {
+					t.Fatalf("provider hid the key that receives 99.9%% of configured traffic: %v", d.score)
+				}
+			} else if d.score != 1 {
+				t.Fatalf("unselectable key diluted its healthy peer: %v", d.score)
+			}
+		})
+	}
+}
+
+func TestAdaptiveProviderChecksNativeEligibilityOnceOutsideTelemetryLock(t *testing.T) {
+	c, _ := providerController()
+	calls := 0
+	c.SetEligibility(func(schemas.ModelProvider, schemas.Key, schemas.RequestType, string) bool {
+		calls++
+		if !c.mu.TryLock() {
+			t.Fatal("native admission ran under the telemetry lock")
+		}
+		c.mu.Unlock()
+		return true
+	})
+	if d := c.direction(testContext(), nil, "p1", "m", ""); !d.eligible || calls != len(testKeys) {
+		t.Fatalf("native eligibility was repeated or lost: calls=%d, direction=%+v", calls, d)
+	}
+}
+
+func TestAdaptiveIdleHealthyProviderGetsBoundedRecheck(t *testing.T) {
+	c, now := providerController()
+	work := workload{RequestType: schemas.ChatCompletionRequest}
+	for _, key := range testKeys {
+		for _, provider := range []schemas.ModelProvider{"p1", "p2"} {
+			observe(c, provider, "m", key.ID, nil)
+			latency := 10.0
+			if provider == "p2" {
+				latency = 100
+			}
+			c.routes[routeID{provider, "m", key.ID}].observeWorkload(work, latency, *now)
+		}
+	}
+	*now = now.Add(recoveryInterval + time.Second)
+	busy := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
+	defer busy.End()
+	checking := testContext()
+	req := routeRequest("")
+	if err := c.Route(checking, req); err != nil {
+		t.Fatal(err)
+	}
+	if provider, _, _ := req.GetRequestFields(); provider != "p2" {
+		t.Fatalf("ranking starved the slower healthy alternative: %s", provider)
+	}
+	if checking.Value(probeContextKey{}) == nil {
+		t.Fatal("healthy exploration was not bounded by a lease")
+	}
+	for range 10 {
+		req := routeRequest("")
+		if err := c.Route(testContext(), req); err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, _ := req.GetRequestFields(); provider != "p1" {
+			t.Fatalf("healthy exploration repeatedly displaced ordinary ranking: %s", provider)
+		}
+	}
+}
+
 func TestAdaptiveProviderChoosesHealthyAndPreservesNamedTraffic(t *testing.T) {
 	c, _ := providerController()
 	failProvider(c, "p1")
@@ -983,10 +1073,12 @@ func TestAdaptiveProviderRecoveryAbandonedAttemptReleasesAdmission(t *testing.T)
 					a.End()
 				}
 			}
-			requireRecoveryProvider(t, c, testContext(), "p2")
-			*now = now.Add(31 * time.Second)
-			// A fallback on another provider/model may still be running.
-			// It must release the original admission at dispatch, not at End.
+			if name == "cancelled" || name == "no response" {
+				requireRecoveryProvider(t, c, testContext(), "p2")
+				*now = now.Add(31 * time.Second)
+			}
+			// A different dispatch never checked this route. Its reservation is
+			// immediately reusable even while that other attempt is still running.
 			requireRecoveryProvider(t, c, testContext(), "p1")
 			observed := 0
 			for _, row := range c.Status() {

@@ -3304,7 +3304,19 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 
 				messages = append(messages, msg)
 
-			case part.Thought && part.Text != "":
+			case part.ToolCall != nil || part.ToolResponse != nil:
+				// These parts have no lossless neutral tool shape. Keep the original part
+				// beside its signature so routing and native replay see the same history.
+				msg, signed := reasoningFromThoughtSignature(part)
+				if !signed {
+					msg.Type = schemas.Ptr(schemas.ResponsesMessageTypeReasoning)
+					msg.ResponsesReasoning = &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+				}
+				msg.Role = role
+				msg.ProviderNativeParts = nativePartPayload(part)
+				messages = append(messages, msg)
+
+			case part.Thought && (part.Text != "" || len(part.ThoughtSignature) > 0 && !part.hasNonTextData()):
 				// Thought/reasoning text content
 				msg := schemas.ResponsesMessage{
 					Role: role,
@@ -3318,6 +3330,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 						},
 					},
 				}
+				applyGeminiThoughtSignatureToContentBlock(&msg.Content.ContentBlocks[0], part)
 				messages = append(messages, msg)
 
 			case part.Text != "":
@@ -3340,11 +3353,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 					},
 				}
 
-				// add signature to above text content block if present
-				if len(part.ThoughtSignature) > 0 {
-					thoughtSig := base64.StdEncoding.EncodeToString(part.ThoughtSignature)
-					msg.Content.ContentBlocks[len(msg.Content.ContentBlocks)-1].Signature = &thoughtSig
-				}
+				applyGeminiThoughtSignatureToContentBlock(&msg.Content.ContentBlocks[0], part)
 
 				messages = append(messages, msg)
 
@@ -3352,6 +3361,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle inline data (images, audio, files)
 				block := convertGeminiInlineDataToContentBlock(part.InlineData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiThoughtSignatureToContentBlock(block, part)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3367,6 +3377,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle file data (URI-based)
 				block := convertGeminiFileDataToContentBlock(part.FileData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiThoughtSignatureToContentBlock(block, part)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3385,6 +3396,11 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				if !attachGeminiCodeExecutionResult(messages, part.CodeExecutionResult) {
 					messages = append(messages, newGeminiCodeInterpreterCall(nil, part.CodeExecutionResult))
 				}
+
+			case len(part.ThoughtSignature) > 0:
+				msg, _ := reasoningFromThoughtSignature(part)
+				msg.Role = role
+				messages = append(messages, msg)
 			}
 		}
 	}
@@ -5022,7 +5038,7 @@ func isAssistantPrefillMessage(msg *schemas.ResponsesMessage) bool {
 	if msg.Role == nil || *msg.Role != schemas.ResponsesInputMessageRoleAssistant {
 		return false
 	}
-	if msg.ResponsesToolMessage != nil || msg.ResponsesReasoning != nil {
+	if msg.ResponsesToolMessage != nil || msg.ResponsesReasoning != nil || len(msg.ProviderNativeParts) > 0 {
 		return false
 	}
 	if msg.Type != nil && *msg.Type != schemas.ResponsesMessageTypeMessage {
@@ -5067,7 +5083,7 @@ func isUnsignedTrailingReasoning(msg *schemas.ResponsesMessage) bool {
 	if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeReasoning {
 		return false
 	}
-	if msg.ResponsesToolMessage != nil {
+	if msg.ResponsesToolMessage != nil || len(msg.ProviderNativeParts) > 0 {
 		return false
 	}
 	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil && *msg.ResponsesReasoning.EncryptedContent != "" {
@@ -5125,7 +5141,7 @@ func trimVertexOrphanedReasoning(messages []schemas.ResponsesMessage, caps schem
 	end := len(messages)
 	for end > 0 {
 		item := &messages[end-1]
-		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning || item.ResponsesReasoning == nil {
+		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning || item.ResponsesReasoning == nil || len(item.ProviderNativeParts) > 0 {
 			break
 		}
 		end--
@@ -5298,6 +5314,20 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		// item still closes the leading system run.
 		if !isSystemMessage {
 			seenNonSystemMessage = true
+		}
+
+		// Native tool history already contains its signature. Replay that part once,
+		// without turning its reasoning projection into another signature-only part.
+		if parts := nativePartsFromItem(&msg); len(parts) > 0 {
+			if len(pendingFunctionResponseParts) > 0 {
+				flushFunctionResponses()
+			}
+			role := "model"
+			if msg.Role != nil && *msg.Role == schemas.ResponsesInputMessageRoleUser {
+				role = "user"
+			}
+			contents = append(contents, Content{Role: role, Parts: parts})
+			continue
 		}
 
 		// Standalone reasoning messages carry the model's thought blocks. Their
@@ -5725,7 +5755,7 @@ func buildGeminiPartFromContentBlock(block schemas.ResponsesMessageContentBlock,
 		}
 
 	case schemas.ResponsesOutputMessageContentTypeReasoning:
-		if block.Text != nil && *block.Text != "" {
+		if block.Text != nil && (*block.Text != "" || block.Signature != nil && *block.Signature != "") {
 			return &Part{
 				Text:    *block.Text,
 				Thought: true,
