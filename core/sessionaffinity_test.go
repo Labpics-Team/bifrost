@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -4861,5 +4862,223 @@ func TestSessionOriginRawSkippedOutputStillBinds(t *testing.T) {
 	}
 	if bound, _ := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")); bound != "key-a" {
 		t.Fatalf("later native useful output did not establish origin after SkipStream: %q", bound)
+	}
+}
+
+type sessionNestedRequestPlugin struct {
+	sessionOriginPlugin
+	before func(*schemas.BifrostContext, *schemas.BifrostRequest) error
+}
+
+func (p *sessionNestedRequestPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if p.before != nil {
+		return p.before(ctx, req)
+	}
+	return nil
+}
+
+type sessionNestedRequestValue struct{}
+
+func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
+	for _, phase := range []string{"pre_request", "pre_llm"} {
+		for _, innerStream := range []bool{false, true} {
+			for _, outerStream := range []bool{false, true} {
+				for _, stateful := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/inner_stream=%v/outer_stream=%v/stateful=%v", phase, innerStream, outerStream, stateful), func(t *testing.T) {
+						var mu sync.Mutex
+						hits := make(map[string]int)
+						outerStateOnWire := false
+						upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							var body struct {
+								Model    string
+								Stream   bool
+								Messages json.RawMessage
+							}
+							if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+								http.Error(w, "invalid fixture request", http.StatusBadRequest)
+								return
+							}
+							key := r.Header.Get("Authorization")
+							mu.Lock()
+							hits[body.Model+"/"+key]++
+							if body.Model == "scope-outer" {
+								outerStateOnWire = outerStateOnWire || strings.Contains(string(body.Messages), "synthetic-placement")
+							}
+							mu.Unlock()
+							if body.Model == "scope-outer" && key == "Bearer sk-a" {
+								w.Header().Set("Content-Type", "application/json")
+								w.WriteHeader(http.StatusTooManyRequests)
+								_, _ = w.Write([]byte("{\"error\":{\"message\":\"synthetic rate limit\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}"))
+								return
+							}
+							if body.Stream {
+								w.Header().Set("Content-Type", "text/event-stream")
+								_, _ = w.Write([]byte("data: {\"id\":\"scope\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"scope\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = w.Write([]byte("{\"id\":\"scope\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"scope-inner\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"))
+						}))
+						defer upstream.Close()
+
+						account := NewMockAccount()
+						account.AddProviderWithBaseURL(schemas.OpenAI, 4, 16, upstream.URL)
+						account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+						account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+						account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = time.Millisecond
+						account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 0)})
+						plugin := &sessionNestedRequestPlugin{}
+						client, initErr := Init(context.Background(), schemas.BifrostConfig{
+							Account: account, KVStore: newMockKVStore(), LLMPlugins: []schemas.LLMPlugin{plugin},
+							Logger: NewDefaultLogger(schemas.LogLevelError),
+						})
+						if initErr != nil {
+							t.Fatal(initErr)
+						}
+						defer client.Shutdown()
+						ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+						defer ctx.Cancel()
+						ctx.SetValue(schemas.BifrostContextKeySessionID, "nested-request-scope")
+						ctx.SetValue(sessionNestedRequestValue{}, "outer")
+						innerContexts := make(chan *schemas.BifrostContext, 1)
+						type observation struct {
+							before, after bool
+							outer, inner  *schemas.BifrostContext
+							err           error
+						}
+						observed := make(chan observation, 1)
+						var once sync.Once
+						var hookErr error
+						invoke := func(hookCtx *schemas.BifrostContext, request *schemas.BifrostRequest) error {
+							_, model, _ := request.GetRequestFields()
+							if model == "scope-inner" {
+								hookCtx.SetValue(sessionNestedRequestValue{}, "inner")
+								innerContexts <- hookCtx.Root()
+								if hookCtx.RequestRequiresAffinity() {
+									return fmt.Errorf("portable inner request inherited the outer placement requirement")
+								}
+								return nil
+							}
+							if model != "scope-outer" {
+								return nil
+							}
+							once.Do(func() {
+								record := observation{before: hookCtx.RequestRequiresAffinity(), outer: hookCtx.Root()}
+								inner := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "scope-inner",
+									Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("inner portable")}}},
+								}
+								if innerStream {
+									stream, err := client.ChatCompletionStreamRequest(hookCtx, inner)
+									if err != nil {
+										hookErr = fmt.Errorf("inner stream: %s", err.GetErrorString())
+									} else if content, errs := drainChatStream(stream); content != "ok" || len(errs) != 0 {
+										hookErr = fmt.Errorf("inner stream content=%q errors=%v", content, errs)
+									}
+								} else {
+									response, err := client.ChatCompletionRequest(hookCtx, inner)
+									if err != nil || response == nil || len(response.Choices) == 0 {
+										hookErr = fmt.Errorf("inner unary response=%v error=%v", response, err)
+									}
+								}
+								select {
+								case record.inner = <-innerContexts:
+								default:
+									hookErr = fmt.Errorf("inner request did not reach its native hook")
+								}
+								record.after, record.err = hookCtx.RequestRequiresAffinity(), hookErr
+								observed <- record
+								// The original signed state is removed deliberately. The outer request must
+								// retain its original requirement, while the inner request remains portable.
+								request.ChatRequest.Input = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser,
+									Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("outer now portable")}}}
+							})
+							return hookErr
+						}
+						if phase == "pre_request" {
+							plugin.before = invoke
+						} else {
+							plugin.pre = func(hookCtx *schemas.BifrostContext, request *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+								return request, nil, invoke(hookCtx, request)
+							}
+						}
+
+						request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "scope-outer",
+							Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("outer portable")}}},
+						}
+						if stateful {
+							request.Input = append([]schemas.ChatMessage{{
+								Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("prior")},
+								ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{{Signature: schemas.Ptr("synthetic-placement")}}},
+							}}, request.Input...)
+						}
+						var bifrostErr *schemas.BifrostError
+						if outerStream {
+							var stream chan *schemas.BifrostStreamChunk
+							stream, bifrostErr = client.ChatCompletionStreamRequest(ctx, request)
+							if bifrostErr == nil {
+								if content, errs := drainChatStream(stream); content != "ok" || len(errs) != 0 {
+									t.Errorf("outer stream fixture content=%q errors=%v", content, errs)
+								}
+							}
+						} else {
+							_, bifrostErr = client.ChatCompletionRequest(ctx, request)
+						}
+						var record observation
+						select {
+						case record = <-observed:
+						default:
+							t.Fatal("outer hook did not run its nested request")
+						}
+						if record.err != nil {
+							t.Fatalf("nested fixture failed: %v", record.err)
+						}
+						if record.before != stateful || record.after != stateful {
+							t.Errorf("outer placement requirement before/after inner request=%v/%v, want %v/%v", record.before, record.after, stateful, stateful)
+						}
+						if record.outer != ctx || ctx.Err() != nil {
+							t.Errorf("ordinary explicit caller context changed or was cancelled: same=%v err=%v", record.outer == ctx, ctx.Err())
+						}
+						if record.inner == record.outer {
+							t.Error("nested request reused the outer mutable context")
+						}
+						if record.inner == nil || record.inner.Err() != context.Canceled {
+							t.Error("completed nested request did not release its own context")
+						}
+						if got := ctx.Value(sessionNestedRequestValue{}); got != "outer" {
+							t.Errorf("nested request changed outer mutable value: %v", got)
+						}
+						parentDeadline, parentHasDeadline := ctx.Deadline()
+						if record.inner != nil {
+							childDeadline, childHasDeadline := record.inner.Deadline()
+							if !parentHasDeadline || !childHasDeadline || !childDeadline.Equal(parentDeadline) {
+								t.Errorf("nested request changed the inherited deadline: parent=%v child=%v", parentDeadline, childDeadline)
+							}
+						}
+						if stateful {
+							if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusTooManyRequests {
+								t.Errorf("original stateful request escaped its native failure: %v", bifrostErr)
+							}
+						} else if bifrostErr != nil {
+							t.Errorf("portable outer request lost its healthy retry: %s", bifrostErr.GetErrorString())
+						}
+						mu.Lock()
+						defer mu.Unlock()
+						if hits["scope-inner/Bearer sk-a"] != 1 || hits["scope-inner/Bearer sk-b"] != 0 {
+							t.Errorf("nested portable native attempts: %v", hits)
+						}
+						if hits["scope-outer/Bearer sk-a"] < 1 || outerStateOnWire {
+							t.Errorf("outer fixture did not reach A with rewritten portable input: hits=%v state_on_wire=%v", hits, outerStateOnWire)
+						}
+						wantB := 1
+						if stateful {
+							wantB = 0
+						}
+						if hits["scope-outer/Bearer sk-b"] != wantB {
+							t.Errorf("outer retry used B %d times, want %d; native attempts=%v", hits["scope-outer/Bearer sk-b"], wantB, hits)
+						}
+					})
+				}
+			}
+		}
 	}
 }

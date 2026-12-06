@@ -104,6 +104,8 @@ For these requests, a rate limit, rejected credential, model refusal or server e
 
 Core records the placement requirement before routing hooks run and checks requests again after routing and per-attempt hooks. Adaptive route selection, session affinity and retries read the same requirement. A later hook can add stored state; removing it does not make the original request portable.
 
+A Go SDK request started with a plugin's supplied context gets its own request scope. It inherits the parent's cancellation, deadline and input values, while context value writes and its affinity reset stay inside the nested request. Completing its unary response or stream releases that scope without cancelling the outer request. Ordinary explicit transport contexts retain their existing shared-value behavior.
+
 A provider's existing compatibility repair may retry a rejected reasoning token on the same key. The request keeps its original placement requirement even when that repair removes an unverifiable token; the repair does not authorize a later fallback to another origin.
 
 Native HTTP integrations classify provider state from the parsed native request before normalization. That classification travels independently of the typed projection: a signature, native replay item or scoped resource can still require placement even when the projection cannot represent it. The original classification and state found in the typed request remain independent constraints. A raw-only SDK request with `UseRawRequestBody` and no native classification is treated as opaque; large payload passthrough is treated the same way. Core does not parse the raw body a second time to make a routing decision.

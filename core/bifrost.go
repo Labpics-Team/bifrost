@@ -6130,25 +6130,29 @@ func populateLatencyExtraFields(ctx *schemas.BifrostContext, resp *schemas.Bifro
 	}
 }
 
-// scopeRequestContext isolates mutable request state for callers that omitted
-// a context, including public methods that already substituted bifrost.ctx.
+// scopeRequestContext isolates requests that omitted a context or were started
+// from a plugin scope. Plugin scopes delegate mutable values to the outer request;
+// a nested SDK request must own its values while inheriting cancellation and deadlines.
+// Ordinary explicit caller contexts keep their existing shared-value contract.
 // The caller releases an owned context after the whole operation completes.
 func (bifrost *Bifrost) scopeRequestContext(ctx *schemas.BifrostContext) (*schemas.BifrostContext, bool) {
-	if ctx != nil && ctx != bifrost.ctx {
+	if ctx != nil && ctx != bifrost.ctx && ctx.Root() == ctx {
 		return ctx, false
 	}
-	return schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline), true
+	if ctx == nil {
+		ctx = bifrost.ctx
+	}
+	return schemas.NewBifrostContext(ctx, schemas.NoDeadline), true
 }
 
-// finishOwnedRequestStream releases a nil-context request after its final
+// finishOwnedRequestStream releases an internally owned request after its final
 // stream closes. Provider-attempt completion is earlier: a fallback may follow.
-// Explicit caller contexts use the original stream without this forwarding.
+// Ordinary explicit caller contexts use the original stream without this forwarding.
 func finishOwnedRequestStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk) chan *schemas.BifrostStreamChunk {
 	if source == nil {
 		ctx.Cancel()
 		return nil
 	}
-	// An owned request has no caller-supplied context to expose cancellation.
 	// Keep room to publish its terminal error even for an unbuffered source.
 	output := make(chan *schemas.BifrostStreamChunk, max(1, cap(source)))
 	go func() {
