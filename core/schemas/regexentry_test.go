@@ -88,8 +88,36 @@ func TestValidateRegexEntries(t *testing.T) {
 	if err := (WhiteList{"*", "regex:^gpt.*"}).Validate(); err == nil {
 		t.Fatal("the bare wildcard still cannot be mixed with other entries")
 	}
-	if err := (WhiteList{"regex:^gpt.*", "regex:^GPT.*"}).Validate(); err == nil {
-		t.Fatal("duplicate regex entries are still duplicates")
+	if err := (WhiteList{"regex:^gpt.*", "regex:^gpt.*"}).Validate(); err == nil {
+		t.Fatal("identical regex entries are duplicates")
+	}
+}
+
+func TestModelListEntryIdentity(t *testing.T) {
+	upper := "regex:(?-i:Foo)"
+	lower := "regex:(?-i:foo)"
+	if !MatchEntry(upper, "Foo") || MatchEntry(upper, "foo") || MatchEntry(lower, "Foo") || !MatchEntry(lower, "foo") {
+		t.Fatal("scoped regex case flags must distinguish Foo and foo")
+	}
+	for _, tc := range []struct {
+		name    string
+		entries []string
+		valid   bool
+	}{
+		{"distinct regex patterns", []string{upper, lower}, true},
+		{"same regex pattern", []string{upper, upper}, false},
+		{"default case fold does not determine regex identity", []string{"regex:^gpt.*", "regex:^GPT.*"}, true},
+		{"literal Unicode case fold", []string{"model-Σ", "model-ς"}, false},
+		{"literal and regex use separate identities", []string{"REGEX:foo", "regex:foo"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := WhiteList(tc.entries).Validate(); (err == nil) != tc.valid {
+				t.Errorf("allowlist validity = %t, want %t (error: %v)", err == nil, tc.valid, err)
+			}
+			if err := BlackList(tc.entries).Validate(); (err == nil) != tc.valid {
+				t.Errorf("blocklist validity = %t, want %t (error: %v)", err == nil, tc.valid, err)
+			}
+		})
 	}
 }
 

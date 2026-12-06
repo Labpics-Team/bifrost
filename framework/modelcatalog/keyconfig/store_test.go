@@ -777,6 +777,18 @@ func TestRegexEntries_AggregateKeepsExactNamesNextToRegex(t *testing.T) {
 	}
 }
 
+func TestRegexEntries_CatalogPreservesDistinctPatternText(t *testing.T) {
+	s, _ := newStoreFromFixture(map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{
+			ID: "key-1", Models: schemas.WhiteList{"regex:(?-i:A)", "regex:(?-i:a)"},
+			BlacklistedModels: schemas.BlackList{"regex:regex:.*"},
+		}},
+	})
+	if !s.IsAllowed(schemas.OpenAI, "A") || !s.IsAllowed(schemas.OpenAI, "a") {
+		t.Fatal("catalog must apply patterns to model names and keep distinct pattern entries")
+	}
+}
+
 func TestResolveAliasPatternFallback(t *testing.T) {
 	s, _ := newStoreFromFixture(map[schemas.ModelProvider][]schemas.Key{
 		schemas.Bedrock: {

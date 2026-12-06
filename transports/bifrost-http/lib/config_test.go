@@ -865,6 +865,10 @@ func (m *MockConfigStore) UpdateProvider(ctx context.Context, provider schemas.M
 	return nil
 }
 
+func (m *MockConfigStore) UpdateProviderSettings(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	return m.UpdateProvider(ctx, provider, config)
+}
+
 func (m *MockConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	delete(m.providers, provider)
 	return nil
@@ -878,7 +882,7 @@ func (m *MockConfigStore) GetProviderKeys(ctx context.Context, provider schemas.
 	return append([]schemas.Key(nil), config.Keys...), nil
 }
 
-func (m *MockConfigStore) GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, _ ...*gorm.DB) (*schemas.Key, error) {
+func (m *MockConfigStore) GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (*schemas.Key, error) {
 	config, ok := m.providers[provider]
 	if !ok {
 		return nil, configstore.ErrNotFound
@@ -890,6 +894,18 @@ func (m *MockConfigStore) GetProviderKey(ctx context.Context, provider schemas.M
 		}
 	}
 	return nil, configstore.ErrNotFound
+}
+
+func (m *MockConfigStore) LockProviderKeyMutation(context.Context, schemas.ModelProvider, bool, *gorm.DB) error {
+	return nil
+}
+
+func (m *MockConfigStore) GetProviderKeyInTransaction(ctx context.Context, provider schemas.ModelProvider, keyID string, _ *gorm.DB) (*schemas.Key, error) {
+	return m.GetProviderKey(ctx, provider, keyID)
+}
+
+func (m *MockConfigStore) GetProviderKeysInTransaction(ctx context.Context, provider schemas.ModelProvider, _ *gorm.DB) ([]schemas.Key, error) {
+	return m.GetProviderKeys(ctx, provider)
 }
 
 func (m *MockConfigStore) CreateProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, tx ...*gorm.DB) error {

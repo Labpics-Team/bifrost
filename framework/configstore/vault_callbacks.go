@@ -5,6 +5,7 @@ import (
 	"reflect"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"gorm.io/gorm"
 )
 
@@ -58,6 +59,9 @@ func vaultRemoveCallback(tx *gorm.DB) {
 		return
 	}
 	forEachModel(tx, func(model interface{}, keyer schemas.VaultPathKeyer) {
+		if _, ok := model.(*tables.TableKey); ok && providerKeyVaultScope(tx.Statement.Context) != nil {
+			return // provider-key CRUD defers vault cleanup to the SQL transaction boundary
+		}
 		tableName := tx.Statement.Table
 		base := schemas.VaultBasePath(tableName, keyer.VaultPathKey())
 		errs := schemas.RemoveOwnedVaultSecretVars(tx.Statement.Context, base, model)

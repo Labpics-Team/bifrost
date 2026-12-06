@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { maskedImportValue, parseProviderKeyImport } from "./providerKeyImport";
+import { MAX_PROVIDER_KEY_BATCH_SIZE, MAX_PROVIDER_KEY_IMPORT_BYTES, maskedImportValue, parseProviderKeyImport } from "./providerKeyImport";
 
 const defaults = { weight: 1, models: ["*"], enabled: true };
 
@@ -21,6 +21,18 @@ describe("provider key import", () => {
 		expect(parseProviderKeyImport(JSON.stringify({ defaults: { enabled: false }, keys: [config] }), "json", defaults)).toEqual([
 			{ ...defaults, ...config, enabled: false },
 		]);
+	});
+	it("accepts the batch limit and rejects one extra row", () => {
+		const entries = Array.from({ length: MAX_PROVIDER_KEY_BATCH_SIZE }, (_, i) => `synthetic-${i}`);
+		expect(parseProviderKeyImport(entries.join("\r"), "text", defaults)).toHaveLength(MAX_PROVIDER_KEY_BATCH_SIZE);
+		expect(() => parseProviderKeyImport(entries.join("\n") + "\nextra", "text", defaults)).toThrow("count");
+	});
+	it("enforces the import limit in UTF-8 bytes", () => {
+		expect(() => parseProviderKeyImport("é".repeat(MAX_PROVIDER_KEY_IMPORT_BYTES / 2 + 1), "text", defaults)).toThrow("size");
+	});
+	it("keeps the difference between an empty allowlist and the default wildcard", () => {
+		const input = JSON.stringify([{ value: "first", models: [] }, { value: "second" }]);
+		expect(parseProviderKeyImport(input, "json", defaults).map((key) => key.models)).toEqual([[], ["*"]]);
 	});
 	it("rejects duplicate, invalid or identity-bearing rows", () => {
 		expect(() => parseProviderKeyImport("same\nsame", "text", defaults)).toThrow();

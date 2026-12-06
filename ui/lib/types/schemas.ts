@@ -958,6 +958,25 @@ export const databricksKeyConfigSchema = z
 // Request-side values of Go's schemas.BifrostServiceTier.
 export const serviceTierSchema = z.enum(["auto", "default", "flex", "priority", "fast", "ultrafast"]);
 
+const providerKeyBatchWeightSchema = z.number().min(0, msg("validation.weightMustBeEqualToOrGreaterThan0"));
+const modelListEditSchema = z.object({ operation: z.enum(["replace", "add", "remove"]), values: z.array(z.string()) });
+
+export const providerKeyBatchPatchSchema = z.object({
+	weight: providerKeyBatchWeightSchema.optional(),
+	enabled: z.boolean().optional(),
+	use_for_batch_api: z.boolean().optional(),
+	models: modelListEditSchema.optional(),
+	blacklisted_models: modelListEditSchema.optional(),
+	service_tier: serviceTierSchema.nullable().optional(),
+});
+
+export const providerKeyImportDefaultsSchema = z.object({
+	weight: providerKeyBatchWeightSchema,
+	enabled: z.boolean(),
+	models: z.array(z.string()),
+	blacklisted_models: z.array(z.string()),
+});
+
 export const modelFamilySchema = z.enum([
 	"anthropic",
 	"openai",

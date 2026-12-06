@@ -2005,6 +2005,25 @@ func TestExecuteRequestWithRetries_KeyRotation(t *testing.T) {
 	})
 }
 
+func BenchmarkConfiguredProviderLookup(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 2, 16)
+	client, err := Init(b.Context(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(client.Shutdown)
+	b.ReportAllocs()
+	for b.Loop() {
+		if client.getProviderByKey(schemas.OpenAI) == nil {
+			b.Fatal("configured provider missing")
+		}
+		if _, err := client.getProviderQueue(schemas.OpenAI); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Test UpdateProvider functionality
 func TestUpdateProvider(t *testing.T) {
 	t.Run("SuccessfulUpdate", func(t *testing.T) {

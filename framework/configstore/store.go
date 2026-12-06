@@ -276,6 +276,14 @@ type PricingOverridesQueryParams struct {
 	ProviderKeyID *string
 }
 
+// ProviderKeyTransactionStore provides the locked reads used by provider key
+// management. Other ConfigStore consumers use its ordinary key reads.
+type ProviderKeyTransactionStore interface {
+	LockProviderKeyMutation(ctx context.Context, provider schemas.ModelProvider, deleting bool, tx *gorm.DB) error
+	GetProviderKeysInTransaction(ctx context.Context, provider schemas.ModelProvider, tx *gorm.DB) ([]schemas.Key, error)
+	GetProviderKeyInTransaction(ctx context.Context, provider schemas.ModelProvider, keyID string, tx *gorm.DB) (*schemas.Key, error)
+}
+
 // ConfigStore is the interface for the config store.
 type ConfigStore interface {
 	// Health check
@@ -310,7 +318,7 @@ type ConfigStore interface {
 	GetProvidersConfig(ctx context.Context) (map[schemas.ModelProvider]ProviderConfig, error)
 	GetProviderConfig(ctx context.Context, provider schemas.ModelProvider) (*ProviderConfig, error)
 	GetProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error)
-	GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) (*schemas.Key, error)
+	GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (*schemas.Key, error)
 	CreateProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, tx ...*gorm.DB) error
 	UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key, tx ...*gorm.DB) error
 	DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error

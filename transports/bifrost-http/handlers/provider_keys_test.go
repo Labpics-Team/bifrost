@@ -2185,6 +2185,11 @@ func TestProviderKeyBatchManagement(t *testing.T) {
 	}
 	call(h.createProviderKey, "POST", body, 409)
 	read(100)
+	t.Setenv("BIFROST_BULK_DUPLICATE_TEST", "synthetic-key-000-canary-1234567890")
+	call(h.createProviderKey, "POST", map[string]any{"keys": []map[string]any{
+		{"value": "env.BIFROST_BULK_DUPLICATE_TEST", "weight": 1, "models": []string{"*"}},
+	}}, 409)
+	read(100)
 	call(h.createProviderKey, "POST", map[string]any{"keys": []map[string]any{
 		{"value": "synthetic-new-canary", "weight": 1},
 		{"value": "synthetic-invalid-canary", "weight": -1},

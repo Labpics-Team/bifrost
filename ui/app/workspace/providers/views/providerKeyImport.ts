@@ -2,6 +2,8 @@
 // configuration and commits the entire import, or none of it.
 type KeyInput = Record<string, unknown>;
 export type ImportFormat = "text" | "csv" | "json";
+export const MAX_PROVIDER_KEY_BATCH_SIZE = 1000;
+export const MAX_PROVIDER_KEY_IMPORT_BYTES = 2 * 1024 * 1024;
 
 function isObject(value: unknown): value is KeyInput {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -104,14 +106,15 @@ function readCsv(text: string): KeyInput[] {
 }
 
 export function parseProviderKeyImport(text: string, format: ImportFormat, defaults: KeyInput): KeyInput[] {
-	if (new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw new Error("size");
+	if (text.length > MAX_PROVIDER_KEY_IMPORT_BYTES || new TextEncoder().encode(text).length > MAX_PROVIDER_KEY_IMPORT_BYTES)
+		throw new Error("size");
 	const source = text.replace(/^\uFEFF/, "").trim();
 	if (!source) return [];
 	let entries: unknown[],
 		fileDefaults: KeyInput = {};
 	if (format === "text")
 		entries = source
-			.split(/\r?\n/)
+			.split(/\r\n|\n|\r/)
 			.map((value) => value.trim())
 			.filter(Boolean);
 	else if (format === "csv") entries = readCsv(source);
@@ -124,7 +127,7 @@ export function parseProviderKeyImport(text: string, format: ImportFormat, defau
 			fileDefaults = isObject(data.defaults) ? data.defaults : {};
 		} else throw new Error("json");
 	}
-	if (!entries.length || entries.length > 1000) throw new Error("count");
+	if (!entries.length || entries.length > MAX_PROVIDER_KEY_BATCH_SIZE) throw new Error("count");
 	const result = entries.map((entry) => {
 		if (typeof entry !== "string" && !isObject(entry)) throw new Error("entry");
 		const row = { ...defaults, ...fileDefaults, ...(typeof entry === "string" ? { value: entry.trim() } : entry) };

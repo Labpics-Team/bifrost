@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
@@ -110,6 +109,10 @@ func sendProviderKeyBatchError(ctx *fasthttp.RequestCtx, err error) {
 		SendError(ctx, fasthttp.StatusConflict, "A duplicate key configuration exists; no keys imported")
 	case errors.Is(err, lib.ErrAlreadyExists):
 		SendError(ctx, fasthttp.StatusConflict, "A key ID or name already exists")
+	case errors.Is(err, configstore.ErrProviderKeyVaultReference):
+		SendError(ctx, fasthttp.StatusBadRequest, "Use an external vault reference or enter a new key value")
+	case errors.Is(err, configstore.ErrProviderKeyCommitUncertain):
+		SendError(ctx, fasthttp.StatusInternalServerError, "Could not confirm the provider key transaction")
 	default:
 		// Store errors may contain credential material. Keep it out of batch
 		// responses and logs; the client re-reads the authoritative key list.
@@ -118,48 +121,44 @@ func sendProviderKeyBatchError(ctx *fasthttp.RequestCtx, err error) {
 }
 
 func (h *ProviderHandler) finishProviderKeyBatch(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) {
-	if err := h.inMemoryStore.ApplyProviderKeyChanges(ctx, provider, changes); err != nil {
-		sendProviderKeyBatchError(ctx, err)
-		return
-	}
-	if len(changes) > 0 {
-		if err := h.modelsManager.OnKeysChanged(ctx, provider, changes); err != nil {
-			logger.Warn("Catalog refresh failed for provider %s after key batch", provider)
-		}
-		h.rearmComplexitySemanticClassifier(provider)
-	}
-	keys, err := h.inMemoryStore.GetProviderKeysRedacted(provider)
+	mutation, err := h.inMemoryStore.ApplyProviderKeyChanges(ctx, provider, changes)
 	if err != nil {
 		sendProviderKeyBatchError(ctx, err)
 		return
 	}
-	// Record the same redacted entity-level events as the individual routes.
-	afterByID := make(map[string]schemas.Key, len(keys))
-	for _, key := range keys {
-		afterByID[key.ID] = key
+	h.finishProviderKeyMutation(ctx, provider, mutation.Changes)
+	snapshot := configstore.ProviderConfig{Keys: mutation.Keys}
+	keys := snapshot.Redacted().Keys
+	SendJSON(ctx, ListProviderKeysResponse{Keys: keys, Total: len(keys)})
+}
+
+func redactProviderKey(key *schemas.Key) *schemas.Key {
+	if key == nil {
+		return nil
+	}
+	snapshot := configstore.ProviderConfig{Keys: []schemas.Key{*key}}
+	return &snapshot.Redacted().Keys[0]
+}
+
+func (h *ProviderHandler) finishProviderKeyMutation(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) {
+	if len(changes) == 0 {
+		return
 	}
 	for _, change := range changes {
-		var before, after *schemas.Key
-		if change.Before != nil {
-			snapshot := configstore.ProviderConfig{Keys: []schemas.Key{*change.Before}}
-			redacted := snapshot.Redacted()
-			before = &redacted.Keys[0]
-		}
-		if change.After != nil {
-			if key, ok := afterByID[change.After.ID]; ok {
-				after = &key
-			}
-		}
+		before, after := redactProviderKey(change.Before), redactProviderKey(change.After)
 		switch {
 		case before == nil && after != nil:
 			lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", after.ID, after.Name, nil, after)
-		case before != nil && change.After == nil:
+		case before != nil && after == nil:
 			lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", before.ID, before.Name, before, nil)
 		case before != nil && after != nil:
 			lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", after.ID, after.Name, before, after)
 		}
 	}
-	SendJSON(ctx, ListProviderKeysResponse{Keys: keys, Total: len(keys)})
+	if err := h.modelsManager.OnKeysChanged(ctx, provider, changes); err != nil {
+		logger.Warn("Model refresh failed for provider %s after key changes", provider)
+	}
+	h.rearmComplexitySemanticClassifier(provider)
 }
 
 func (h *ProviderHandler) createProviderKeyBatch(ctx *fasthttp.RequestCtx) {
@@ -221,6 +220,7 @@ func editProviderKeyModels(current []string, edit *providerKeyModelListEdit) ([]
 	}
 	isWildcard := len(current) == 1 && current[0] == "*"
 	containsWildcard := len(edit.Values) == 1 && edit.Values[0] == "*"
+	identities := make(map[string]struct{}, len(current)+len(edit.Values))
 	switch edit.Operation {
 	case "add":
 		if isWildcard {
@@ -230,9 +230,14 @@ func editProviderKeyModels(current []string, edit *providerKeyModelListEdit) ([]
 			return []string{"*"}, nil
 		}
 		result := slices.Clone(current)
+		for _, value := range current {
+			identities[schemas.ListEntryIdentity(value)] = struct{}{}
+		}
 		for _, value := range edit.Values {
-			if !slices.ContainsFunc(result, func(old string) bool { return strings.EqualFold(old, value) }) {
+			identity := schemas.ListEntryIdentity(value)
+			if _, exists := identities[identity]; !exists {
 				result = append(result, value)
+				identities[identity] = struct{}{}
 			}
 		}
 		return result, nil
@@ -240,9 +245,12 @@ func editProviderKeyModels(current []string, edit *providerKeyModelListEdit) ([]
 		if isWildcard && !containsWildcard && len(edit.Values) > 0 {
 			return nil, errors.New("cannot remove individual entries from a wildcard; replace the list instead")
 		}
+		for _, value := range edit.Values {
+			identities[schemas.ListEntryIdentity(value)] = struct{}{}
+		}
 		result := make([]string, 0, len(current))
 		for _, value := range current {
-			if !slices.ContainsFunc(edit.Values, func(remove string) bool { return strings.EqualFold(value, remove) }) {
+			if _, exists := identities[schemas.ListEntryIdentity(value)]; !exists {
 				result = append(result, value)
 			}
 		}
@@ -285,9 +293,9 @@ func (p providerKeyBatchPatch) apply(key schemas.Key) (schemas.Key, error) {
 func (h *ProviderHandler) updateProviderKeyBatch(ctx *fasthttp.RequestCtx) {
 	var request struct {
 		providerKeySelection
-		Patch providerKeyBatchPatch `json:"patch"`
+		Patch *providerKeyBatchPatch `json:"patch"`
 	}
-	if decodeProviderKeyBatch(ctx.PostBody(), &request) != nil {
+	if decodeProviderKeyBatch(ctx.PostBody(), &request) != nil || request.Patch == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid key selection or patch")
 		return
 	}
@@ -320,9 +328,7 @@ func (h *ProviderHandler) updateProviderKeyBatch(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Selected key %d failed provider validation", i+1))
 			return
 		}
-		if !providerKeyEqual(before, after) {
-			changes = append(changes, lib.ProviderKeyChange{Before: &before, After: &after})
-		}
+		changes = append(changes, lib.ProviderKeyChange{Before: &before, After: &after, CheckOnly: providerKeyEqual(before, after)})
 	}
 	h.finishProviderKeyBatch(ctx, provider, changes)
 }

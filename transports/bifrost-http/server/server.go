@@ -1239,7 +1239,6 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 			}
 		}()
 	}
-	s.syncIgnoreProviderCost(provider)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -1274,66 +1273,12 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		}
 	}
 
-	// In-memory store holds the latest schemas.Key slice after the most recent
-	// CRUD write — read from there to avoid re-fetching + re-converting from DB.
-	inMemoryKeys, err := s.Config.GetProviderKeysRaw(provider)
+	inMemoryKeys, err := s.Config.RefreshProviderCatalog(provider)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read provider keys for %s: %w", provider, err)
+		return nil, err
 	}
-	isKeylessProvider := providerInfo.CustomProviderConfig != nil && providerInfo.CustomProviderConfig.IsKeyLess
-	hasNoKeys := len(inMemoryKeys) == 0 && !isKeylessProvider
-
-	// Refresh keyconfig from the current key list, then reconcile the live
-	// entries against it before refetching per-key.
-	setKeyConfig(s.Config.ModelCatalog, provider, inMemoryKeys, isKeylessProvider)
-	if hasNoKeys {
-		// Nothing left to route through, and nothing will ever refresh these
-		// entries, so no cached response is still meaningful.
-		s.Config.ModelCatalog.InvalidateLiveProvider(provider)
-		logger.Warn("model discovery skipped for provider %s: no keys configured", provider)
-	} else {
-		// Prune only the keys that are gone or disabled and leave the
-		// survivors' entries in place for the refetch below to overwrite.
-		// FetchAndStoreLiveForKey writes nothing when the upstream call fails,
-		// so wiping the provider up front turned any transient list-models
-		// failure (5xx, rate limit, timeout, a restarting gateway) into an
-		// empty catalog for a provider that was perfectly healthy a moment
-		// earlier, with no background refresher to heal it.
-		//
-		// The trade is deliberate: entries survive a failed refetch even when
-		// this reload changed base_url or the custom provider config, so they
-		// can briefly describe the previous upstream. That is strictly the
-		// smaller blast radius, since an emptied catalog makes every model
-		// unroutable rather than just the ones that moved.
-		keep := make(map[string]struct{}, len(inMemoryKeys)+1)
-		if isKeylessProvider {
-			// Keyless providers cache only under the empty-string sentinel,
-			// which is also what the OnKey* helpers write under. Entries under
-			// a residual key's ID are never refetched, so they are pruned.
-			keep[""] = struct{}{}
-		} else {
-			for _, key := range inMemoryKeys {
-				// Mirror RefreshLiveModelsForProvider's skip rule: a disabled key
-				// is never refetched, so retaining its entries would serve models
-				// for a key core rejects at routing time.
-				if keyEnabled(key) {
-					keep[key.ID] = struct{}{}
-				}
-			}
-		}
-		s.Config.ModelCatalog.RetainLiveKeys(provider, keep)
-		s.RefreshLiveModelsForProvider(ctx, provider, inMemoryKeys)
-	}
+	s.RefreshLiveModelsForProvider(ctx, provider, inMemoryKeys)
 	return updatedProvider, nil
-}
-
-// syncIgnoreProviderCost pushes the provider's ignore_provider_cost setting into the model catalog.
-func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvider) {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return
-	}
-	pc, err := s.Config.GetProviderConfigRaw(provider)
-	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, err == nil && pc != nil && pc.IgnoreProviderCost)
 }
 
 // RemoveProvider removes a provider from the in-memory store
@@ -1345,15 +1290,8 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 			}
 		}()
 	}
-	err := s.Client.RemoveProvider(provider)
-	if err != nil && !strings.Contains(err.Error(), "not found") {
-		logger.Error("failed to remove provider from client: %v", err)
+	if err := s.Config.RemoveProvider(ctx, provider); err != nil && !errors.Is(err, lib.ErrNotFound) {
 		return err
-	}
-	err = s.Config.RemoveProvider(ctx, provider)
-	if err != nil && !errors.Is(err, lib.ErrNotFound) {
-		logger.Error("failed to remove provider from config: %v. Client and config may be out of sync, please restart bifrost", err)
-		return fmt.Errorf("failed to remove provider from config: %w. Client and config may be out of sync, please restart bifrost", err)
 	}
 	governancePlugin, err := s.getGovernancePlugin()
 	if err != nil {
@@ -1363,19 +1301,20 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	s.Config.ModelCatalog.InvalidateLiveProvider(provider)
-	s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
-	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
-
 	return nil
 }
 
-// OnKeyAdded refreshes the key configuration and discovers just the added key.
+// OnKeyAdded refreshes model discovery for the added key.
 func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
 	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{After: &key}})
 }
 
 func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
+	if s.Config != nil && s.Config.ModelCatalog != nil {
+		if err := s.Config.InvalidateProviderKeyDiscovery(provider, key.ID); err != nil {
+			return err
+		}
+	}
 	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{Before: &key, After: &key}})
 }
 
@@ -1383,8 +1322,8 @@ func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.M
 	return s.OnKeysChanged(ctx, provider, []lib.ProviderKeyChange{{Before: &schemas.Key{ID: keyID}}})
 }
 
-// OnKeysChanged publishes one catalog snapshot and discovers only affected,
-// enabled keys. Deletions and updates invalidate their old live entries.
+// OnKeysChanged refreshes discovery after the key snapshot has been published
+// with the committed configuration. Keep remote calls outside the write lock.
 func (s *BifrostHTTPServer) OnKeysChanged(ctx context.Context, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) error {
 	if s.Config != nil && s.Config.AdaptiveRouter != nil {
 		defer func() {
@@ -1400,29 +1339,10 @@ func (s *BifrostHTTPServer) OnKeysChanged(ctx context.Context, provider schemas.
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("model catalog not found")
 	}
-	keys, err := s.Config.GetProviderKeysRaw(provider)
-	if err != nil {
-		return err
-	}
-	keyless := isKeylessProvider(provider, s.Config)
-	setKeyConfig(s.Config.ModelCatalog, provider, keys, keyless)
-	affected := make(map[string]struct{}, len(changes))
+	selected := make([]schemas.Key, 0, len(changes))
 	for _, change := range changes {
-		if change.Before != nil {
-			id := change.Before.ID
-			if keyless && change.After != nil {
-				id = ""
-			}
-			s.Config.ModelCatalog.InvalidateLive(provider, id)
-		}
-		if change.After != nil {
-			affected[change.After.ID] = struct{}{}
-		}
-	}
-	selected := make([]schemas.Key, 0, len(affected))
-	for _, key := range keys {
-		if _, ok := affected[key.ID]; ok && keyEnabled(key) {
-			selected = append(selected, key)
+		if change.After != nil && keyEnabled(*change.After) {
+			selected = append(selected, *change.After)
 		}
 	}
 	if len(selected) > 0 {
@@ -1453,18 +1373,6 @@ func isKeylessProvider(provider schemas.ModelProvider, cfg *lib.Config) bool {
 		return false
 	}
 	return pc.CustomProviderConfig.IsKeyLess
-}
-
-// setKeyConfig pushes the provider's keys into the catalog's keyconfig. Only a
-// keyless custom provider stays routable with zero keys; any other provider
-// left without a key must stop claiming models, or a bare model name can be
-// routed to it and fail with no_key_supports_model.
-func setKeyConfig(catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, keys []schemas.Key, keyless bool) {
-	if keyless {
-		catalog.SetKeyConfigForKeylessProvider(provider, keys)
-		return
-	}
-	catalog.SetKeyConfigForProvider(provider, keys)
 }
 
 // GetGovernanceData returns the governance data
@@ -2369,21 +2277,29 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return
 	}
-	// Skip the fetch entirely when the provider has disabled list_models via
-	// allowed_requests — every per-(provider,keyID) call would just bounce with
-	// "operation not allowed", wasting two goroutines and one bfCtx per attempt.
-	if pc, err := s.Config.GetProviderConfigRaw(provider); err == nil && pc != nil &&
-		pc.CustomProviderConfig != nil &&
-		!pc.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
+	// Check key admission and capture the generation from the same snapshot.
+	// A delayed discovery must not start under a later generation for a key
+	// that was disabled or removed while it was waiting.
+	var gen uint64
+	allowed := false
+	_ = s.Config.WithProviderCatalogSnapshot(provider, func(config configstore.ProviderConfig) {
+		custom := config.CustomProviderConfig
+		if custom != nil && !custom.IsOperationAllowed(schemas.ListModelsRequest) {
+			return
+		}
+		keyless := custom != nil && custom.IsKeyLess
+		if keyID == "" {
+			allowed = keyless
+		} else if !keyless {
+			allowed = slices.ContainsFunc(config.Keys, func(key schemas.Key) bool { return key.ID == keyID && keyEnabled(key) })
+		}
+		if allowed {
+			gen = s.Config.ModelCatalog.LiveGeneration(provider)
+		}
+	})
+	if !allowed {
 		return
 	}
-	// Captured before the upstream calls go out, and checked again by the
-	// catalog when each response commits. list-models can take seconds; a key
-	// deleted or disabled in that window has already had its entries dropped by
-	// the CRUD handler, and no later refresh pass fetches or prunes a key that
-	// is no longer configured — so an unguarded commit here would re-add that
-	// key's models and advertise them until the process restarted.
-	gen := s.Config.ModelCatalog.LiveGeneration(provider)
 	// One BifrostContext per goroutine. BifrostContext.SetValue mutates state
 	// in place, so the request-scoped metadata core sets during a routing pass
 	// (RequestID, FallbackIndex, span IDs, ...) would otherwise bleed between
@@ -2413,7 +2329,7 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 		if bfErr != nil {
 			logger.Warn("filtered list-models failed for provider %s key %s: %v: falling back onto the static datasheet", provider, keyID, bifrost.GetErrorMessage(bfErr))
 			if len(bfErr.ExtraFields.KeyStatuses) > 0 && s.Config.ConfigStore != nil {
-				s.updateKeyStatus(ctx, bfErr.ExtraFields.KeyStatuses)
+				s.updateKeyStatusForGeneration(ctx, bfErr.ExtraFields.KeyStatuses, provider, gen)
 			}
 			return
 		}
@@ -2430,7 +2346,7 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 			return
 		}
 		if len(resp.KeyStatuses) > 0 && s.Config.ConfigStore != nil {
-			s.updateKeyStatus(ctx, resp.KeyStatuses)
+			s.updateKeyStatusForGeneration(ctx, resp.KeyStatuses, provider, gen)
 		}
 	}()
 	go func() {
