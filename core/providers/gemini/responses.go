@@ -5508,7 +5508,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 					// Look ahead to see if the next message is a reasoning message with encrypted content
 					if i+1 < len(messages) {
 						nextMsg := messages[i+1]
-						if nextMsg.Type != nil && *nextMsg.Type == schemas.ResponsesMessageTypeReasoning &&
+						if len(nextMsg.ProviderNativeParts) == 0 && nextMsg.Type != nil && *nextMsg.Type == schemas.ResponsesMessageTypeReasoning &&
 							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil {
 							decodedSig, err := base64.StdEncoding.DecodeString(*nextMsg.ResponsesReasoning.EncryptedContent)
 							if err == nil {

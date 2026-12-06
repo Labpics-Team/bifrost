@@ -169,6 +169,15 @@ func (t Tool) RequestAffinity() schemas.RequestAffinity {
 	if t.Retrieval != nil || len(t.FileSearch) > 0 && !bytes.Equal(bytes.TrimSpace(t.FileSearch), []byte("null")) {
 		return schemas.RequestAffinityRequired
 	}
+	if t.GoogleMaps != nil && t.GoogleMaps.AuthConfig != nil {
+		auth := t.GoogleMaps.AuthConfig
+		if auth.HTTPBasicAuthConfig != nil && auth.HTTPBasicAuthConfig.CredentialSecret != "" ||
+			auth.GoogleServiceAccountConfig != nil && auth.GoogleServiceAccountConfig.ServiceAccount != "" ||
+			auth.OauthConfig != nil && auth.OauthConfig.ServiceAccount != "" ||
+			auth.OidcConfig != nil && auth.OidcConfig.ServiceAccount != "" {
+			return schemas.RequestAffinityRequired
+		}
+	}
 	if len(t.FunctionDeclarations) > 0 || t.GoogleSearch != nil || t.GoogleSearchRetrieval != nil ||
 		t.EnterpriseWebSearch != nil || t.GoogleMaps != nil || t.URLContext != nil ||
 		t.ComputerUse != nil || t.CodeExecution != nil {

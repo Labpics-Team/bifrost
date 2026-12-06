@@ -3083,3 +3083,40 @@ func BenchmarkVertexResponsesToolParameters(b *testing.B) {
 		})
 	}
 }
+
+func TestGenAINativeHistoryKeepsSignatureOnItsPart(t *testing.T) {
+	for i, native := range []string{
+		`{"toolCall":{"id":"native","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["weather"]}},"thoughtSignature":"c2lnbmF0dXJl"}`,
+		`{"toolResponse":{"id":"native","toolType":"GOOGLE_SEARCH_WEB","response":{"results":["sunny"]}},"thoughtSignature":"c2lnbmF0dXJl"}`,
+	} {
+		for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+			for _, raw := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/raw=%t/native=%d", provider, raw, i), func(t *testing.T) {
+					var request GeminiGenerationRequest
+					require.NoError(t, json.Unmarshal([]byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"id":"ordinary","name":"read","args":{}}},`+native+`]},{"role":"user","parts":[{"text":"Continue"}]}]}`), &request))
+					request.Model = string(provider) + "/gemini-3-pro"
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					defer ctx.Cancel()
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+					normalized := request.ToBifrostResponsesRequest(ctx)
+					require.Len(t, normalized.Input, 3)
+					require.NotEmpty(t, normalized.Input[1].ProviderNativeParts)
+					require.NotNil(t, normalized.Input[1].ResponsesReasoning)
+					assert.Equal(t, schemas.Ptr("c2lnbmF0dXJl"), normalized.Input[1].EncryptedContent, "core must still see the native signature")
+					out, err := ToGeminiResponsesRequest(ctx, normalized)
+					require.NoError(t, err)
+					var replay []*Part
+					for _, content := range out.Contents {
+						if content.Role == "model" {
+							replay = append(replay, content.Parts...)
+						}
+					}
+					require.Len(t, replay, 2)
+					require.NotNil(t, replay[0].FunctionCall)
+					assert.Equal(t, []byte(skipThoughtSignatureValidator), replay[0].ThoughtSignature, "a native part's signature is not the preceding function call's signature")
+					assert.Equal(t, request.Contents[0].Parts[1], replay[1], "the signed native part must be replayed once and unchanged")
+				})
+			}
+		}
+	}
+}

@@ -17,6 +17,15 @@ func TestNativeRequestAffinity(t *testing.T) {
 		{"stored search", "generation", `{"contents":[{"parts":[{"text":"hi"}]}],"tools":[{"fileSearch":{"fileSearchStoreNames":["fileSearchStores/private"]}}]}`, schemas.RequestAffinityRequired},
 		{"stored search snake", "generation", `{"tools":[{"file_search":{"file_search_store_names":["fileSearchStores/private"]}}]}`, schemas.RequestAffinityRequired},
 		{"unknown tool", "generation", `{"tools":[{"newTool":{"resource":"stored"}}]}`, schemas.RequestAffinityRequired},
+
+		{"maps secret", "generation", `{"tools":[{"googleMaps":{"authConfig":{"httpBasicAuthConfig":{"credentialSecret":"projects/p/secrets/key/versions/1"}}}}]}`, schemas.RequestAffinityRequired},
+		{"maps service account", "generation", `{"tools":[{"googleMaps":{"authConfig":{"googleServiceAccountConfig":{"serviceAccount":"maps@project.iam.gserviceaccount.com"}}}}]}`, schemas.RequestAffinityRequired},
+		{"maps oauth service account", "generation", `{"tools":[{"googleMaps":{"authConfig":{"oauthConfig":{"serviceAccount":"maps@project.iam.gserviceaccount.com"}}}}]}`, schemas.RequestAffinityRequired},
+		{"maps oidc service account", "generation", `{"tools":[{"googleMaps":{"authConfig":{"oidcConfig":{"serviceAccount":"maps@project.iam.gserviceaccount.com"}}}}]}`, schemas.RequestAffinityRequired},
+		{"maps inline key", "generation", `{"tools":[{"googleMaps":{"authConfig":{"apiKeyConfig":{"apiKeyString":"inline"}}}}]}`, schemas.RequestAffinityPortable},
+		{"maps inline oauth", "generation", `{"tools":[{"googleMaps":{"authConfig":{"oauthConfig":{"accessToken":"inline"}}}}]}`, schemas.RequestAffinityPortable},
+		{"maps inline oidc", "generation", `{"tools":[{"googleMaps":{"authConfig":{"oidcConfig":{"idToken":"inline"}}}}]}`, schemas.RequestAffinityPortable},
+		{"maps empty credential", "generation", `{"tools":[{"googleMaps":{"authConfig":{"httpBasicAuthConfig":{"credentialSecret":""}}}}]}`, schemas.RequestAffinityPortable},
 		{"public search", "generation", `{"tools":[{"googleSearch":{}}]}`, schemas.RequestAffinityPortable},
 		{"canonical empty signature", "generation", `{"contents":[{"parts":[{"text":"hi","thoughtSignature":"","thought_signature":"c2ln"}]}]}`, schemas.RequestAffinityPortable},
 		{"canonical signature", "generation", `{"contents":[{"parts":[{"text":"hi","thoughtSignature":"c2ln","thought_signature":""}]}]}`, schemas.RequestAffinityRequired},
@@ -79,6 +88,8 @@ func BenchmarkNativeRequestAffinity(b *testing.B) {
 			RequestAffinity() schemas.RequestAffinity
 		}
 	}{
+		{"maps inline", &GeminiGenerationRequest{Tools: []Tool{{GoogleMaps: &GoogleMaps{AuthConfig: &AuthConfig{OauthConfig: &AuthConfigOauthConfig{AccessToken: "inline"}}}}}}},
+		{"maps stored", &GeminiGenerationRequest{Tools: []Tool{{GoogleMaps: &GoogleMaps{AuthConfig: &AuthConfig{HTTPBasicAuthConfig: &AuthConfigHTTPBasicAuthConfig{CredentialSecret: "projects/p/secrets/key/versions/1"}}}}}}},
 		{"large text", &GeminiGenerationRequest{Contents: []Content{{Parts: []*Part{{Text: strings.Repeat("x", 64<<10)}}}}}},
 		{"continuation", &GeminiInteractionsRequest{PreviousInteractionID: schemas.Ptr("stored"), Input: &GeminiInteractionsInput{Text: schemas.Ptr("continue")}}},
 	} {

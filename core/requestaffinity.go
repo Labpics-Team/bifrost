@@ -20,7 +20,11 @@ func requestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRe
 			return true
 		}
 	}
-	return RequestRequiresAffinity(ctx, req)
+	required := RequestRequiresAffinity(ctx, req)
+	if required && ctx != nil {
+		ctx.SetValue(requestAffinityRequiredKey, true)
+	}
+	return required
 }
 
 // RequestRequiresAffinity reports whether a request carries stored resources or
@@ -222,7 +226,8 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 	if r := req.ImageEditRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
 		return true
 	}
-	if r := req.VideoGenerationRequest; r != nil && r.Params != nil && affinityExtraParams(r.Params.ExtraParams) {
+	if r := req.VideoGenerationRequest; r != nil && r.Params != nil &&
+		(affinityExtraParams(r.Params.ExtraParams) || affinityVideoExtraParams(r.Params.ExtraParams)) {
 		return true
 	}
 	if r := req.EmbeddingRequest; r != nil {
@@ -262,16 +267,101 @@ func affinityResourceInputs(req *schemas.BifrostRequest) bool {
 	}
 	if r := req.DecisionRequest; r != nil {
 		for _, message := range r.Input.Messages {
-			parts := message.Content.Parts
-			if message.Output != nil {
-				parts = message.Output.Parts
-			}
-			for _, part := range parts {
-				if affinityReference(part.ID) || affinityResourceReference(part.URL) || affinityResourceReference(part.ImageURL) {
-					return true
-				}
+			if affinityDecisionParts(message.Content.Parts) || message.Output != nil && affinityDecisionParts(message.Output.Parts) {
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func affinityDecisionParts(parts []schemas.DecisionInputPart) bool {
+	for _, part := range parts {
+		if affinityReference(part.ID) || affinityResourceReference(part.URL) || affinityResourceReference(part.ImageURL) {
+			return true
+		}
+	}
+	return false
+}
+
+// These native video fields survive neutral ingress in ExtraParams. Inspect
+// their known representations without serializing media or retaining its bytes.
+func affinityVideoExtraParams(params map[string]any) bool {
+	if len(params) == 0 {
+		return false
+	}
+	for _, field := range []string{"lastFrame", "referenceImages", "storageURI", "last_frame", "reference_images", "reference_videos", "reference_audios"} {
+		if affinityVideoResource(params[field], 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func affinityVideoImage(image *gemini.VideoImageData) bool {
+	return image != nil && (affinityResourceReference(image.GCSURI) ||
+		image.FileData != nil && providerUtils.IsStoredResourceURI(image.FileData.FileURI))
+}
+
+func affinityVideoResource(value any, depth int) bool {
+	// SDK maps may be cyclic. Known media shapes are shallow; an unbounded
+	// representation cannot establish portability.
+	if depth > 16 {
+		return true
+	}
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return providerUtils.IsStoredResourceURI(v)
+	case *string:
+		return affinityResourceReference(v)
+	case gemini.VideoImageData:
+		return affinityVideoImage(&v)
+	case *gemini.VideoImageData:
+		return affinityVideoImage(v)
+	case gemini.VideoReferenceImage:
+		return affinityVideoImage(&v.Image)
+	case *gemini.VideoReferenceImage:
+		return v != nil && affinityVideoImage(&v.Image)
+	case gemini.FileData:
+		return providerUtils.IsStoredResourceURI(v.FileURI)
+	case *gemini.FileData:
+		return v != nil && providerUtils.IsStoredResourceURI(v.FileURI)
+	case []gemini.VideoReferenceImage:
+		for i := range v {
+			if affinityVideoImage(&v[i].Image) {
+				return true
+			}
+		}
+	case []string:
+		for _, uri := range v {
+			if providerUtils.IsStoredResourceURI(uri) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if affinityVideoResource(item, depth+1) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range v {
+			if affinityVideoResource(item, depth+1) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, field := range []string{"image", "gcsUri", "fileData", "fileUri"} {
+			if affinityVideoResource(v[field], depth+1) {
+				return true
+			}
+		}
+	default:
+		// Native converters may decode other SDK representations. Routing has
+		// no portability evidence for them and does not parse the payload again.
+		return affinityExtraValue(value)
 	}
 	return false
 }

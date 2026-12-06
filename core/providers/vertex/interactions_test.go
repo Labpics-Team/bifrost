@@ -161,7 +161,7 @@ func TestVertexInteractionsContinuationKeys(t *testing.T) {
 	p1, p2, p2eu, p2b, regional := key("p1", "p1", "global"), key("p2", "p2", "global"), key("p2eu", "p2", "eu"), key("p2b", "p2", ""), key("regional", "p2", "us-central1")
 
 	ids, paths := run("/projects/p2/locations/global/", flash, "v1_x", p1, p2, p2eu, p2b, regional)
-	assert.Equal(t, []string{"p2", "p2b"}, ids)
+	assert.Equal(t, []string{"p2"}, ids)
 	assert.Len(t, paths, 2, "%v", paths)
 
 	ids, paths = run("/projects/p2/locations/eu/", flash, "v1_x", p1, p2, p2eu)
@@ -244,7 +244,7 @@ func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
 		placed                      bool
 	}{
 		{name: "stored project", home: path("p2", "global"), model: model, previous: previous,
-			keys: []schemas.Key{p1, p2, p2b, p2eu}, want: []schemas.Key{p2, p2b},
+			keys: []schemas.Key{p1, p2, p2b, p2eu}, want: []schemas.Key{p2},
 			paths: []string{path("p1", "global"), path("p2", "global")}, placed: true},
 		{name: "stored location", home: path("p2", "eu"), model: model, previous: previous,
 			keys: []schemas.Key{p2, p2b, p2eu}, want: []schemas.Key{p2eu},
@@ -260,7 +260,7 @@ func TestVertexInteractionsResolveContinuationKeys(t *testing.T) {
 		{name: "one key cannot establish a missing run", home: "/projects/absent/", model: model, previous: previous,
 			keys: []schemas.Key{p2}, want: []schemas.Key{p2}, paths: []string{path("p2", "global")}},
 		{name: "one place reads stored run", home: path("p2", "global"), model: model, previous: previous,
-			keys: []schemas.Key{p2, p2b}, want: []schemas.Key{p2, p2b}, paths: []string{path("p2", "global")}, placed: true},
+			keys: []schemas.Key{p2, p2b}, want: []schemas.Key{p2}, paths: []string{path("p2", "global")}, placed: true},
 		{name: "one place cannot establish a missing run", home: "/projects/absent/", model: model, previous: previous,
 			keys: []schemas.Key{p2, p2b}, want: []schemas.Key{p2, p2b}, paths: []string{path("p2", "global")}},
 		{name: "generateContent response has no stored run", home: "/", model: model, previous: "resp_previous",
@@ -852,6 +852,82 @@ func TestVertexInteractionsSendsSearchResultsAsText(t *testing.T) {
 			after, err := schemas.Marshal(&req)
 			require.NoError(t, err)
 			assert.JSONEq(t, string(before), string(after), "the shared request is not modified")
+		})
+	}
+}
+
+func TestVertexInteractionsContinuationKeysConfirmCredential(t *testing.T) {
+	const model = "gemini-3.6-flash"
+	const previous = "v1_previous"
+	const collection = "/v1beta1/projects/p1/locations/global/interactions"
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			var reads, creates atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				token := r.Header.Get("Authorization")
+				if r.Method == http.MethodGet {
+					reads.Add(1)
+					assert.Equal(t, collection+"/"+previous, r.URL.Path)
+					if token == "Bearer denied" {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"error":{"code":403,"message":"not allowed"}}`)
+						return
+					}
+					assert.Equal(t, "Bearer allowed", token, "a successful read ends the search without probing unrelated credentials")
+				} else {
+					creates.Add(1)
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, collection, r.URL.Path)
+					assert.Equal(t, "Bearer allowed", token, "dispatch must use the credential that read the stored parent")
+					body, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.Equal(t, previous, gjson.GetBytes(body, "previous_interaction_id").String())
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"v1_next\",\"status\":\"in_progress\",\"model\":\""+model+"\"}}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"v1_next\",\"status\":\"completed\",\"model\":\""+model+"\"}}\n\n")
+						return
+					}
+				}
+				_, _ = io.WriteString(w, `{"id":"v1_next","object":"interaction","model":"`+model+`","status":"completed","steps":[]}`)
+			}))
+			defer server.Close()
+			client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) }, TLSConfig: &tls.Config{InsecureSkipVerify: true}}
+			provider := &VertexProvider{client: client, streamingClient: client}
+			var keys []schemas.Key
+			for _, id := range []string{"denied", "allowed", "unread"} {
+				key := schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{
+					ProjectID: *schemas.NewSecretVar("p1"), Region: *schemas.NewSecretVar("global"),
+					AuthCredentials: *schemas.NewSecretVar(`{"type":"service_account","client_email":"` + id + `@example.com"}`),
+				}}
+				keys = append(keys, key)
+				provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: id, TokenType: "Bearer"}))
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			request := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model,
+				Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr(previous)},
+				Input:  []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue")}}}}
+			kept, placed, bifrostErr := provider.ResolveContinuationKeys(ctx, request, keys)
+			require.Nil(t, bifrostErr)
+			require.True(t, placed)
+			require.Len(t, kept, 1, "sharing a project does not establish access for denied or unread credentials")
+			assert.Equal(t, "allowed", kept[0].ID)
+			if stream {
+				chunks, err := provider.ResponsesStream(ctx, func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					return response, err
+				}, nil, kept[0], request)
+				require.Nil(t, err)
+				for chunk := range chunks {
+					require.Nil(t, chunk.BifrostError)
+				}
+			} else {
+				response, err := provider.Responses(ctx, kept[0], request)
+				require.Nil(t, err)
+				require.NotNil(t, response)
+			}
+			assert.EqualValues(t, 2, reads.Load())
+			assert.EqualValues(t, 1, creates.Load())
 		})
 	}
 }

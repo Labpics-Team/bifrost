@@ -138,8 +138,8 @@ func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, re
 }
 
 // ResolveContinuationKeys reports an established placement only after reading
-// the previous interaction successfully. A single key, matching key locations,
-// an invalid id, or a run no key found do not establish its location.
+// the previous interaction successfully. Only the credential used for that read
+// has established access; a shared location does not establish access for others.
 func (provider *VertexProvider) ResolveContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError) {
 	return provider.continuationKeys(ctx, request, keys, true)
 }
@@ -175,8 +175,8 @@ func (provider *VertexProvider) continuationKeys(ctx *schemas.BifrostContext, re
 	at := func(i int) []schemas.Key {
 		kept := make([]schemas.Key, 0, len(keys))
 		for k := range keys {
-			// Sharing a project and region proves placement only for keys whose
-			// resolved alias sends this turn through the same Interactions surface.
+			// An unanswered lookup keeps keys on the same possible serving surface.
+			// It does not confirm access for any of them.
 			if locations[k] == locations[i] && usesInteractions(keys[k]) {
 				kept = append(kept, keys[k])
 			}
@@ -202,7 +202,7 @@ func (provider *VertexProvider) continuationKeys(ctx *schemas.BifrostContext, re
 			}
 		}
 		if bifrostErr == nil {
-			return at(i), true, nil
+			return []schemas.Key{key}, true, nil
 		}
 		if ctx.Err() != nil {
 			return nil, false, bifrostErr

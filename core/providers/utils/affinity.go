@@ -6,7 +6,7 @@ import "strings"
 // Public URLs and inline bytes carry no such requirement.
 // Cloud storage URIs likewise depend on the serving credential's access.
 func IsStoredResourceURI(uri string) bool {
-	if strings.HasPrefix(uri, "gs://") || strings.HasPrefix(uri, "s3://") || strings.HasPrefix(uri, "files/") {
+	if strings.HasPrefix(uri, "gs://") || strings.HasPrefix(uri, "s3://") || strings.HasPrefix(uri, "asset://") || strings.HasPrefix(uri, "files/") {
 		return true
 	}
 	var rest string
