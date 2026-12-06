@@ -115,10 +115,11 @@ const credentialLabels = new Map([
 	["test-key", "default"],
 	["placement-key-a", "a"],
 	["placement-key-b", "b"],
+	["placement-key-c", "c"],
 	["placement-key-f", "fallback"],
 	["placement-key-a-invalid", "invalid-a"],
 ]);
-const acceptedCredentials = new Set(["none", "default", "a", "b", "fallback"]);
+const acceptedCredentials = new Set(["none", "default", "a", "b", "c", "fallback"]);
 const credentialLabel = (req, url) => {
 	const auth = req.headers.authorization;
 	const value = auth !== undefined
@@ -347,26 +348,31 @@ const server = http.createServer((req, res) => {
 				body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 			} catch {}
 			const r = responsesFor(body, (k) => { hits[k] = (hits[k] || 0) + 1; });
-			if (name === "upstream-model-only" && parsed.stream === true && r.status === 200) {
-				const response = JSON.parse(r.body);
-				const events = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
-				for (const [output_index, item] of response.output.entries()) {
-					events.push({ type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } });
-					if (item.type === "message") {
-						const part = item.content[0];
-						const position = { item_id: item.id, output_index, content_index: 0 };
-						events.push({ type: "response.content_part.added", ...position, part: { ...part, text: "" } });
-						events.push({ type: "response.output_text.delta", ...position, delta: part.text });
-						events.push({ type: "response.output_text.done", ...position, text: part.text });
-						events.push({ type: "response.content_part.done", ...position, part });
+			const answer = () => {
+				if (name === "upstream-model-only" && parsed.stream === true && r.status === 200) {
+					const response = JSON.parse(r.body);
+					const events = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
+					for (const [output_index, item] of response.output.entries()) {
+						events.push({ type: "response.output_item.added", output_index, item: { ...item, ...(item.type === "message" ? { content: [] } : {}), status: "in_progress" } });
+						if (item.type === "message") {
+							const part = item.content[0];
+							const position = { item_id: item.id, output_index, content_index: 0 };
+							events.push({ type: "response.content_part.added", ...position, part: { ...part, text: "" } });
+							events.push({ type: "response.output_text.delta", ...position, delta: part.text });
+							events.push({ type: "response.output_text.done", ...position, text: part.text });
+							events.push({ type: "response.content_part.done", ...position, part });
+						}
+						events.push({ type: "response.output_item.done", output_index, item });
 					}
-					events.push({ type: "response.output_item.done", output_index, item });
+					events.push({ type: "response.completed", response });
+					res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+					return res.end(events.map((event, sequence_number) => "event: " + event.type + "\ndata: " + JSON.stringify({ ...event, sequence_number }) + "\n\n").join(""));
 				}
-				events.push({ type: "response.completed", response });
-				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-				return res.end(events.map((event, sequence_number) => "event: " + event.type + "\ndata: " + JSON.stringify({ ...event, sequence_number }) + "\n\n").join(""));
-			}
-			return send(r.status, r.headers, r.body);
+				return send(r.status, r.headers, r.body);
+			};
+			// A is a slower, still healthy origin; C can demonstrate a real competing provider preference.
+			if (name === "upstream-model-only" && credential === "a") return setTimeout(answer, 100);
+			return answer();
 		}
 		const behaviour = name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
 		if (!behaviour) {

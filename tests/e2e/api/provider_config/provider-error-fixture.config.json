@@ -2,6 +2,10 @@
   "client": {
     "enforce_auth_on_inference": false
   },
+  "load_balancer_config": {
+    "direction_selection_enabled": false,
+    "route_selection_enabled": false
+  },
   "framework": {
     "pricing": {
       "pricing_url": "http://127.0.0.1:8791/pricing.json",

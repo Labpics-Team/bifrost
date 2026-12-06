@@ -121,13 +121,15 @@ test("placement counters distinguish credentials independently of the resolved m
   assert.equal(a.status, 200);
   const b = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-b" });
   assert.equal(b.status, 200);
+  const c = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-c" });
+  assert.equal(c.status, 200, "a competing provider uses a third distinct credential");
   const refused = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-a-invalid" });
   assert.equal(refused.status, 401);
   const countsURL = a.url.replace(/\/v1\/chat\/completions$/, "/__hits");
   const snapshot = (await (await fetch(countsURL)).json()).data[0];
-  assert.equal(snapshot.hits[model], 3);
+  assert.equal(snapshot.hits[model], 4);
   assert.ok(snapshot.credential_hits, "fixture exposes per-credential attempt counters");
-  assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1, "invalid-a": 1 });
+  assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1, c: 1, "invalid-a": 1 });
   assert.equal(JSON.stringify(snapshot).includes("placement-key"), false, "counters expose fixed labels, not credential values");
   await fetch(countsURL.replace("/__hits", "/__reset"), { method: "POST" });
   const reset = (await (await fetch(countsURL)).json()).data[0];
@@ -219,6 +221,16 @@ test("model-only continuation fixture preserves previous_response_id and complet
   assert.ok(events.some((event) => event.type === "response.output_text.delta" && event.delta === "hello"));
   assert.equal(events.at(-1).type, "response.completed");
   assert.equal(events.at(-1).response.status, "completed");
+  const announcedText = events.filter((event) => event.type === "response.output_item.added" && event.item.type === "message")
+    .flatMap((event) => event.item.content).filter((part) => part.type === "output_text")
+    .map((part) => part.text).join("");
+  const streamedText = announcedText + events.filter((event) => event.type === "response.output_text.delta")
+    .map((event) => event.delta).join("");
+  const completedText = events.at(-1).response.output.filter((item) => item.type === "message")
+    .flatMap((item) => item.content).filter((part) => part.type === "output_text")
+    .map((part) => part.text).join("");
+  assert.equal(streamedText, "hello", "announced message text plus deltas reconstructs one complete result");
+  assert.equal(streamedText, completedText, "stream reconstruction matches its terminal response");
   const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] }];
   const normalized = await post({ ...continuation, input }, "/v1/responses", headers);
   assert.equal(normalized.status, 200);
