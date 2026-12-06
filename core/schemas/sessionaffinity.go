@@ -20,7 +20,8 @@ type RouteOutcome struct {
 	Fallback bool
 	// DirectKey reports that the request carried the caller's own key, which only the first route is tried with.
 	DirectKey bool
-	// Err is the failure the request ended in, nil when it was served.
+	// Err is the failure that prevented native success, nil when it was served.
+	// A stream reports its first irreversible failure, not a later error or cancellation.
 	Err    *BifrostError
 	Origin any `json:"-"` // Internal receipt; decorators forward it, custom policies use Served/KeyID.
 }
@@ -74,7 +75,11 @@ type SessionAffinity interface {
 	// Observe is told a confirmed native outcome once. Unary success excludes plugin-only
 	// answers and native failures recovered by hooks. A stream succeeds on the first useful
 	// native output handed to its client channel, or successful EOF for an opaque raw stream.
-	// Later stream failure does not revoke output already handed off.
+	// Later stream failure does not revoke output already handed off. Otherwise,
+	// the first failure that rules out native success is observed before its chunk
+	// is handed to the caller; cancellation observation waits for native cleanup.
+	// The outcome is read-only and borrowed for this synchronous call. An
+	// implementation retaining data after it returns must copy what it needs.
 	Observe(ctx *BifrostContext, requested Route, outcome RouteOutcome)
 }
 

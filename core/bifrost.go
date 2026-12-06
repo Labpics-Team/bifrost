@@ -6177,30 +6177,32 @@ func (bifrost *Bifrost) finishRequestStream(ctx, callerCtx *schemas.BifrostConte
 		if owned {
 			defer ctx.Cancel()
 		}
-		bound := false
-		var finalErr *schemas.BifrostError
-		defer func() {
-			if trackOrigin && !bound {
-				bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, finalErr)
+		observed := false
+		observeFailure := func(err *schemas.BifrostError) {
+			if trackOrigin && !observed {
+				observed = true
+				bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, err)
 			}
-		}()
+		}
+		defer observeFailure(nil)
 		bind := func() {
 			// A send and cancellation can both be ready. Only a live handoff
 			// may establish placement; concurrent cancellation is conservative.
-			if !bound && ctx.Err() == nil && callerCtx.Err() == nil {
+			if !observed && ctx.Err() == nil && callerCtx.Err() == nil {
+				observed = true
 				bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
-				bound = true
 			}
 		}
 		reportCancellation := func() {
-			finalErr = newBifrostCtxDoneError(ctx, "while receiving stream")
-			chunk := &schemas.BifrostStreamChunk{BifrostError: finalErr}
+			err := newBifrostCtxDoneError(ctx, "while receiving stream")
+			chunk := &schemas.BifrostStreamChunk{BifrostError: err}
 			if trackOrigin {
 				// Closing the public stream must not overtake native cancellation
 				// hooks and resource release. Startup wrappers also drain before
 				// closing, so this waits for the provider without a public reader.
 				for range source {
 				}
+				observeFailure(err)
 				// A nested execution may be cancelled while its caller remains
 				// active. Keep that terminal error until the caller resumes or
 				// cancels its own context; native resources are already released.
@@ -6233,25 +6235,30 @@ func (bifrost *Bifrost) finishRequestStream(ctx, callerCtx *schemas.BifrostConte
 					// context. Every preceding chunk crossed this same handoff.
 					if ctx.Err() != nil {
 						reportCancellation()
-					} else if trackOrigin && finalErr == nil && origin.completed.Load() && !origin.failed.Load() {
+					} else if trackOrigin && origin.completed.Load() && !origin.failed.Load() {
 						bind()
 					}
 					return
-				}
-				if trackOrigin && chunk != nil {
-					if chunk.BifrostError != nil {
-						finalErr = chunk.BifrostError
-					} else if err := chunk.BifrostPassthroughResponse.GetProviderError(); err != nil {
-						finalErr = err
-					}
 				}
 				if ctx.Err() != nil {
 					reportCancellation()
 					return
 				}
+				// Receiving transfers the chunk to the caller. Capture the marker
+				// now and observe an irreversible failure before passing its error
+				// to the consumer. A raw chunk can contain useful output followed
+				// by an error; its matching marker still wins after receipt.
+				confirmsOrigin := trackOrigin && !observed && chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin
+				if trackOrigin && !observed && !confirmsOrigin && chunk != nil {
+					if err := chunk.BifrostError; err != nil {
+						observeFailure(err)
+					} else if err := chunk.BifrostPassthroughResponse.GetProviderError(); err != nil {
+						observeFailure(err)
+					}
+				}
 				select {
 				case output <- chunk:
-					if trackOrigin && chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin {
+					if confirmsOrigin {
 						bind()
 					}
 				case <-ctx.Done():
