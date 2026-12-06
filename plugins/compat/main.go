@@ -67,9 +67,10 @@ func (c Config) IsEnabled() bool {
 // anything PreLLMHook needs to hand to PostLLMHook travels on the request's
 // BifrostContext instead.
 type CompatPlugin struct {
-	config       Config
-	logger       schemas.Logger
-	modelCatalog *modelcatalog.ModelCatalog
+	config           Config
+	logger           schemas.Logger
+	modelCatalog     *modelcatalog.ModelCatalog
+	operationAllowed func(schemas.ModelProvider, schemas.RequestType) bool
 }
 
 // Init creates a new compat plugin instance with model catalog support.
@@ -83,6 +84,13 @@ func Init(config Config, logger schemas.Logger, mc *modelcatalog.ModelCatalog) (
 		logger:       logger,
 		modelCatalog: mc,
 	}, nil
+}
+
+// SetOperationAllowedCheck connects the host's live provider operation policy.
+// Call before registering the plugin. With no check, SDK callers retain the
+// existing catalog-only compatibility behavior.
+func (p *CompatPlugin) SetOperationAllowedCheck(check func(schemas.ModelProvider, schemas.RequestType) bool) {
+	p.operationAllowed = check
 }
 
 // GetName returns the plugin name
@@ -149,14 +157,14 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Text completion → chat conversion
 	if (convertTextToChatOverrideEnabled && convertTextToChatOverride) || p.config.ConvertTextToChat {
 		if (modifiedReq.RequestType == schemas.TextCompletionRequest || modifiedReq.RequestType == schemas.TextCompletionStreamRequest) && modifiedReq.TextCompletionRequest != nil {
-			p.markForConversion(ctx, modifiedReq.TextCompletionRequest.Provider, modifiedReq.TextCompletionRequest.Model, schemas.TextCompletionRequest, schemas.ChatCompletionRequest)
+			p.markForConversion(ctx, modifiedReq.TextCompletionRequest.Provider, modifiedReq.TextCompletionRequest.Model, modifiedReq.RequestType)
 		}
 	}
 
 	// Chat completion → responses conversion
 	if (convertChatToResponsesOverrideEnabled && convertChatToResponsesOverride) || p.config.ConvertChatToResponses {
 		if (modifiedReq.RequestType == schemas.ChatCompletionRequest || modifiedReq.RequestType == schemas.ChatCompletionStreamRequest) && modifiedReq.ChatRequest != nil {
-			p.markForConversion(ctx, modifiedReq.ChatRequest.Provider, modifiedReq.ChatRequest.Model, schemas.ChatCompletionRequest, schemas.ResponsesRequest)
+			p.markForConversion(ctx, modifiedReq.ChatRequest.Provider, modifiedReq.ChatRequest.Model, modifiedReq.RequestType)
 		}
 	}
 
@@ -263,22 +271,36 @@ func (p *CompatPlugin) Cleanup() error {
 	return nil
 }
 
-// markForConversion checks if the model supports the current request type; if not, mark for conversion
-func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, currentType schemas.RequestType, targetType schemas.RequestType) {
-	shouldConvert := false
-	if p.modelCatalog != nil {
-		if !p.modelCatalog.IsRequestTypeSupported(model, provider, currentType) && p.modelCatalog.IsRequestTypeSupported(model, provider, targetType) {
-			shouldConvert = true
-		}
-	} else {
-		p.logger.Debug("compat: model calalog is nil")
+// markForConversion selects an automatic fallback only when the catalog
+// recommends it and the configured provider permits the actual target operation.
+// Forced reasoning and explicitly requested emulations have separate semantics.
+func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, source schemas.RequestType) {
+	var currentType, targetType, targetOperation schemas.RequestType
+	switch source {
+	case schemas.TextCompletionRequest:
+		currentType, targetType, targetOperation = source, schemas.ChatCompletionRequest, schemas.ChatCompletionRequest
+	case schemas.TextCompletionStreamRequest:
+		currentType, targetType, targetOperation = schemas.TextCompletionRequest, schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest
+	case schemas.ChatCompletionRequest:
+		currentType, targetType, targetOperation = source, schemas.ResponsesRequest, schemas.ResponsesRequest
+	case schemas.ChatCompletionStreamRequest:
+		currentType, targetType, targetOperation = schemas.ChatCompletionRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest
+	default:
+		return
+	}
+	if p.modelCatalog == nil {
 		ctx.Log(schemas.LogLevelDebug, fmt.Sprintf("model catalog unavailable, skipping %s -> %s conversion check for model %s", currentType, targetType, model))
+		return
 	}
-
-	if shouldConvert {
-		ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, targetType)
-		ctx.Log(schemas.LogLevelInfo, fmt.Sprintf("model %s (%s) does not support %s, converting request to %s", model, provider, currentType, targetType))
+	if p.modelCatalog.IsRequestTypeSupported(model, provider, currentType) || !p.modelCatalog.IsRequestTypeSupported(model, provider, targetType) {
+		return
 	}
+	if p.operationAllowed != nil && !p.operationAllowed(provider, targetOperation) {
+		ctx.Log(schemas.LogLevelInfo, fmt.Sprintf("compat: keeping %s because %s is not allowed for %s", source, targetOperation, provider))
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, targetType)
+	ctx.Log(schemas.LogLevelInfo, fmt.Sprintf("model %s (%s) does not support %s, converting request to %s", model, provider, currentType, targetType))
 }
 
 // markDecisionForEmulation marks a decision request for emulation through the
