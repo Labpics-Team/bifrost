@@ -14,7 +14,7 @@ import (
 
 // PassthroughStreamParams configures StreamPassthrough. HasOutput and ParseError
 // observe the existing bounded JSON/SSE frames without changing their wire bytes.
-// HasOutput is called only until the first positive result. With SkipFraming it
+// HasOutput stops at the first positive result within each read. With SkipFraming it
 // receives raw chunks, so callers may set it only when those bytes are themselves
 // output, such as binary audio. Nil leaves unknown wire formats unmeasured.
 type PassthroughStreamParams struct {
@@ -43,7 +43,7 @@ type PassthroughStreamParams struct {
 	// events that fail it — the common case on long streams (content deltas, pings). When nil,
 	// every event is passed to Observe.
 	HasUsage   func(event []byte) bool
-	HasOutput  func(event []byte) bool                  // First useful output in this payload.
+	HasOutput  func(event []byte) bool                  // Useful output in this payload.
 	ParseError func(event []byte) *schemas.BifrostError // Native failure metadata; never a replacement wire error.
 	// Observe is called once per complete SSE data event (JSON payload) as it streams, and
 	// returns the running usage (nil when the event adds nothing). The last non-nil value is
@@ -268,8 +268,8 @@ func streamPassthrough(
 					pending.Write(chunk)
 					terminal = drainFrames()
 				}
-				// Observe before post hooks so the first complete output event is
-				// reported on this chunk, even when it spans several upstream reads.
+				// Observe complete events before post hooks so useful output is reported
+				// on this chunk, even when an event spans several upstream reads.
 				// Forward the raw chunk to the client unchanged.
 				ProcessAndSendResponse(ctx, postHookRunner, &schemas.BifrostResponse{
 					PassthroughResponse: &schemas.BifrostPassthroughResponse{
