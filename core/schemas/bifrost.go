@@ -1559,6 +1559,7 @@ func (r *BifrostMCPRequest) GetToolArguments() interface{} {
 
 // BifrostResponse represents the complete result from any bifrost request.
 type BifrostResponse struct {
+	StreamOrigin                  any `json:"-"` // Opaque native-output receipt carried to the client chunk.
 	ListModelsResponse            *BifrostListModelsResponse
 	ModelRetrieveResponse         *BifrostModelRetrieveResponse
 	TextCompletionResponse        *BifrostTextCompletionResponse
@@ -2308,6 +2309,7 @@ type BifrostRoutingCall struct {
 // BifrostStreamChunk represents a stream of responses from the Bifrost system.
 // Either BifrostResponse or BifrostError will be non-nil.
 type BifrostStreamChunk struct {
+	StreamOrigin any `json:"-"` // Copied from the post-hook response; never serialized.
 	*BifrostTextCompletionResponse
 	*BifrostChatResponse
 	*BifrostResponsesStreamResponse

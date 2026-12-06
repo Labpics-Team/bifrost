@@ -21,7 +21,8 @@ type RouteOutcome struct {
 	// DirectKey reports that the request carried the caller's own key, which only the first route is tried with.
 	DirectKey bool
 	// Err is the failure the request ended in, nil when it was served.
-	Err *BifrostError
+	Err    *BifrostError
+	Origin any `json:"-"` // Internal receipt; decorators forward it, custom policies use Served/KeyID.
 }
 
 // IsSessionAffinityActive reports whether a request takes part in session affinity: it carries
@@ -67,9 +68,13 @@ type SessionAffinity interface {
 	// lets a portable request continue on another eligible key; explicit caller and
 	// rule pins remain fixed. Stored or signed provider state requires the existing
 	// placement unless the provider positively resolves compatible keys.
+	// Stored-object lookup observes this preference before dispatch, but keeps its native
+	// lookup order; a successful read can confirm another key from the eligible pool.
 	ResolveKey(ctx *BifrostContext, provider ModelProvider, model string, eligible []Key) (key Key, ok bool)
-	// Observe is told how the request ended, once: for a unary request when its response is
-	// in, for a stream once the upstream has accepted it and started streaming.
+	// Observe is told a confirmed native outcome once. Unary success excludes plugin-only
+	// answers and native failures recovered by hooks. A stream succeeds on the first useful
+	// native output handed to its client channel, or successful EOF for an opaque raw stream.
+	// Later stream failure does not revoke output already handed off.
 	Observe(ctx *BifrostContext, requested Route, outcome RouteOutcome)
 }
 

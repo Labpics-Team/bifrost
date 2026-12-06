@@ -85,7 +85,8 @@ type ChannelMessage struct {
 	// handleStreamRequest decides it per attempt (never on the last one), so it
 	// travels on the message rather than on the context the attempts share.
 	firstTokenTimeout  time.Duration
-	streamPostHooksRan bool // the worker already ran this stream's error post-hooks
+	streamPostHooksRan bool           // the worker already ran this stream's error post-hooks
+	sessionOrigin      *sessionOrigin // current native attempt; transferred before this message is pooled
 	// handoff arbitrates who owns the terminal value (result, error or stream).
 	// Response/Err/ResponseStream are cap-1 channels drained on acquire, so the worker's send is
 	// always ready; once the caller's context ends, ctx.Done() is ready too and a
@@ -6219,9 +6220,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
+	var origin *sessionOrigin
 	servedFallback := false
 	defer func() {
-		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
+		bifrost.finishSessionUnary(ctx, requested, served, origin, servedFallback, directKey, resp, bifrostErr)
 	}()
 	if continuation == nil {
 		stampRequestedRoute(ctx, requested)
@@ -6242,7 +6244,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	}()
 
 	if continuation != nil && continuation.Provider != "" && continuation.Model != "" {
-		resp, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation)
+		resp, origin, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation)
 		if bifrostErr == nil {
 			served = &schemas.Route{Provider: continuation.Provider, Model: continuation.Model}
 			servedFallback = continuation.IsFallback
@@ -6300,7 +6302,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	bifrost.logger.Debug("primary provider %s with model %s and %d fallbacks", provider, model, len(fallbacks))
 
-	primaryResult, primaryErr := bifrost.tryRequest(ctx, req)
+	primaryResult, origin, primaryErr := bifrost.tryRequest(ctx, req)
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6368,7 +6370,8 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		}
 
 		// Try the fallback provider
-		result, fallbackErr := bifrost.tryRequest(ctx, fallbackReq)
+		result, fallbackOrigin, fallbackErr := bifrost.tryRequest(ctx, fallbackReq)
+		origin = fallbackOrigin
 		// Layer on Primary/IsFallback — the per-attempt code populates only
 		// attempt-level RoutingInfo (Provider/Model/Key/ResolvedKeyAlias);
 		// fallback-relative signals belong to the orchestrator scope.
@@ -6421,7 +6424,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 //
 // When turn 1 was served by a fallback, the turn keeps that fallback's index and identity, and
 // gets its own fallback request ID so it is logged as its own attempt rather than over turn 1's.
-func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo) (*schemas.BifrostResponse, *sessionOrigin, *schemas.BifrostError) {
 	if !servedRoute.IsFallback {
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	} else {
@@ -6439,7 +6442,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	req.SetFallbacks(nil)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
-	result, bifrostErr := bifrost.tryRequest(ctx, req)
+	result, origin, bifrostErr := bifrost.tryRequest(ctx, req)
 	if servedRoute.IsFallback {
 		var primaryProvider schemas.ModelProvider
 		var primaryModel string
@@ -6452,7 +6455,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 		result.SetFallbackRoutingInfo(primaryProvider, primaryModel)
 		bifrostErr.SetFallbackRoutingInfo(primaryProvider, primaryModel)
 	}
-	return result, bifrostErr
+	return result, origin, bifrostErr
 }
 
 // handleStreamRequest handles the stream request to the provider based on the request type
@@ -6480,9 +6483,10 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
+	var origin *sessionOrigin
 	servedFallback := false
 	defer func() {
-		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
+		stream = bifrost.finishSessionStream(ctx, stream, requested, served, origin, servedFallback, directKey, bifrostErr)
 	}()
 	stampRequestedRoute(ctx, requested)
 
@@ -6544,7 +6548,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		return firstTokenTimeout
 	}
 
-	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0 && !requestRequiresAffinity(ctx, req)))
+	primaryResult, origin, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0 && !requestRequiresAffinity(ctx, req)))
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6607,7 +6611,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		}
 
 		// Try the fallback provider
-		result, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1))
+		result, fallbackOrigin, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1))
+		origin = fallbackOrigin
 		// Layer on Primary/IsFallback on errors. For the success case the
 		// result is a chan of stream chunks emitted asynchronously — those
 		// chunks already carry per-attempt RoutingInfo populated upstream,
@@ -6668,7 +6673,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 // tryRequest is a generic function that handles common request processing logic
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
-func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostResponse, *sessionOrigin, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	provider, model, _ := req.GetRequestFields()
@@ -6676,7 +6681,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	if err != nil {
 		bifrostErr := newBifrostError(err)
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// Add MCP tools to request if MCP is configured and requested.
@@ -6691,7 +6696,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	if tracer == nil {
 		bifrostErr := newBifrostErrorFromMsg("tracer not found in context")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// Store tracer in context BEFORE calling requestHandler, so streaming goroutines
@@ -6729,9 +6734,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			}
 			drainAndAttachPluginLogs(ctx)
 			if bifrostErr != nil {
-				return nil, bifrostErr
+				return nil, nil, bifrostErr
 			}
-			return resp, nil
+			return resp, nil, nil
 		}
 		// Handle short-circuit with error
 		if shortCircuit.Error != nil {
@@ -6744,15 +6749,15 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			}
 			drainAndAttachPluginLogs(ctx)
 			if bifrostErr != nil {
-				return nil, bifrostErr
+				return nil, nil, bifrostErr
 			}
-			return resp, nil
+			return resp, nil, nil
 		}
 	}
 	if preReq == nil {
 		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// "miscellaneous" phase: field re-read + channel-message setup before enqueue.
@@ -6824,7 +6829,8 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	pluginCount := len(*bifrost.llmPlugins.Load())
 	// onResult / onError finish a terminal value: the normal receive path, and the
 	// path tryRequest takes on ctx.Done when the worker has already claimed delivery.
-	onResult := func(result *schemas.BifrostResponse) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	onResult := func(result *schemas.BifrostResponse) (*schemas.BifrostResponse, *sessionOrigin, *schemas.BifrostError) {
+		origin := msg.sessionOrigin
 		// Worker->caller goroutine-hop latency: measure the instant we receive so the
 		// breakdown carves this scheduling gap out of the residual into "worker-handoff".
 		if !msg.sentAt.IsZero() {
@@ -6849,7 +6855,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		drainAndAttachPluginLogs(msg.Context)
 		if bifrostErr != nil {
 			bifrost.releaseChannelMessage(msg)
-			return nil, bifrostErr
+			return nil, origin, bifrostErr
 		}
 		bifrost.releaseChannelMessage(msg)
 		// Strip raw fields that were captured for logging but should not reach the client.
@@ -6866,9 +6872,10 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				}
 			}
 		}
-		return resp, nil
+		return resp, origin, nil
 	}
-	onError := func(bifrostErrVal schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	onError := func(bifrostErrVal schemas.BifrostError) (*schemas.BifrostResponse, *sessionOrigin, *schemas.BifrostError) {
+		origin := msg.sessionOrigin
 		bifrostErrPtr := &bifrostErrVal
 		// Worker->caller goroutine-hop latency on the error path too.
 		if !msg.sentAt.IsZero() {
@@ -6909,9 +6916,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			}
 		}
 		if bifrostErrPtr != nil {
-			return nil, bifrostErrPtr
+			return nil, origin, bifrostErrPtr
 		}
-		return resp, nil
+		return resp, origin, nil
 	}
 	select {
 	case result = <-msg.Response:
@@ -6938,7 +6945,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		provider, model, _ := req.GetRequestFields()
 		bifrostErr := newBifrostCtxDoneError(ctx, "waiting for provider response")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 }
 
@@ -6946,7 +6953,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
 //
 // firstTokenTimeout is this attempt's TTFT deadline; 0 disables it.
-func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration) (chan *schemas.BifrostStreamChunk, *sessionOrigin, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	ctx.MarkStreamAttemptStart()
@@ -6955,7 +6962,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	if err != nil {
 		bifrostErr := newBifrostError(err)
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// Add MCP tools to request if MCP is configured and requested.
@@ -6970,7 +6977,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	if tracer == nil {
 		bifrostErr := newBifrostErrorFromMsg("tracer not found in context")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// Store tracer in context BEFORE calling RunLLMPreHooks, so plugins and streaming goroutines
@@ -7046,9 +7053,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			}
 			drainAndAttachPluginLogs(ctx)
 			if bifrostErr != nil {
-				return nil, bifrostErr
+				return nil, nil, bifrostErr
 			}
-			return newBifrostMessageChan(resp), nil
+			return newBifrostMessageChan(resp), nil, nil
 		}
 		// Handle short-circuit with stream
 		if shortCircuit.Stream != nil {
@@ -7136,7 +7143,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				}
 			}()
 
-			return outputStream, nil
+			return outputStream, nil, nil
 		}
 		// Handle short-circuit with error
 		if shortCircuit.Error != nil {
@@ -7149,15 +7156,15 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			}
 			drainAndAttachPluginLogs(ctx)
 			if bifrostErr != nil {
-				return nil, bifrostErr
+				return nil, nil, bifrostErr
 			}
-			return newBifrostMessageChan(resp), nil
+			return newBifrostMessageChan(resp), nil, nil
 		}
 	}
 	if preReq == nil {
 		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
 
 	// "miscellaneous" phase: field re-read + channel-message setup before enqueue.
@@ -7225,11 +7232,13 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 	}
 
-	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *sessionOrigin, *schemas.BifrostError) {
+		origin := msg.sessionOrigin
 		bifrost.releaseChannelMessage(msg)
-		return stream, nil
+		return stream, origin, nil
 	}
-	onError := func(bifrostErrVal schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	onError := func(bifrostErrVal schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *sessionOrigin, *schemas.BifrostError) {
+		origin := msg.sessionOrigin
 		if bifrostErrVal.Error != nil {
 			bifrost.logger.Debug("error while executing stream request: %s", bifrostErrVal.Error.Message)
 		} else {
@@ -7238,7 +7247,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		if msg.streamPostHooksRan {
 			bifrostErrVal.PopulateExtraFields(req.RequestType, provider, model, model)
 			bifrost.releaseChannelMessage(msg)
-			return nil, &bifrostErrVal
+			return nil, origin, &bifrostErrVal
 		}
 		// Marking final chunk
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -7252,12 +7261,12 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		drainAndAttachPluginLogs(ctx)
 		bifrost.releaseChannelMessage(msg)
 		if recoveredErr != nil {
-			return nil, recoveredErr
+			return nil, origin, recoveredErr
 		}
 		if recoveredResp != nil {
-			return newBifrostMessageChan(recoveredResp), nil
+			return newBifrostMessageChan(recoveredResp), origin, nil
 		}
-		return nil, &bifrostErrVal
+		return nil, origin, &bifrostErrVal
 	}
 	select {
 	case stream := <-msg.ResponseStream:
@@ -7277,7 +7286,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 		// Abandoned: the worker now owns the message and ends the request for plugins.
 		// Do NOT release it here, see the identical note in tryRequest.
-		return nil, newBifrostCtxDoneError(ctx, "while waiting for stream response")
+		return nil, nil, newBifrostCtxDoneError(ctx, "while waiting for stream response")
 	}
 }
 
@@ -8804,6 +8813,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}
 		}
 
+		// Object lookup verifies its own placement in the already eligible pool.
+		// Observe the prior binding before dispatch without reordering that lookup.
+		if len(keys) > 0 && schemas.IsSessionAffinityActive(req.Context) && isKeyScopedLookupRequest(&req.BifrostRequest) {
+			bifrost.sessionAffinity.ResolveKey(req.Context, provider.GetProviderKey(), model, keys)
+		}
+
 		originalModelRequested := model
 		// resolvedModel is set inside the handler closures below on every attempt so that each
 		// key's own alias mapping is applied. The outer var holds the LAST attempt's value and is
@@ -8853,6 +8868,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// returned to the pool via its deferred finalizer.
 		if IsStreamRequestType(req.RequestType) {
 			stream, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				req.sessionOrigin = nil
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
@@ -8873,6 +8889,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
 				}
+				origin := newSessionOrigin(req.Context, provider.GetProviderKey(), originalModelRequested, k.ID)
+				req.sessionOrigin = origin
 				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
 				// Arm this attempt's TTFT deadline before the provider dials: it
 				// covers the header wait and the first output chunk. The retry loop
@@ -8927,6 +8945,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				startup.SetDiagnostics(providerUtils.StreamDiagnosticsFromContext(req.Context))
 				streamEnded.Store(false)
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					nativeEligible := origin.observeNativeStream(result, err)
+					nativeCompleted := origin != nil && IsFinalChunk(ctx) && result != nil && result.PassthroughResponse != nil && !result.PassthroughResponse.OutputTracked && nativeResponseSucceeded(result, err)
 					if attempt != nil {
 						attempt.Observe(result, err)
 					}
@@ -8972,7 +8992,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if startup.ObserveResult(ctx, resp, bifrostErr) {
 						readyHeldStreamCommit(ctx)
 					}
-					return resp, bifrostErr
+					return origin.markStreamOutput(nativeEligible, nativeCompleted, resp, bifrostErr), bifrostErr
 				}
 				// Store a finalizer callback to create aggregated post-hook spans at stream end.
 				// Wrapped in sync.Once so the normal end-of-stream invocation and a deferred
@@ -8995,7 +9015,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				case injectedTools != nil && req.RequestType == schemas.ResponsesStreamRequest:
 					streamCh, streamErr = bifrost.startInjectedResponsesStream(req.Context, provider, config, k, req.BifrostRequest.ResponsesRequest, injectedTools, postHookRunner, postHookSpanFinalizer)
 				case isKeyScopedLookupRequest(&req.BifrostRequest):
-					streamCh, streamErr = callAcrossKeys(req.Context, k, keys, func(key schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+					streamCh, streamErr = callAcrossKeys(req.Context, k, keys, req.sessionOrigin, func(key schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 						return bifrost.handleProviderStreamRequest(provider, config, req, key, postHookRunner, postHookSpanFinalizer)
 					})
 				default:
@@ -9017,6 +9037,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (response *schemas.BifrostResponse, responseErr *schemas.BifrostError) {
+				req.sessionOrigin = nil
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
@@ -9037,6 +9058,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
+				}
+				origin := newSessionOrigin(req.Context, provider.GetProviderKey(), originalModelRequested, k.ID)
+				req.sessionOrigin = origin
+				if origin != nil {
+					defer func() {
+						origin.unarySuccess = nativeResponseSucceeded(response, responseErr)
+					}()
 				}
 				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
 					defer func() {
@@ -9181,7 +9209,7 @@ func (bifrost *Bifrost) runStreamErrorPostHooks(ctx *schemas.BifrostContext, bif
 
 // rejectUnqueuedRequest fails a request whose pre-hooks ran but which never reached a
 // worker (queue full, provider shutting down, ctx done), running the matching post-hooks.
-func (bifrost *Bifrost) rejectUnqueuedRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) rejectUnqueuedRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *sessionOrigin, *schemas.BifrostError) {
 	bifrost.releaseChannelMessage(msg)
 	bifrostErr.PopulateExtraFields(requestType, provider, model, model)
 	resp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, bifrostErr, preCount)
@@ -9192,21 +9220,21 @@ func (bifrost *Bifrost) rejectUnqueuedRequest(ctx *schemas.BifrostContext, pipel
 	}
 	drainAndAttachPluginLogs(ctx)
 	if recoveredErr == nil && resp == nil {
-		return nil, bifrostErr
+		return nil, nil, bifrostErr
 	}
-	return resp, recoveredErr
+	return resp, nil, recoveredErr
 }
 
 // rejectUnqueuedStreamRequest is rejectUnqueuedRequest for streams: it marks the stream
 // ended so plugins finalize, and wraps a recovered response in a one-chunk stream.
-func (bifrost *Bifrost) rejectUnqueuedStreamRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+func (bifrost *Bifrost) rejectUnqueuedStreamRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *sessionOrigin, *schemas.BifrostError) {
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-	resp, recoveredErr := bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, requestType, provider, model, bifrostErr)
+	resp, _, recoveredErr := bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, requestType, provider, model, bifrostErr)
 	pipeline.FinalizeStreamingPostHookSpans(ctx)
 	if recoveredErr != nil {
-		return nil, recoveredErr
+		return nil, nil, recoveredErr
 	}
-	return newBifrostMessageChan(resp), nil
+	return newBifrostMessageChan(resp), nil, nil
 }
 
 // sendWorkerError hands an error the worker produced without a provider call
@@ -10027,7 +10055,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if !ok {
 			return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesRetrieveRequest, provider.GetProviderKey())
 		}
-		retrieveResp, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		retrieveResp, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return lifecycle.ResponsesRetrieve(req.Context, k, req.BifrostRequest.ResponsesRetrieveRequest)
 		})
 		if bifrostError != nil {
@@ -10042,7 +10070,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if !ok {
 			return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesDeleteRequest, provider.GetProviderKey())
 		}
-		deleteResp, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostResponsesDeleteResponse, *schemas.BifrostError) {
+		deleteResp, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostResponsesDeleteResponse, *schemas.BifrostError) {
 			return lifecycle.ResponsesDelete(req.Context, k, req.BifrostRequest.ResponsesDeleteRequest)
 		})
 		if bifrostError != nil {
@@ -10054,7 +10082,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if !ok {
 			return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesCancelRequest, provider.GetProviderKey())
 		}
-		cancelResp, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		cancelResp, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return lifecycle.ResponsesCancel(req.Context, k, req.BifrostRequest.ResponsesCancelRequest)
 		})
 		if bifrostError != nil {
@@ -10066,7 +10094,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if !ok {
 			return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesInputItemsRequest, provider.GetProviderKey())
 		}
-		itemsResp, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostResponsesInputItemsResponse, *schemas.BifrostError) {
+		itemsResp, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostResponsesInputItemsResponse, *schemas.BifrostError) {
 			return lifecycle.ResponsesInputItems(req.Context, k, req.BifrostRequest.ResponsesInputItemsRequest)
 		})
 		if bifrostError != nil {
@@ -10171,7 +10199,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		response.VideoGenerationResponse = videoGenerationResponse
 	case schemas.VideoEditRequest:
 		originalModel := req.BifrostRequest.VideoEditRequest.Model
-		videoEditResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
+		videoEditResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
 			if len(keys) > 0 {
 				applyKeyAlias(req, k, originalModel)
 			}
@@ -10183,7 +10211,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		videoEditResponse.BackfillParams(&req.BifrostRequest)
 		response.VideoGenerationResponse = videoEditResponse
 	case schemas.VideoRetrieveRequest:
-		videoRetrieveResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
+		videoRetrieveResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
 			return provider.VideoRetrieve(req.Context, k, req.BifrostRequest.VideoRetrieveRequest)
 		})
 		if bifrostError != nil {
@@ -10191,7 +10219,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.VideoGenerationResponse = videoRetrieveResponse
 	case schemas.VideoDownloadRequest:
-		videoDownloadResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoDownloadResponse, *schemas.BifrostError) {
+		videoDownloadResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostVideoDownloadResponse, *schemas.BifrostError) {
 			return provider.VideoDownload(req.Context, k, req.BifrostRequest.VideoDownloadRequest)
 		})
 		if bifrostError != nil {
@@ -10205,7 +10233,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.VideoListResponse = videoListResponse
 	case schemas.VideoDeleteRequest:
-		videoDeleteResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoDeleteResponse, *schemas.BifrostError) {
+		videoDeleteResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostVideoDeleteResponse, *schemas.BifrostError) {
 			return provider.VideoDelete(req.Context, k, req.BifrostRequest.VideoDeleteRequest)
 		})
 		if bifrostError != nil {
@@ -10213,7 +10241,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.VideoDeleteResponse = videoDeleteResponse
 	case schemas.VideoRemixRequest:
-		videoRemixResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
+		videoRemixResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
 			return provider.VideoRemix(req.Context, k, req.BifrostRequest.VideoRemixRequest)
 		})
 		if bifrostError != nil {
@@ -10354,7 +10382,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.ContainerDeleteResponse = containerDeleteResponse
 	case schemas.ContainerFileCreateRequest:
-		containerFileCreateResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostContainerFileCreateResponse, *schemas.BifrostError) {
+		containerFileCreateResponse, bifrostError := callAcrossKeys(req.Context, key, keys, req.sessionOrigin, func(k schemas.Key) (*schemas.BifrostContainerFileCreateResponse, *schemas.BifrostError) {
 			return provider.ContainerFileCreate(req.Context, k, req.BifrostRequest.ContainerFileCreateRequest)
 		})
 		if bifrostError != nil {
@@ -11710,6 +11738,7 @@ func (bifrost *Bifrost) releaseChannelMessage(msg *ChannelMessage) {
 	msg.queueSpan = nil
 	msg.firstTokenTimeout = 0
 	msg.streamPostHooksRan = false
+	msg.sessionOrigin = nil
 	bifrost.channelMessagePool.Put(msg)
 }
 
@@ -12015,12 +12044,17 @@ func listVideosAcrossKeys(ctx *schemas.BifrostContext, provider schemas.Provider
 
 // callAcrossKeys runs a call addressing one stored object with each key until one has it, recording the key that served.
 // With no key list (a keyless provider) it is the plain call on the given key.
-func callAcrossKeys[T any](ctx *schemas.BifrostContext, key schemas.Key, keys []schemas.Key, fn func(schemas.Key) (T, *schemas.BifrostError)) (T, *schemas.BifrostError) {
+func callAcrossKeys[T any](ctx *schemas.BifrostContext, key schemas.Key, keys []schemas.Key, origin *sessionOrigin, fn func(schemas.Key) (T, *schemas.BifrostError)) (T, *schemas.BifrostError) {
 	if len(keys) == 0 {
 		return fn(key)
 	}
 	result, index, err := providerUtils.LookupAcrossKeys(ctx, keys, fn)
 	if err == nil && index >= 0 {
+		if origin != nil {
+			// Lookup completes before the worker hands its winner to the caller.
+			origin.keyID = keys[index].ID
+		}
+		ctx.ClearValue(sessionAffinityErrorKey)
 		ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, keys[index].ID)
 		ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, keys[index].Name)
 	}

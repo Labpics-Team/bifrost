@@ -386,7 +386,7 @@ func runStream(t *testing.T, names map[string]struct{}, events []*schemas.Bifros
 	for _, event := range events {
 		_, err := runner(nil, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		if err != nil {
-			require.True(t, isStreamControlSkip(err), "only skip controls are expected")
+			require.True(t, IsStreamControlSkip(err), "only skip controls are expected")
 		}
 	}
 	return sent

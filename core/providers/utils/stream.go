@@ -229,7 +229,7 @@ func (c *StreamStartupState) IsStartupError(err *schemas.BifrostError) bool {
 // ProcessAndSendBifrostError would send it. It reports true only for the
 // result that commits the attempt.
 func (c *StreamStartupState) ObserveResult(ctx context.Context, resp *schemas.BifrostResponse, err *schemas.BifrostError) bool {
-	if c.committed || c.ended || isStreamControlSkip(err) {
+	if c.committed || c.ended || IsStreamControlSkip(err) {
 		return false
 	}
 	chunk := BuildClientStreamChunk(ctx, resp, err)

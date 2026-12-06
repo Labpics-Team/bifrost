@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3907,5 +3908,930 @@ func TestSessionAffinityDeferredPlacementDoesNotReachInternalRequest(t *testing.
 	parent.RequireRequestAffinity()
 	if err := sessionAffinityPlacementError(parent); err == nil {
 		t.Fatal("adding provider state erased the original unavailable placement")
+	}
+}
+
+// TestSessionOriginRequiresSuccessfulNativeUnary exercises the worker and native
+// HTTP adapter. A passthrough error remains byte-for-byte visible without becoming
+// a successful placement; post-hook recovery is not upstream success either.
+func TestSessionOriginRequiresSuccessfulNativeUnary(t *testing.T) {
+	for _, status := range []int{200, 302, 401, 429, 500} {
+		t.Run(fmt.Sprintf("raw_status_%d", status), func(t *testing.T) {
+			body := fmt.Sprintf("{\"status\":%d}", status)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(body))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("unary-origin")
+			defer ctx.Cancel()
+			resp, bifrostErr := client.Passthrough(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4", Method: http.MethodPost, Path: "/v1/opaque", Body: []byte("{}")})
+			if bifrostErr != nil || resp == nil || resp.StatusCode != status || string(resp.Body) != body {
+				t.Fatalf("wire changed: response=%+v error=%+v", resp, bifrostErr)
+			}
+			bound, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4"))
+			if status == 200 {
+				if !found || bound != "key-a" {
+					t.Fatalf("successful native response did not bind key-a: %q, %v", bound, found)
+				}
+			} else if found {
+				t.Fatalf("failed raw HTTP %d created origin %q", status, bound)
+			}
+		})
+	}
+}
+
+type sessionOriginPlugin struct {
+	pre  func(*schemas.BifrostContext, *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error)
+	post func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error)
+}
+
+func (*sessionOriginPlugin) GetName() string { return "session-origin-test" }
+func (*sessionOriginPlugin) Cleanup() error  { return nil }
+func (*sessionOriginPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *sessionOriginPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.pre != nil {
+		return p.pre(ctx, req)
+	}
+	return req, nil, nil
+}
+func (p *sessionOriginPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if p.post != nil {
+		return p.post(ctx, resp, err)
+	}
+	return resp, err, nil
+}
+func sessionOriginSyntheticResponse() *schemas.BifrostResponse {
+	return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{Index: 0, ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("cached")}}}}},
+	}}
+}
+
+func TestSessionOriginPluginSuccessDoesNotBind(t *testing.T) {
+	for _, mode := range []string{"fallback_cache", "post_hook_recovery", "primary_cache"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			var hits []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				hits = append(hits, r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"synthetic upstream failure","type":"invalid_request_error"}}`))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+				account.AddProviderWithBaseURL(provider, 1, 1, upstream.URL)
+				account.configs[provider].NetworkConfig.MaxRetries = 0
+			}
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{{ID: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			hook := &sessionOriginPlugin{}
+			switch mode {
+			case "fallback_cache", "primary_cache":
+				hook.pre = func(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+					provider, _, _ := req.GetRequestFields()
+					if mode == "primary_cache" || provider == schemas.Anthropic {
+						return req, &schemas.LLMPluginShortCircuit{Response: sessionOriginSyntheticResponse()}, nil
+					}
+					return req, nil, nil
+				}
+			case "post_hook_recovery":
+				hook.post = func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+					if err != nil {
+						return sessionOriginSyntheticResponse(), nil, nil
+					}
+					return resp, err, nil
+				}
+			}
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{
+				Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError),
+				LLMPlugins: []schemas.LLMPlugin{&bareModelRouter{primary: schemas.OpenAI, fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude"}}}, hook},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("plugin-origin")
+			defer ctx.Cancel()
+			resp, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+			if bifrostErr != nil || resp == nil {
+				t.Fatalf("plugin result lost: %+v", bifrostErr)
+			}
+			for _, key := range []string{
+				SessionStateKey(ctx, SessionStateKindRoute, "", "gpt-4"),
+				SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4"),
+				SessionStateKey(ctx, SessionStateKindKey, string(schemas.Anthropic), "claude"),
+			} {
+				if value, found := SessionStateString(kv, key); found {
+					t.Errorf("plugin-only success created binding %q", value)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			want := 1
+			if mode == "primary_cache" {
+				want = 0
+			}
+			if len(hits) != want || (want > 0 && hits[0] != "Bearer sk-a") {
+				t.Fatalf("unexpected upstream attempts: %v", hits)
+			}
+		})
+	}
+}
+
+func TestSessionOriginStreamPreambleIsNotSuccess(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw=%v", raw), func(t *testing.T) {
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			finish := func() { releaseOnce.Do(func() { close(release) }) }
+			defer finish()
+			var preamble, ending string
+			provider, model := schemas.Anthropic, "claude"
+			if raw {
+				provider, model = schemas.OpenAI, "gpt-4"
+				preamble = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n"
+				ending = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"synthetic failure\"}}\n\n"
+			} else {
+				preamble = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"
+				ending = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"synthetic failure\"}}\n\n"
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(preamble))
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = w.Write([]byte(ending))
+				w.(http.Flusher).Flush()
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(provider, 1, 1, upstream.URL)
+			account.configs[provider].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(provider, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("stream-origin")
+			defer ctx.Cancel()
+			var stream chan *schemas.BifrostStreamChunk
+			var bifrostErr *schemas.BifrostError
+			if raw {
+				stream, bifrostErr = client.PassthroughStream(ctx, provider, &schemas.BifrostPassthroughRequest{Provider: provider, Model: model, Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+			} else {
+				stream, bifrostErr = client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+			}
+			if bifrostErr != nil {
+				finish()
+				t.Fatalf("startup should retain native stream behavior: %+v", bifrostErr)
+			}
+			key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)
+			early, earlyBound := SessionStateString(kv, key)
+			finish()
+			var rawBody strings.Builder
+			sawError := false
+			for chunk := range stream {
+				if chunk == nil {
+					continue
+				}
+				if chunk.BifrostPassthroughResponse != nil {
+					rawBody.Write(chunk.BifrostPassthroughResponse.Body)
+				}
+				if chunk.BifrostError != nil {
+					sawError = true
+				}
+			}
+			if raw && rawBody.String() != preamble+ending {
+				t.Fatalf("raw wire changed: %q", rawBody.String())
+			}
+			if !raw && !sawError {
+				t.Fatal("native error disappeared")
+			}
+			if earlyBound {
+				t.Errorf("stream startup bound %q before useful output", early)
+			}
+			if bound, found := SessionStateString(kv, key); found {
+				t.Errorf("stream error without output created origin %q", bound)
+			}
+		})
+	}
+}
+
+func BenchmarkSessionOriginNativeRequest(b *testing.B) {
+	for _, session := range []bool{false, true} {
+		for _, streaming := range []bool{false, true} {
+			b.Run(fmt.Sprintf("session=%v/stream=%v", session, streaming), func(b *testing.B) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if streaming {
+						sseHandler(
+							`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}`,
+							`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+				}))
+				defer upstream.Close()
+				account := NewMockAccount()
+				account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+				account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+				account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+				client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: newMockKVStore(), Logger: NewDefaultLogger(schemas.LogLevelError)})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer client.Shutdown()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					if session {
+						ctx.SetValue(schemas.BifrostContextKeySessionID, "benchmark-origin")
+					}
+					req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}}
+					if streaming {
+						ch, err := client.ChatCompletionStreamRequest(ctx, req)
+						if err != nil {
+							ctx.Cancel()
+							b.Fatal(err)
+						}
+						for range ch {
+						}
+					} else {
+						if _, err := client.ChatCompletionRequest(ctx, req); err != nil {
+							ctx.Cancel()
+							b.Fatal(err)
+						}
+					}
+					ctx.Cancel()
+				}
+				b.StopTimer()
+			})
+		}
+	}
+}
+
+type sessionOriginForwardingPolicy struct {
+	schemas.SessionAffinity
+	observed func(schemas.RouteOutcome)
+}
+
+func (p *sessionOriginForwardingPolicy) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
+	p.SessionAffinity.Observe(ctx, requested, outcome)
+	if p.observed != nil {
+		p.observed(outcome)
+	}
+}
+
+func TestSessionOriginSnapshotKeepsIdentityAndGeneration(t *testing.T) {
+	kv := newMockKVStore()
+	policy := testAffinity(kv)
+	requested := routeOf("", "gpt-4")
+	served := routeOf(schemas.OpenAI, "gpt-4")
+	ctx := attributed(sessionCtx("original-session"), "original-vk", "original-user")
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeySessionTTL, 3*time.Minute)
+	stampRequestedRoute(ctx, requested)
+	policy.ResolveRoute(ctx, requested, []schemas.Route{served})
+	policy.ResolveKey(ctx, served.Provider, served.Model, sessionTestPool)
+	policy.Observe(ctx, requested, servedBy(served, "key-a", false))
+	policy.ResolveRoute(ctx, requested, []schemas.Route{served})
+	policy.ResolveKey(ctx, served.Provider, served.Model, sessionTestPool)
+	origin := newSessionOrigin(ctx, served.Provider, served.Model, "key-b")
+	if origin == nil {
+		t.Fatal("missing participating origin")
+	}
+	routeKey, keyKey := origin.routeKey, origin.keyKey
+
+	// Another completed turn wins before this stream's late output. Neither a
+	// changed request context nor a newer generation grants this old origin CAS.
+	other := attributed(sessionCtx("original-session"), "original-vk", "original-user")
+	defer other.Cancel()
+	policy.ResolveRoute(other, requested, []schemas.Route{served})
+	policy.ResolveKey(other, served.Provider, served.Model, sessionTestPool)
+	policy.Observe(other, requested, servedBy(served, "key-c", false))
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "different-session")
+	ctx.SetValue(schemas.BifrostContextKeySessionTTL, time.Hour)
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "forged-later-key")
+	ctx.Grant().SetIdentity(&stubIdentity{virtualKeyID: "different-vk", userID: "different-user"})
+	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{})
+	client := &Bifrost{sessionAffinity: &sessionOriginForwardingPolicy{SessionAffinity: policy}}
+	client.observeSessionOrigin(ctx, requested, origin, false, false)
+	if value, _ := SessionStateString(kv, keyKey); value != "key-c" {
+		t.Fatalf("late origin replaced winner: %q", value)
+	}
+	if value, _ := SessionStateString(kv, routeKey); value != RouteStateValue(served) {
+		t.Fatalf("original namespace changed: %q", value)
+	}
+	if value, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(served.Provider), served.Model)); found {
+		t.Fatalf("late origin leaked into new identity: %q", value)
+	}
+	if origin.keyID != "key-b" || origin.ttl != 3*time.Minute {
+		t.Fatalf("origin was mutable: %+v", origin)
+	}
+}
+
+func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
+	for _, mode := range []string{"matching", "other_attempt", "startup_only", "opaque_eof", "cancel_full_buffer"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := sessionCtx("relay-" + mode)
+			defer ctx.Cancel()
+			kv := newMockKVStore()
+			policy := testAffinity(kv)
+			served := routeOf(schemas.OpenAI, "gpt-4")
+			stampRequestedRoute(ctx, served)
+			policy.ResolveKey(ctx, served.Provider, served.Model, sessionTestPool)
+			origin := newSessionOrigin(ctx, served.Provider, served.Model, "key-a")
+			done := make(chan schemas.RouteOutcome, 2)
+			client := &Bifrost{sessionAffinity: &sessionOriginForwardingPolicy{SessionAffinity: policy, observed: func(outcome schemas.RouteOutcome) { done <- outcome }}}
+			source := make(chan *schemas.BifrostStreamChunk, 2)
+			switch mode {
+			case "matching":
+				source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
+			case "other_attempt":
+				source <- &schemas.BifrostStreamChunk{StreamOrigin: newSessionOrigin(ctx, served.Provider, served.Model, "key-b")}
+			case "startup_only":
+				source <- &schemas.BifrostStreamChunk{}
+			case "opaque_eof":
+				source <- &schemas.BifrostStreamChunk{BifrostPassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte("opaque")}}
+				origin.completed.Store(true)
+			case "cancel_full_buffer":
+				source <- &schemas.BifrostStreamChunk{}
+				source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
+			}
+			close(source)
+			stream := client.finishSessionStream(ctx, source, served, &served, origin, false, false, nil)
+			if mode == "cancel_full_buffer" {
+				// Do not make room for the marked chunk. Cancellation must
+				// terminate the relay and report no served origin.
+				deadline := time.After(time.Second)
+				for len(stream) != 1 {
+					select {
+					case <-deadline:
+						t.Fatal("relay did not fill its bounded slot")
+					default:
+						time.Sleep(time.Millisecond)
+					}
+				}
+				ctx.Cancel()
+				select {
+				case outcome := <-done:
+					if outcome.Served != nil {
+						t.Fatal("a blocked, cancelled handoff bound origin")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("cancelled relay did not finish")
+				}
+			}
+			for range stream {
+			}
+			bound, found := SessionStateString(kv, origin.keyKey)
+			want := mode == "matching" || mode == "opaque_eof"
+			if found != want || (want && bound != "key-a") {
+				t.Fatalf("mode %s binding=%q found=%v", mode, bound, found)
+			}
+			if mode != "cancel_full_buffer" {
+				select {
+				case <-done:
+				default:
+					t.Fatal("outcome not reported")
+				}
+			}
+			select {
+			case <-done:
+				t.Fatal("outcome reported more than once")
+			default:
+			}
+		})
+	}
+}
+
+func TestSessionOriginNativeOutputSurvivesLaterFailure(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw=%v", raw), func(t *testing.T) {
+			provider, model := schemas.Anthropic, "claude"
+			wire := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"synthetic late failure\"}}\n\n"
+			if raw {
+				provider, model = schemas.OpenAI, "gpt-4"
+				wire = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"synthetic late failure\"}}\n\n"
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(wire))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(provider, 1, 1, upstream.URL)
+			account.configs[provider].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(provider, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("useful-before-error")
+			defer ctx.Cancel()
+			var stream chan *schemas.BifrostStreamChunk
+			var bifrostErr *schemas.BifrostError
+			if raw {
+				stream, bifrostErr = client.PassthroughStream(ctx, provider, &schemas.BifrostPassthroughRequest{Model: model, Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+			} else {
+				stream, bifrostErr = client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+			}
+			if bifrostErr != nil {
+				t.Fatalf("useful native output lost: %+v", bifrostErr)
+			}
+			var rawBody strings.Builder
+			sawOutput, sawError := false, false
+			for chunk := range stream {
+				if chunk == nil {
+					continue
+				}
+				if chunk.BifrostPassthroughResponse != nil {
+					rawBody.Write(chunk.BifrostPassthroughResponse.Body)
+					sawOutput = sawOutput || chunk.BifrostPassthroughResponse.HasOutput
+					sawError = sawError || chunk.BifrostPassthroughResponse.GetProviderError() != nil
+				}
+				if chunk.BifrostChatResponse != nil {
+					for _, choice := range chunk.BifrostChatResponse.Choices {
+						sawOutput = sawOutput || (choice.ChatStreamResponseChoice != nil && choice.Delta.Content != nil && *choice.Delta.Content == "hello")
+					}
+				}
+				sawError = sawError || chunk.BifrostError != nil
+			}
+			if !sawOutput || !sawError {
+				t.Fatalf("did not preserve output then error: output=%v error=%v", sawOutput, sawError)
+			}
+			if raw && rawBody.String() != wire {
+				t.Fatalf("raw bytes changed: %q", rawBody.String())
+			}
+			if bound, _ := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(provider), model)); bound != "key-a" {
+				t.Fatalf("already handed-off native output lost origin: %q", bound)
+			}
+		})
+	}
+}
+
+func TestSessionOriginPostHookOutcomeDoesNotInventOrigin(t *testing.T) {
+	for _, status := range []int{0, 302, 403, 500} {
+		t.Run(fmt.Sprintf("unary_status_%d", status), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{\"ok\":true}"))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+				if status == 0 {
+					return nil, nil, nil
+				}
+				copy := *response
+				raw := *response.PassthroughResponse
+				raw.StatusCode = status
+				copy.PassthroughResponse = &raw
+				return &copy, err, nil
+			}}
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, LLMPlugins: []schemas.LLMPlugin{hook}, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("post-hook-unary-origin")
+			defer ctx.Cancel()
+			response, bifrostErr := client.Passthrough(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Model: "gpt-4", Method: http.MethodPost, Path: "/v1/opaque", Body: []byte("{}")})
+			if (status == 0 && (response != nil || bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 502)) || (status != 0 && (bifrostErr != nil || response == nil || response.StatusCode != status)) {
+				t.Fatalf("post-hook result changed: %+v %+v", response, bifrostErr)
+			}
+			if value, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")); found {
+				t.Fatalf("post-hook failure/suppression created origin: %q", value)
+			}
+		})
+	}
+	t.Run("stream_http_error", func(t *testing.T) {
+		wire := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(wire))
+		}))
+		defer upstream.Close()
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+		account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+		hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+			if response == nil || response.PassthroughResponse == nil {
+				return response, err, nil
+			}
+			copy := *response
+			raw := *response.PassthroughResponse
+			raw.StatusCode = http.StatusForbidden
+			copy.PassthroughResponse = &raw
+			return &copy, err, nil
+		}}
+		kv := newMockKVStore()
+		client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, LLMPlugins: []schemas.LLMPlugin{hook}, Logger: NewDefaultLogger(schemas.LogLevelError)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown()
+		ctx := sessionCtx("post-hook-stream-origin")
+		defer ctx.Cancel()
+		stream, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+		if bifrostErr != nil {
+			t.Fatal(bifrostErr)
+		}
+		var body strings.Builder
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostPassthroughResponse != nil {
+				if chunk.BifrostPassthroughResponse.StatusCode != http.StatusForbidden {
+					t.Fatal("hook status lost")
+				}
+				body.Write(chunk.BifrostPassthroughResponse.Body)
+			}
+		}
+		if body.String() != wire {
+			t.Fatalf("hook stream bytes changed: %q", body.String())
+		}
+		if value, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")); found {
+			t.Fatalf("post-hook HTTP failure created origin: %q", value)
+		}
+	})
+}
+
+func TestSessionOriginSkippedAndBufferedNativeOutput(t *testing.T) {
+	for _, mode := range []string{"skip_preamble", "buffer_content", "buffer_then_error"} {
+		t.Run(mode, func(t *testing.T) {
+			wire := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"
+			if mode == "buffer_then_error" {
+				wire += "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"synthetic late failure\"}}\n\n"
+			} else {
+				wire += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(wire))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.Anthropic, 1, 1, upstream.URL)
+			account.configs[schemas.Anthropic].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			var buffered *schemas.BifrostResponse
+			skipped := false
+			hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+				if mode == "skip_preamble" && !skipped && err == nil && response != nil && !response.HasStreamOutput() {
+					skipped = true
+					return nil, &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: schemas.Ptr(true)}}, nil
+				}
+				if mode != "skip_preamble" {
+					if buffered != nil {
+						result := buffered
+						buffered = nil
+						return result, nil, nil
+					}
+					if err == nil && response.HasStreamOutput() {
+						buffered = response
+						skipped = true
+						return nil, &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: schemas.Ptr(true)}}, nil
+					}
+				}
+				return response, err, nil
+			}}
+			kv := newMockKVStore()
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, LLMPlugins: []schemas.LLMPlugin{hook}, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("filtered-native-origin")
+			defer ctx.Cancel()
+			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+			if bifrostErr != nil {
+				t.Fatal(bifrostErr)
+			}
+			sawOutput := false
+			for chunk := range stream {
+				if chunk != nil && chunk.BifrostChatResponse != nil {
+					for _, choice := range chunk.BifrostChatResponse.Choices {
+						sawOutput = sawOutput || (choice.ChatStreamResponseChoice != nil && choice.Delta.Content != nil && *choice.Delta.Content == "hello")
+					}
+				}
+			}
+			if !skipped || !sawOutput {
+				t.Fatalf("test did not exercise hook: skipped=%v output=%v", skipped, sawOutput)
+			}
+			bound, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.Anthropic), "claude"))
+			if mode == "buffer_then_error" {
+				if found {
+					t.Fatalf("native failure recovered by hook created origin: %q", bound)
+				}
+			} else if !found || bound != "key-a" {
+				t.Fatalf("successful filtered native output did not bind origin: %q, %v", bound, found)
+			}
+		})
+	}
+}
+
+func TestSessionOriginLookupUsesActualCredential(t *testing.T) {
+	for _, lookup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lookup=%v", lookup), func(t *testing.T) {
+			ctx := sessionCtx("lookup-origin")
+			defer ctx.Cancel()
+			requested := schemas.Route{Provider: schemas.OpenAI, Model: "gpt-4"}
+			stampRequestedRoute(ctx, requested)
+			kv := newMockKVStore()
+			policy := NewSessionAffinity(kv, NewDefaultLogger(schemas.LogLevelError))
+			client := &Bifrost{sessionAffinity: policy}
+			origin := newSessionOrigin(ctx, schemas.OpenAI, "gpt-4", "")
+			if lookup {
+				keys := []schemas.Key{{ID: "key-a"}, {ID: "key-b"}}
+				var seen []string
+				got, err := callAcrossKeys(ctx, schemas.Key{}, keys, origin, func(key schemas.Key) (string, *schemas.BifrostError) {
+					seen = append(seen, key.ID)
+					if key.ID == "key-a" {
+						return "", &schemas.BifrostError{StatusCode: schemas.Ptr(404), Error: &schemas.ErrorField{Message: "not here"}}
+					}
+					return "stored-object", nil
+				})
+				if err != nil || got != "stored-object" || strings.Join(seen, ",") != "key-a,key-b" {
+					t.Fatalf("lookup did not use both keys: result=%q err=%+v keys=%v", got, err, seen)
+				}
+			}
+			// A later hook can change display metadata; it cannot change the worker receipt.
+			ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "unrelated-key")
+			origin.unarySuccess = true
+			client.finishSessionUnary(ctx, requested, &requested, origin, false, false, sessionOriginSyntheticResponse(), nil)
+			bound, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4"))
+			if lookup {
+				if !found || bound != "key-b" {
+					t.Fatalf("lookup winner not bound: %q, %v", bound, found)
+				}
+			} else if found {
+				t.Fatalf("multi-key operation invented an origin: %q", bound)
+			}
+		})
+	}
+}
+
+func TestSessionOriginRecognizedPreambleEOFDoesNotBind(t *testing.T) {
+	wire := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(wire))
+	}))
+	defer upstream.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	kv := newMockKVStore()
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	ctx := sessionCtx("preamble-eof-origin")
+	defer ctx.Cancel()
+	stream, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+	if bifrostErr != nil {
+		t.Fatal(bifrostErr)
+	}
+	var body strings.Builder
+	for chunk := range stream {
+		if chunk != nil && chunk.BifrostPassthroughResponse != nil {
+			body.Write(chunk.BifrostPassthroughResponse.Body)
+		}
+	}
+	if body.String() != wire {
+		t.Fatalf("preamble bytes changed: %q", body.String())
+	}
+	if bound, found := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")); found {
+		t.Fatalf("recognized preamble-only EOF created origin: %q", bound)
+	}
+}
+
+func TestSessionOriginLateParticipationCannotReusePreviousAttempt(t *testing.T) {
+	for _, derived := range []bool{false, true} {
+		t.Run(fmt.Sprintf("derived=%v", derived), func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{\"native\":true}"))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			cached := false
+			hook := &sessionOriginPlugin{pre: func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+				if !cached {
+					return req, nil, nil
+				}
+				ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+				return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte("{\"cache\":true}")}}}, nil
+			}}
+			kv := newMockKVStore()
+			var outcomes []schemas.RouteOutcome
+			policy := &sessionOriginForwardingPolicy{SessionAffinity: NewSessionAffinity(kv, NewDefaultLogger(schemas.LogLevelError)), observed: func(outcome schemas.RouteOutcome) { outcomes = append(outcomes, outcome) }}
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, SessionAffinity: policy, LLMPlugins: []schemas.LLMPlugin{hook}, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := sessionCtx("late-participation")
+			defer ctx.Cancel()
+			request := func() *schemas.BifrostPassthroughRequest {
+				return &schemas.BifrostPassthroughRequest{Model: "gpt-4", Method: http.MethodPost, Path: "/v1/opaque", Body: []byte("{}")}
+			}
+			first, firstErr := client.Passthrough(ctx, schemas.OpenAI, request())
+			if firstErr != nil || first == nil || len(outcomes) != 1 || outcomes[0].Served == nil {
+				t.Fatalf("native setup failed: response=%+v err=%+v observations=%v", first, firstErr, outcomes)
+			}
+			next := ctx
+			if derived {
+				next = schemas.NewBifrostContext(ctx, time.Time{})
+				defer next.Cancel()
+			}
+			next.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+			cached = true
+			second, secondErr := client.Passthrough(next, schemas.OpenAI, request())
+			if secondErr != nil || second == nil || string(second.Body) != "{\"cache\":true}" || calls.Load() != 1 {
+				t.Fatalf("cache path changed: response=%+v err=%+v calls=%d", second, secondErr, calls.Load())
+			}
+			if len(outcomes) != 2 || outcomes[1].Served != nil || outcomes[1].KeyID != "" {
+				t.Fatalf("cache answer inherited previous attempt origin: %+v", outcomes)
+			}
+		})
+	}
+}
+
+func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		concurrent, outside bool
+	}{{"observed", false, false}, {"newer_generation", true, false}, {"bound_outside_pool", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			concurrent := tc.concurrent
+			ctx := sessionCtx("lookup-generation")
+			defer ctx.Cancel()
+			kv := newMockKVStore()
+			key := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "")
+			kv.SetWithTTL(key, "key-a", time.Hour)
+			var mu sync.Mutex
+			var calls []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				credential := r.Header.Get("Authorization")
+				mu.Lock()
+				calls = append(calls, credential)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if credential == "Bearer sk-a" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte("{\"error\":{\"message\":\"response not here\",\"type\":\"not_found_error\"}}"))
+					return
+				}
+				if concurrent {
+					kv.SetWithTTL(key, "key-c", time.Hour)
+				}
+				_, _ = w.Write([]byte("{\"id\":\"resp-b\",\"object\":\"response\",\"model\":\"gpt-4\",\"status\":\"completed\",\"output\":[]}"))
+			}))
+			defer upstream.Close()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			keys := []schemas.Key{
+				{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				{ID: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+			}
+			if tc.outside {
+				keys = keys[1:]
+			}
+			account.SetKeysForProvider(schemas.OpenAI, keys)
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			response, bifrostErr := client.ResponsesRetrieveRequest(ctx, &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp-b"})
+			if bifrostErr != nil || response == nil || response.ID == nil || *response.ID != "resp-b" {
+				t.Fatalf("native lookup failed: response=%+v err=%+v", response, bifrostErr)
+			}
+			mu.Lock()
+			seen := strings.Join(calls, ",")
+			mu.Unlock()
+			expected := "Bearer sk-a,Bearer sk-b"
+			if tc.outside {
+				expected = "Bearer sk-b"
+			}
+			if seen != expected {
+				t.Fatalf("lookup order changed: %q", seen)
+			}
+			if ctx.Value(sessionAffinityErrorKey) != nil {
+				t.Fatal("confirmed lookup retained a stale placement refusal")
+			}
+			bound, _ := SessionStateString(kv, key)
+			want := "key-b"
+			if concurrent {
+				want = "key-c"
+			}
+			if bound != want {
+				t.Fatalf("confirmed lookup did not respect observed generation: got=%q want=%q", bound, want)
+			}
+		})
+	}
+}
+
+func TestSessionOriginRawSkippedOutputStillBinds(t *testing.T) {
+	first := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n"
+	second := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"synthetic late failure\"}}}\n\n"
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	var fixtureTimedOut atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(first))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+			fixtureTimedOut.Store(true)
+		}
+		_, _ = w.Write([]byte(second))
+		w.(http.Flusher).Flush()
+	}))
+	defer upstream.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	skipped := false
+	hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+		if !skipped && err == nil && response.HasStreamOutput() {
+			skipped = true
+			unblock()
+			return nil, &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: schemas.Ptr(true)}}, nil
+		}
+		return response, err, nil
+	}}
+	kv := newMockKVStore()
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, LLMPlugins: []schemas.LLMPlugin{hook}, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	ctx := sessionCtx("raw-output-skip")
+	defer ctx.Cancel()
+	stream, bifrostErr := client.PassthroughStream(ctx, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+	if bifrostErr != nil {
+		t.Fatal(bifrostErr)
+	}
+	var body strings.Builder
+	sawError := false
+	for chunk := range stream {
+		if chunk != nil && chunk.BifrostPassthroughResponse != nil {
+			body.Write(chunk.BifrostPassthroughResponse.Body)
+			sawError = sawError || chunk.BifrostPassthroughResponse.GetProviderError() != nil
+		}
+	}
+	if !skipped || fixtureTimedOut.Load() || body.String() != second || !sawError {
+		t.Fatalf("raw split fixture failed: skip=%v timeout=%v wire=%q error=%v", skipped, fixtureTimedOut.Load(), body.String(), sawError)
+	}
+	if bound, _ := SessionStateString(kv, SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")); bound != "key-a" {
+		t.Fatalf("later native useful output did not establish origin after SkipStream: %q", bound)
 	}
 }

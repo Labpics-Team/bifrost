@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -225,6 +227,12 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	}
 	ttl := sessionTTLFromContext(ctx)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	origin, _ := outcome.Origin.(*sessionOrigin)
+	if origin != nil && outcome.Served != nil && origin.requested == requested && origin.served == *outcome.Served {
+		ttl, resolved = origin.ttl, origin.resolved
+	} else {
+		origin = nil
+	}
 
 	if outcome.Served == nil {
 		if !cancelledByCaller(outcome.Err) && (resolved.route != "" || resolved.keyID != "") {
@@ -237,7 +245,12 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	// Only a request that left the provider to routing binds a route; one that named it has
 	// nothing to remember at that level, even when a fallback served.
 	if requested.Provider == "" {
-		routeKey := SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
+		var routeKey string
+		if origin != nil {
+			routeKey = origin.routeKey
+		} else {
+			routeKey = SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
+		}
 		if outcome.DirectKey && outcome.Fallback {
 			// The fallback says nothing about where the caller's own key works.
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Fallback %s served %s without the caller's own key, so the session does not change its provider binding", RouteStateValue(served), requested.Model))
@@ -247,7 +260,12 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		}
 	}
 	if outcome.KeyID != "" {
-		key := SessionStateKey(ctx, SessionStateKindKey, string(served.Provider), served.Model)
+		var key string
+		if origin != nil {
+			key = origin.keyKey
+		} else {
+			key = SessionStateKey(ctx, SessionStateKindKey, string(served.Provider), served.Model)
+		}
 		var observed sessionBinding
 		if resolved.keyObservedRoute.Provider == served.Provider && resolved.keyObservedRoute.Model == served.Model {
 			observed = resolved.keyObserved
@@ -581,4 +599,179 @@ func sessionStateValue(raw any) string {
 		}
 	}
 	return value
+}
+
+// sessionOrigin is a worker-owned receipt for one native attempt. Identity and
+// store generations are frozen before dispatch; only stream progress is atomic.
+// It retains no request, channel message, body or credential value.
+type sessionOrigin struct {
+	requested        schemas.Route
+	served           schemas.Route
+	keyID            string
+	routeKey         string
+	keyKey           string
+	resolved         sessionResolution
+	ttl              time.Duration
+	unarySuccess     bool
+	nativeUsefulSeen atomic.Bool
+	outputMarked     atomic.Bool
+	failed           atomic.Bool
+	completed        atomic.Bool
+}
+
+func newSessionOrigin(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string) *sessionOrigin {
+	if !schemas.IsSessionAffinityActive(ctx) {
+		return nil
+	}
+	requested := requestedRouteFromContext(ctx)
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	origin := &sessionOrigin{
+		requested: requested,
+		served:    schemas.Route{Provider: provider, Model: model},
+		keyID:     keyID,
+		keyKey:    SessionStateKey(ctx, SessionStateKindKey, string(provider), model),
+		resolved:  resolved,
+		ttl:       sessionTTLFromContext(ctx),
+	}
+	if requested.Provider == "" {
+		origin.routeKey = SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
+	}
+	return origin
+}
+
+// A raw HTTP redirect or error remains a raw response on the wire, but is not
+// evidence that this credential successfully served the request.
+func nativeResponseSucceeded(response *schemas.BifrostResponse, err *schemas.BifrostError) bool {
+	if err != nil || response == nil {
+		return false
+	}
+	if raw := response.PassthroughResponse; raw != nil {
+		return raw.StatusCode >= 200 && raw.StatusCode < 300 && raw.GetProviderError() == nil
+	}
+	return true
+}
+
+func (origin *sessionOrigin) observeNativeStream(result *schemas.BifrostResponse, err *schemas.BifrostError) bool {
+	if origin == nil {
+		return false
+	}
+	// The passthrough producer records HasOutput in frame order. A coalesced
+	// output-then-error read can contain both useful output and a later error.
+	useful := !origin.failed.Load() && err == nil && result.HasStreamOutput()
+	if useful {
+		origin.nativeUsefulSeen.Store(true)
+	}
+	if (err != nil && !providerUtils.IsStreamControlSkip(err)) || (result != nil && result.PassthroughResponse.GetProviderError() != nil) {
+		origin.failed.Store(true)
+	}
+	// Hooks may buffer a useful event and return it on a later successful event.
+	// An error recovered by a hook cannot use that earlier suppressed evidence.
+	return useful || (origin.nativeUsefulSeen.Load() && !origin.failed.Load())
+}
+
+func (origin *sessionOrigin) markStreamOutput(nativeEligible, nativeCompleted bool, response *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostResponse {
+	if origin == nil {
+		return response
+	}
+	if providerUtils.IsStreamControlSkip(err) {
+		return response
+	}
+	rawSuccess := response == nil || response.PassthroughResponse == nil ||
+		(response.PassthroughResponse.StatusCode >= 200 && response.PassthroughResponse.StatusCode < 300)
+	if err != nil || !rawSuccess || (response != nil && response.PassthroughResponse.GetProviderError() != nil) {
+		origin.failed.Store(true)
+	}
+	if nativeCompleted && err == nil && response != nil && response.PassthroughResponse != nil && !response.PassthroughResponse.OutputTracked && nativeResponseSucceeded(response, nil) && !origin.failed.Load() {
+		origin.completed.Store(true)
+	}
+	if nativeEligible && err == nil && rawSuccess && response.HasStreamOutput() && origin.outputMarked.CompareAndSwap(false, true) {
+		// Post-hooks may retain their response. Mark a private outer copy, never
+		// mutate the shared object or copy any payload. The client chunk carries
+		// this exact capability even when raw logging fields are stripped.
+		marked := *response
+		marked.StreamOrigin = origin
+		return &marked
+	}
+	return response
+}
+
+func (bifrost *Bifrost) observeSessionOrigin(ctx *schemas.BifrostContext, requested schemas.Route, origin *sessionOrigin, fallback, directKey bool) {
+	outcome := schemas.RouteOutcome{Served: &origin.served, Fallback: fallback, DirectKey: directKey, Origin: origin}
+	if !(directKey && !fallback) {
+		outcome.KeyID = origin.keyID
+	}
+	bifrost.sessionAffinity.Observe(ctx, requested, outcome)
+}
+
+func (bifrost *Bifrost) finishSessionUnary(ctx *schemas.BifrostContext, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, response *schemas.BifrostResponse, err *schemas.BifrostError) {
+	if !schemas.IsSessionAffinityActive(ctx) {
+		return
+	}
+	if served != nil && nativeResponseSucceeded(response, err) && ctx.Err() == nil && origin != nil && origin.unarySuccess {
+		bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
+		return
+	}
+	bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, err)
+}
+
+// finishSessionStream forwards only a session-participating winner. Origin is
+// committed after its marked native output enters the client channel. Unknown
+// raw formats can establish origin at a successful EOF; startup alone cannot.
+// The relay keeps one queued chunk and stops on the existing request cancellation.
+func (bifrost *Bifrost) finishSessionStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, err *schemas.BifrostError) chan *schemas.BifrostStreamChunk {
+	if !schemas.IsSessionAffinityActive(ctx) {
+		return source
+	}
+	if err != nil || served == nil || source == nil || origin == nil {
+		bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, err)
+		return source
+	}
+	output := make(chan *schemas.BifrostStreamChunk, 1)
+	go func() {
+		defer close(output)
+		bound := false
+		var finalErr *schemas.BifrostError
+		defer func() {
+			if !bound {
+				bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, finalErr)
+			}
+		}()
+		bind := func() {
+			if !bound {
+				bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
+				bound = true
+			}
+		}
+		for {
+			select {
+			case chunk, ok := <-source:
+				if !ok {
+					// Observe before close(output): an owned outer stream cancels
+					// its context as soon as it sees that close.
+					if ctx.Err() == nil && finalErr == nil && origin.completed.Load() && !origin.failed.Load() {
+						bind()
+					}
+					return
+				}
+				if chunk != nil {
+					if chunk.BifrostError != nil {
+						finalErr = chunk.BifrostError
+					} else if err := chunk.BifrostPassthroughResponse.GetProviderError(); err != nil {
+						finalErr = err
+					}
+				}
+				select {
+				case output <- chunk:
+					if chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin {
+						bind()
+					}
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return output
 }

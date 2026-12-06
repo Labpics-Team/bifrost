@@ -3757,6 +3757,7 @@ func BuildClientStreamChunk(ctx context.Context, processedResponse *schemas.Bifr
 	drop := dropReq || dropResp
 	streamResponse := &schemas.BifrostStreamChunk{}
 	if processedResponse != nil {
+		streamResponse.StreamOrigin = processedResponse.StreamOrigin
 		streamResponse.BifrostTextCompletionResponse = processedResponse.TextCompletionResponse
 		streamResponse.BifrostChatResponse = processedResponse.ChatResponse
 		streamResponse.BifrostResponsesStreamResponse = processedResponse.ResponsesStreamResponse
@@ -4769,7 +4770,7 @@ func CreateBifrostChatCompletionChunkResponse(
 
 // HandleStreamControlSkip checks if the stream control should be skipped.
 func HandleStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
-	if !isStreamControlSkip(bifrostErr) {
+	if !IsStreamControlSkip(bifrostErr) {
 		return false
 	}
 	if bifrostErr.StreamControl.LogError != nil && *bifrostErr.StreamControl.LogError {
@@ -4778,8 +4779,8 @@ func HandleStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
 	return true
 }
 
-// isStreamControlSkip reports whether a plugin asked for this chunk to be dropped from the stream.
-func isStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
+// IsStreamControlSkip reports whether a plugin asked for this chunk to be dropped from the stream.
+func IsStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
 	return bifrostErr != nil && bifrostErr.StreamControl != nil &&
 		bifrostErr.StreamControl.SkipStream != nil && *bifrostErr.StreamControl.SkipStream
 }

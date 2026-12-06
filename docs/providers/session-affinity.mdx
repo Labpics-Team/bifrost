@@ -56,11 +56,15 @@ Within the provider that serves the request, the key that last served the sessio
 
 A provider with one eligible key still follows an existing binding and refreshes its TTL after a served request. Adding a second key does not move an active session off its first key. New sessions choose from the eligible pool.
 
-A key disabled, removed or no longer allowed for the model cannot be used. For a request without provider state, selection can choose another key and replace the old binding after success. A failed or cancelled detour leaves the old binding intact. A request carrying provider state keeps its known placement or returns `409 session_affinity_unavailable`; eligibility alone does not establish that another key can continue it.
+A key disabled, removed or no longer allowed for the model cannot be used. For a request without provider state, selection can choose another key and replace the old binding after success. A detour that fails or is cancelled before a confirmed native outcome leaves the old binding intact. A request carrying provider state keeps its known placement or returns `409 session_affinity_unavailable`; eligibility alone does not establish that another key can continue it.
 
 ## Lifecycle of a binding
 
-Bindings are created or moved only when a request is served. Every known binding survives a failed or cancelled request, including requests without provider state, until a successful replacement or TTL expiry. A failure never binds a provider or key that did not deliver. Keeping the observed binding also lets a concurrent successful request compare and replace that same generation; a failure cannot erase the origin needed by a later stateful turn. The native store applies successful updates only to the generation the request observed; a late outcome cannot replace or refresh a newer binding.
+Bindings are created or moved only after a confirmed native outcome. A unary response must come from the current provider attempt and remain successful after post-hooks. A plugin or cache answer, a native failure recovered by a hook, a suppressed response, or raw HTTP outside the 2xx range does not establish a new origin.
+
+For streams, the first useful native output handed to the gateway's client stream confirms the origin. Startup, role-only, usage-only and empty events do not. If the provider integration cannot identify useful output for an opaque stream format, a successful EOF without an observed error can confirm it; a recognized stream that ends after only preamble events cannot. A later error or cancellation does not undo an origin established by useful output already handed off. This is a gateway channel handoff, not proof of receipt over the client's network connection.
+
+Every known binding survives a failure or cancellation before that confirmed outcome, including requests without provider state, until a successful replacement or TTL expiry. Keeping the observed binding also lets a concurrent successful request compare and replace that same generation; a failed attempt cannot erase the origin needed by a later stateful turn. Core captures the native attempt's route, actual key, session namespace, TTL and observed generations before handing the result out. A cache answer cannot inherit an earlier attempt's origin from a reused context. The native store applies successful updates only to the generation the request observed; a late outcome cannot replace or refresh a newer binding.
 
 | Event | Provider binding | Key binding |
 | --- | --- | --- |
@@ -71,7 +75,9 @@ Bindings are created or moved only when a request is served. Every known binding
 | Request without provider state moved to a sibling key after a rate limit or per-key refusal | TTL refreshed | Moved to the sibling that served |
 | First provider served on the caller's direct key | Written or refreshed (bare model only) | Not written |
 | Served on an explicit caller or routing-rule key pin | Written only if none exists (bare model only) | Written only if none exists; an existing binding is not replaced or refreshed |
-| Request failed or was cancelled, with or without provider state | Unchanged | Unchanged |
+| Request failed or was cancelled before a confirmed native outcome, with or without provider state | Unchanged | Unchanged |
+| Stream failed or was cancelled after useful native output was handed off | The confirmed route remains | The confirmed key remains |
+| Plugin/cache answer, hook recovery of a native failure, or recognized stream with only preamble events | Unchanged | Unchanged |
 | Governance refused the request before routing | Unchanged | Unchanged |
 | Bound route or key is outside the eligible chain or pool | Kept until a successful replacement; provider state requires a confirmed placement or returns `409` | Kept until a successful replacement; provider state requires a confirmed placement or returns `409` |
 | Late outcome for an observed binding generation that has since changed or expired | No change | No change |
@@ -82,7 +88,7 @@ A [direct key](/providers/request-options#direct-api-key) is tried only on the f
 
 A request refused by governance outright, because its credential is inactive or expired, or because the provider or model it asked for is not allowed, is refused before any routing engine builds a chain. Affinity never sees it, so the session keeps whatever binding it had. Revoking a session's access to the provider it is bound to therefore leaves that binding in the trail until it expires, even though no request can follow it. Narrowing access so another provider remains eligible lets a request without provider state use that route; only a served response replaces the old binding. A request with provider state is refused when its known placement is unavailable. Neither path bypasses the revised access policy.
 
-The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` (a duration string such as `30m`, or a number of seconds). Every served request that follows the current binding refreshes it, including on a single-key provider. Failures do not extend the TTL. Custom stores without versioned updates have the more conservative behavior described below.
+The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` (a duration string such as `30m`, or a number of seconds). Every served request that follows the current binding refreshes it, including on a single-key provider. Failures before a confirmed native outcome do not extend the TTL; a later stream failure does not undo an already confirmed refresh. Custom stores without versioned updates have the more conservative behavior described below.
 
 When several requests of a brand-new session arrive in parallel, they can land on different providers or keys before any is served. The first successful binding write wins in that store. Requests already in flight keep their original placement, and their outputs may belong to different upstream scopes. Writing the binding does not move or reinterpret that state. An expired binding, an empty store or a session first seen on another node has the same unknown-origin limitation.
 
@@ -94,7 +100,7 @@ Core uses one request-level rule for both unary and streaming requests. A reques
 
 Continuing a Claude message thread, through `thread.type: continue` or a stored thread reference, requires its placement. Creating a new thread with `thread.type: create` does not. Cache diagnostics such as `diagnostics.previous_message_id` only compare fingerprints: an unavailable comparison does not make generation depend on that earlier message.
 
-For these requests, a rate limit, rejected credential, model refusal or server error does not establish that another key can read the state. Automatic credential rotation stops unless the provider has positively resolved a compatible placement. A failed turn retains its known binding. A configured fallback chain also does not establish access to the state: the chain is kept as configured, but core returns the primary error instead of dispatching it to another route.
+For these requests, a rate limit, rejected credential, model refusal or server error does not establish that another key can read the state. Automatic credential rotation stops unless the provider has positively resolved a compatible placement. A turn that fails before useful native output retains its known binding. A configured fallback chain also does not establish access to the state: the chain is kept as configured, but core returns the primary error instead of dispatching it to another route.
 
 Core records the placement requirement before routing hooks run and checks requests again after routing and per-attempt hooks. Adaptive route selection, session affinity and retries read the same requirement. A later hook can add stored state; removing it does not make the original request portable.
 
@@ -110,7 +116,7 @@ Restrictions on automatic key rotation and cross-route fallback also apply witho
 
 ## Atomic updates and storage topology
 
-The native KV store implements `schemas.VersionedKVStore`. Affinity reads a binding and its generation together, then compares that generation when refreshing or replacing it. A late success on A cannot overwrite a newer B. Failures leave bindings intact, including when a successful request is concurrently preparing to replace the observed generation. Even an A → B → A change produces a new generation, so an old request cannot mistake the new A for the one it followed. An expired generation cannot be refreshed by a late response. Provider and key bindings are separate records; their updates are not a transaction across both records.
+The native KV store implements `schemas.VersionedKVStore`. Affinity reads a binding and its generation together, then compares that generation when refreshing or replacing it. A late success on A cannot overwrite a newer B. Failures before a confirmed outcome leave bindings intact, including when a successful request is concurrently preparing to replace the observed generation. Even an A → B → A change produces a new generation, so an old request cannot mistake the new A for the one it followed. An expired generation cannot be refreshed by a late response. Provider and key bindings are separate records; their updates are not a transaction across both records.
 
 A custom `KVStore` can implement the optional versioned interface without changing the existing interface. Without it, native affinity uses first-writer bindings until their TTL expires: it does not refresh, replace or delete an existing binding through an unsafe read-then-write sequence. The gateway warns when such a store is installed.
 
@@ -198,7 +204,7 @@ Every decision affinity makes is written to the request's routing trail under th
 | `Session was last served by azure for gpt-4o, which is failing on this node, so the routing decision stands`                         | Enterprise only: the load balancer marks the provider as failed here, so the binding was dropped.    |
 | `The key this session last used for azure/gpt-4o is held back by the circuit breaker on this node, so one is being picked`           | Enterprise only: the circuit breaker removed the bound key from the pool, so the binding was dropped. |
 
-The last two entries describe the upstream Enterprise policy. The fork's native policy records a declined binding separately from a successful replacement. Failed requests retain their known placement, whether or not they carry provider state. A stateful request whose known placement is unavailable is refused before dispatch as `session_affinity_unavailable`.
+The last two entries describe the upstream Enterprise policy. The fork's native policy records a declined binding separately from a successful replacement. Requests that fail before a confirmed native outcome retain their known placement, whether or not they carry provider state. A stateful request whose known placement is unavailable is refused before dispatch as `session_affinity_unavailable`.
 
 Both levels record every binding they follow, whether or not it changed the outcome, so a session that agrees with routing is distinguishable in the trail from one that was never consulted.
 
