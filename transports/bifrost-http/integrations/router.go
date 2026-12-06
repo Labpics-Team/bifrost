@@ -3399,7 +3399,8 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 		//   - OpenAI "responses" API and Anthropic messages API: they signal completion by simply closing the stream, not sending [DONE].
 		//   - Bedrock: uses AWS Event Stream format rather than SSE with [DONE].
 		// Bifrost handles any additional cleanup internally on normal stream completion.
-		if shouldSendDoneMarker && config.Type != RouteConfigTypeGenAI && config.Type != RouteConfigTypeBedrock {
+		// Cancellation may close the SDK stream without an error chunk.
+		if shouldSendDoneMarker && config.Type != RouteConfigTypeGenAI && config.Type != RouteConfigTypeBedrock && (bifrostCtx == nil || bifrostCtx.Err() == nil) {
 			if !reader.SendDone() {
 				g.logger.Warn("Failed to write SSE done marker: client disconnected")
 				cancel()

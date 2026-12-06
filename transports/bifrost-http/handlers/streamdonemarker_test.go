@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,4 +239,90 @@ func TestStreamingResponseTeardownPanicIsRecovered(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("trace completer never ran")
 	}
+}
+
+// Cancellation while a transport hook is processing the last SDK chunk may close
+// the channel without an error chunk. The HTTP consumer must not turn that close
+// into a successful [DONE], including when a post-hook cancels after the loop.
+func TestStreamingResponseCancellationTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cancelChunk    bool
+		cancelPostHook bool
+		providerError  bool
+		wantDone       int
+	}{
+		{name: "canceled during chunk", cancelChunk: true},
+		{name: "canceled by post hook", cancelPostHook: true},
+		{name: "success", wantDone: 1},
+		{name: "provider error", providerError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &lib.Config{}
+			if tc.cancelChunk {
+				config = responseHeadersTestConfig(t, &cancelingTerminalChunkPlugin{
+					fakeResponseHeadersPlugin{name: "cancel-during-chunk"},
+				})
+			}
+			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer bifrostCtx.Cancel()
+			httpCtx := &fasthttp.RequestCtx{}
+			stream := make(chan *schemas.BifrostStreamChunk, 2)
+			handler := &CompletionHandler{config: config}
+			handler.handleStreamingResponse(httpCtx, bifrostCtx, schemas.ChatCompletionStreamRequest,
+				func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+					return stream, nil
+				}, bifrostCtx.Cancel)
+
+			// Publish the real middleware completer before supplying any chunks.
+			// The producer is blocked on the empty channel, so this ordering does
+			// not depend on the completer's bounded wait or scheduler timing.
+			slot, ok := httpCtx.UserValue(schemas.BifrostContextKeyTransportPostHookCompleter).(*atomic.Value)
+			if !ok {
+				t.Fatal("stream handler did not publish its post-hook slot")
+			}
+			var postHookCalls atomic.Int32
+			slot.Store(func() ([]schemas.PluginLogEntry, error) {
+				postHookCalls.Add(1)
+				if tc.cancelPostHook {
+					bifrostCtx.Cancel()
+				}
+				return nil, nil
+			})
+			stream <- contentChunk("partial answer")
+			if tc.providerError {
+				stream <- truncationErrorChunk()
+			}
+			close(stream)
+
+			body, err := io.ReadAll(httpCtx.Response.BodyStream())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := string(body)
+			if !strings.Contains(wire, "partial answer") {
+				t.Errorf("consumer did not send its received content: %q", wire)
+			}
+			if got := strings.Count(wire, "data: [DONE]\n\n"); got != tc.wantDone {
+				t.Errorf("normal terminal count = %d, want %d: %q", got, tc.wantDone, wire)
+			}
+			if tc.providerError {
+				if got := strings.Count(wire, schemas.ErrProviderStreamTruncated); got != 1 {
+					t.Errorf("provider error count = %d, want 1: %q", got, wire)
+				}
+			} else if strings.Contains(wire, `"error":`) || strings.Contains(wire, "event: error\n") {
+				t.Errorf("consumer invented an error frame: %q", wire)
+			}
+			if got := postHookCalls.Load(); got != 1 {
+				t.Errorf("post-hook calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+type cancelingTerminalChunkPlugin struct{ fakeResponseHeadersPlugin }
+
+func (p *cancelingTerminalChunkPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	ctx.Cancel()
+	return chunk, nil
 }

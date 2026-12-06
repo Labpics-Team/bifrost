@@ -2634,7 +2634,8 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// from runCompleter above: that reports a post-processing/plugin failure, not
 		// an incomplete stream, so [DONE] remains an accurate statement about the
 		// stream data itself.
-		if !includeEventType && !skipDoneMarker && !sawErrorChunk {
+		// Cancellation may close the SDK stream without an error chunk.
+		if !includeEventType && !skipDoneMarker && !sawErrorChunk && (bifrostCtx == nil || bifrostCtx.Err() == nil) {
 			// Send the [DONE] marker to indicate the end of the stream (only for non-responses/image-gen APIs)
 			if !reader.SendDone() {
 				cancel()
