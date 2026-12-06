@@ -2,6 +2,7 @@ package adaptive
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -642,6 +643,187 @@ func TestAdaptiveAffinityFollowsHookState(t *testing.T) {
 				}
 				if value, found := bifrost.SessionStateString(kv, binding); !found || value != "a" {
 					t.Fatalf("failed request changed its known origin: %q, found=%v", value, found)
+				}
+			})
+		}
+	}
+}
+
+type modelSessionAccount struct {
+	baseURL string
+}
+
+func (a *modelSessionAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{"session-a", "session-b"}, nil
+}
+func (a *modelSessionAccount) GetKeysForProvider(_ context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{ID: string(provider), Name: string(provider), Value: *schemas.NewSecretVar("sk-" + string(provider)), Models: schemas.WhiteList{"*"}, Weight: 1}}, nil
+}
+func (a *modelSessionAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{
+		NetworkConfig:            schemas.NetworkConfig{BaseURL: a.baseURL, DefaultRequestTimeoutInSeconds: 5, MaxRetries: 0, AllowPrivateNetwork: true},
+		ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 8},
+		CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+	}, nil
+}
+
+// A model-only continuation must reach the native affinity step before dispatch.
+// Its bound route remains eligible through a health hold, but never through an
+// access or catalog exclusion. A refusal cannot try the other origin.
+func TestAdaptiveModelOnlyContinuationKeepsPlacement(t *testing.T) {
+	for _, mode := range []string{"healthy", "held", "refused", "catalog removed", "access denied", "empty catalog", "empty allowance"} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", mode, streaming), func(t *testing.T) {
+				var aHits, bHits atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Header.Get("Authorization") {
+					case "Bearer sk-session-a":
+						aHits.Add(1)
+					case "Bearer sk-session-b":
+						bHits.Add(1)
+					default:
+						t.Errorf("unexpected synthetic credential")
+					}
+					var wire struct {
+						Stream   bool   `json:"stream"`
+						Previous string `json:"previous_response_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+						t.Errorf("decode provider request: %v", err)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if wire.Previous != "" && mode == "refused" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error":{"message":"Unavailable","type":"server_error"}}`))
+						return
+					}
+					response := `{"id":"resp_ok","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+					if wire.Stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", response)
+					} else {
+						_, _ = w.Write([]byte(response))
+					}
+				}))
+				defer server.Close()
+				account := &modelSessionAccount{baseURL: server.URL}
+				c, _ := testController()
+				providers := []schemas.ModelProvider{"session-a"}
+				c.SetCatalog(func(string) []schemas.ModelProvider { return providers }, account.GetKeysForProvider, func(schemas.ModelProvider, schemas.Key, string) bool { return true })
+				kv, err := kvstore.New(kvstore.Config{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer kv.Close()
+				client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+					Account: account, InitialPoolSize: 2, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+					LLMPlugins:  []schemas.LLMPlugin{&affinityStateHook{controller: c, phase: "adaptive"}},
+					KeySelector: c.SelectKey, KVStore: kv,
+					SessionAffinity: c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError))),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Shutdown()
+				contextForTurn := func() *schemas.BifrostContext {
+					ctx := testContext()
+					ctx.SetValue(schemas.BifrostContextKeySessionID, "model-only-continuation")
+					return ctx
+				}
+				requestForTurn := func() *schemas.BifrostResponsesRequest {
+					return &schemas.BifrostResponsesRequest{
+						Model: "m", Params: &schemas.ResponsesParameters{},
+						Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+					}
+				}
+				first := contextForTurn()
+				defer first.Cancel()
+				initial, firstErr := client.ResponsesRequest(first, requestForTurn())
+				if firstErr != nil || initial == nil || (initial.ID == nil || *initial.ID != "resp_ok") || aHits.Load() != 1 || bHits.Load() != 0 {
+					t.Fatalf("first native turn did not serve on A: response=%+v error=%+v A/B=%d/%d", initial, firstErr, aHits.Load(), bHits.Load())
+				}
+				binding := bifrost.SessionStateKey(first, bifrost.SessionStateKindRoute, "", "m")
+				if value, found := bifrost.SessionStateString(kv, binding); !found || value != "session-a/m" {
+					t.Fatalf("first turn did not bind its actual route: %q, found=%v", value, found)
+				}
+				providers = []schemas.ModelProvider{"session-b", "session-a"}
+				if mode == "held" {
+					keys, _ := account.GetKeysForProvider(context.Background(), "session-a")
+					holdCtx := testContext()
+					defer holdCtx.Cancel()
+					hold := c.BeginProviderAttempt(holdCtx, schemas.ProviderAttemptInfo{Provider: "session-a", Model: "m", KeyID: keys[0].ID, KeyName: keys[0].Name, Key: keys[0]})
+					if hold == nil {
+						t.Fatal("fixture hold was not observed")
+					}
+					hold.Observe(nil, responseError(http.StatusUnauthorized))
+					hold.End()
+				}
+				if mode == "catalog removed" {
+					providers = []schemas.ModelProvider{"session-b"}
+				}
+				if mode == "empty catalog" {
+					providers = nil
+				}
+				next := contextForTurn()
+				defer next.Cancel()
+				if mode == "access denied" {
+					next.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{"session-b"})
+				}
+				if mode == "empty allowance" {
+					next.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{})
+				}
+				request := requestForTurn()
+				request.Params.PreviousResponseID = schemas.Ptr("resp_ok")
+				var resultErr *schemas.BifrostError
+				completed := false
+				if streaming {
+					chunks, err := client.ResponsesStreamRequest(next, request)
+					resultErr = err
+					if chunks != nil {
+						for chunk := range chunks {
+							if chunk.BifrostError != nil {
+								resultErr = chunk.BifrostError
+							}
+							if response := chunk.BifrostResponsesStreamResponse; response != nil && response.Type == "response.completed" && response.Response != nil && response.Response.ID != nil && *response.Response.ID == "resp_ok" {
+								completed = true
+							}
+						}
+					}
+				} else {
+					response, err := client.ResponsesRequest(next, request)
+					resultErr = err
+					completed = response != nil && response.ID != nil && *response.ID == "resp_ok"
+				}
+				wantA, wantStatus := int32(2), 0
+				switch mode {
+				case "refused":
+					wantStatus = http.StatusServiceUnavailable
+				case "catalog removed", "access denied":
+					wantA, wantStatus = 1, http.StatusConflict
+				case "empty catalog", "empty allowance":
+					wantA, wantStatus = 1, -1
+				}
+				if wantStatus < 0 {
+					// With no admitted route, preserve native validation rather
+					// than offering an empty chain to a custom affinity policy.
+					if resultErr == nil || resultErr.Error == nil || resultErr.Error.Message != "could not auto resolve a provider for the request, please specify a provider explicitly" {
+						t.Errorf("empty routing result lost native validation: %+v", resultErr)
+					}
+				} else if wantStatus == 0 {
+					if resultErr != nil || !completed {
+						t.Errorf("known model-only continuation failed: complete=%v error=%+v", completed, resultErr)
+					}
+				} else if resultErr == nil || resultErr.StatusCode == nil || *resultErr.StatusCode != wantStatus {
+					t.Errorf("continuation error=%+v, want status %d", resultErr, wantStatus)
+				}
+				if aHits.Load() != wantA || bHits.Load() != 0 {
+					t.Errorf("continuation moved its origin: A/B=%d/%d, want %d/0", aHits.Load(), bHits.Load(), wantA)
+				}
+				if next.Value(probeContextKey{}) != nil {
+					t.Error("stored-state continuation reserved an exploration attempt")
+				}
+				if value, found := bifrost.SessionStateString(kv, binding); !found || value != "session-a/m" {
+					t.Errorf("continuation lost its original binding: %q, found=%v", value, found)
 				}
 			})
 		}

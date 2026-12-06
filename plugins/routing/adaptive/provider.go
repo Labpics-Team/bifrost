@@ -305,19 +305,21 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	if !c.enabled.Load() {
 		return nil
 	}
+	provider, model, fallbacks := req.GetRequestFields()
+	requiresAffinity := false
 	if supportsRequest(ctx) {
 		prepareWorkload(ctx, req)
 		if bifrost.RequestRequiresAffinity(ctx, req) {
 			ctx.RequireRequestAffinity()
 		}
-		if ctx.RequestRequiresAffinity() {
-			return nil // An inferred alternative has no proof it can read this state.
+		requiresAffinity = ctx.RequestRequiresAffinity()
+		if requiresAffinity && provider != "" {
+			return nil // A named origin must not move to an inferred alternative.
 		}
 	}
 	if !cfg.DirectionSelectionEnabled || c.providers == nil {
 		return nil
 	}
-	provider, model, fallbacks := req.GetRequestFields()
 	if model == "" {
 		return nil
 	}
@@ -394,7 +396,10 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
 		// with healthy directions behind it. Only adaptive key selection or
 		// a held-key check may reserve a particular credential.
-		for priority := 0; priority < 3 && !checking; priority++ {
+		// A model-only continuation still needs its admitted routing chain so
+		// native affinity can select the bound origin. It cannot explore another
+		// placement; core also refuses retries on the remaining routes.
+		for priority := 0; !requiresAffinity && priority < 3 && !checking; priority++ {
 			for _, d := range directions {
 				if d.checkPriority() == priority && c.reserveProbe(ctx, d) {
 					selected.Provider, selected.Model = d.provider, d.model
@@ -445,7 +450,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	// A due check can add healthy alternatives without changing the native
 	// permission to prune a named request's explicitly configured fallbacks.
-	prune := cfg.PruneFailedFallbacks && (!named || cfg.AppendFallbacksToPinned || redirected)
+	prune := !requiresAffinity && cfg.PruneFailedFallbacks && (!named || cfg.AppendFallbacksToPinned || redirected)
 	for _, fb := range fallbacks {
 		if redirected && sameDirection(fb, original) {
 			// The original stays last even when the caller also listed it.
@@ -461,7 +466,9 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	if !named || checking || cfg.AppendFallbacksToPinned {
 		for _, d := range directions {
-			if d.score > 0 {
+			// Health does not prove that stored state can move. Keep every
+			// admitted origin available to the following affinity resolution.
+			if requiresAffinity || d.score > 0 {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
 			}
 		}
