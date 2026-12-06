@@ -4698,9 +4698,14 @@ func TestSessionOriginLateParticipationCannotReusePreviousAttempt(t *testing.T) 
 
 func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		concurrent, outside bool
-	}{{"observed", false, false}, {"newer_generation", true, false}, {"bound_outside_pool", false, true}} {
+		name                       string
+		concurrent, outside, stale bool
+		pin                        string
+	}{
+		{name: "observed"}, {name: "newer_generation", concurrent: true}, {name: "bound_outside_pool", outside: true},
+		{name: "caller_id", pin: "id"}, {name: "caller_name", pin: "name"}, {name: "routing_rule", pin: "rule"}, {name: "direct", pin: "direct"},
+		{name: "caller_id_after_earlier_selection", pin: "id", stale: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			concurrent := tc.concurrent
 			ctx := sessionCtx("lookup-generation")
@@ -4708,6 +4713,7 @@ func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 			kv := newMockKVStore()
 			key := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "")
 			kv.SetWithTTL(key, "key-a", time.Hour)
+			_, beforeGeneration, _ := kv.GetWithVersion(key)
 			var mu sync.Mutex
 			var calls []string
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4731,8 +4737,8 @@ func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
 			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
 			keys := []schemas.Key{
-				{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
-				{ID: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				{ID: "key-a", Name: "a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				{ID: "key-b", Name: "b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
 			}
 			if tc.outside {
 				keys = keys[1:]
@@ -4743,6 +4749,19 @@ func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Shutdown()
+			if tc.stale {
+				client.sessionAffinity.ResolveKey(ctx, schemas.OpenAI, "", keys)
+			}
+			switch tc.pin {
+			case "id":
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-b")
+			case "name":
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, "b")
+			case "rule":
+				setRoutingPin(ctx, "key-b")
+			case "direct":
+				ctx.SetValue(schemas.BifrostContextKeyDirectKey, keys[len(keys)-1])
+			}
 			response, bifrostErr := client.ResponsesRetrieveRequest(ctx, &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp-b"})
 			if bifrostErr != nil || response == nil || response.ID == nil || *response.ID != "resp-b" {
 				t.Fatalf("native lookup failed: response=%+v err=%+v", response, bifrostErr)
@@ -4751,7 +4770,7 @@ func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 			seen := strings.Join(calls, ",")
 			mu.Unlock()
 			expected := "Bearer sk-a,Bearer sk-b"
-			if tc.outside {
+			if tc.outside || tc.pin != "" {
 				expected = "Bearer sk-b"
 			}
 			if seen != expected {
@@ -4765,8 +4784,17 @@ func TestSessionOriginLookupSnapshotsExistingGeneration(t *testing.T) {
 			if concurrent {
 				want = "key-c"
 			}
+			if tc.pin != "" {
+				want = "key-a"
+			}
 			if bound != want {
 				t.Fatalf("confirmed lookup did not respect observed generation: got=%q want=%q", bound, want)
+			}
+			if tc.pin != "" {
+				_, afterGeneration, _ := kv.GetWithVersion(key)
+				if afterGeneration != beforeGeneration {
+					t.Fatal("explicit selection refreshed a binding it did not follow")
+				}
 			}
 		})
 	}

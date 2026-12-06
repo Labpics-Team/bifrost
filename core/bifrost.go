@@ -8816,7 +8816,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// Object lookup verifies its own placement in the already eligible pool.
 		// Observe the prior binding before dispatch without reordering that lookup.
 		if len(keys) > 0 && schemas.IsSessionAffinityActive(req.Context) && isKeyScopedLookupRequest(&req.BifrostRequest) {
-			bifrost.sessionAffinity.ResolveKey(req.Context, provider.GetProviderKey(), model, keys)
+			if _, direct := req.Context.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); !direct && !explicitSessionKeyPin(req.Context) {
+				bifrost.sessionAffinity.ResolveKey(req.Context, provider.GetProviderKey(), model, keys)
+			}
 		}
 
 		originalModelRequested := model

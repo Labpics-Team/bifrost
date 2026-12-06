@@ -619,12 +619,27 @@ type sessionOrigin struct {
 	completed        atomic.Bool
 }
 
+// explicitSessionKeyPin includes routing-rule pins, which pre-request hooks commit
+// into the same API key ID used by ordinary selection.
+func explicitSessionKeyPin(ctx *schemas.BifrostContext) bool {
+	id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
+	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
+	return strings.TrimSpace(id) != "" || strings.TrimSpace(name) != ""
+}
+
 func newSessionOrigin(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string) *sessionOrigin {
 	if !schemas.IsSessionAffinityActive(ctx) {
 		return nil
 	}
 	requested := requestedRouteFromContext(ctx)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	if explicitSessionKeyPin(ctx) {
+		// An explicit selection did not follow this binding. An earlier selection
+		// on a reused context cannot grant it permission to refresh or replace it.
+		resolved.keyID = ""
+		resolved.keyObservedRoute = schemas.Route{}
+		resolved.keyObserved = sessionBinding{}
+	}
 	origin := &sessionOrigin{
 		requested: requested,
 		served:    schemas.Route{Provider: provider, Model: model},
