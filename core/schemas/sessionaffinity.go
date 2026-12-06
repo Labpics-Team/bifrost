@@ -72,3 +72,33 @@ type SessionAffinity interface {
 	// in, for a stream once the upstream has accepted it and started streaming.
 	Observe(ctx *BifrostContext, requested Route, outcome RouteOutcome)
 }
+
+// A request keeps its placement requirement even when a hook or same-key repair
+// removes the state that established it. Core and routing share this one value.
+type requestAffinityContextKey struct{}
+
+// RequestRequiresAffinity reports whether this logical request has carried
+// stored or signed provider state. It is independent of session participation.
+func (ctx *BifrostContext) RequestRequiresAffinity() bool {
+	if ctx == nil {
+		return false
+	}
+	required, _ := ctx.Value(requestAffinityContextKey{}).(bool)
+	return required
+}
+
+// RequireRequestAffinity retains the requirement through every attempt and hook.
+// The typed key also permits routing plugins to record it during restricted writes.
+func (ctx *BifrostContext) RequireRequestAffinity() {
+	if ctx != nil && !ctx.RequestRequiresAffinity() {
+		ctx.SetValue(requestAffinityContextKey{}, true)
+	}
+}
+
+// ResetRequestAffinity starts a new logical request. It also masks a requirement
+// inherited by a fresh child context without changing the parent's requirement.
+func (ctx *BifrostContext) ResetRequestAffinity() {
+	if ctx.RequestRequiresAffinity() {
+		ctx.SetValue(requestAffinityContextKey{}, false)
+	}
+}

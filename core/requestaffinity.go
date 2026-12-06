@@ -10,21 +10,24 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-const requestAffinityRequiredKey schemas.BifrostContextKey = "bifrost-request-affinity-required"
-
 // A same-key compatibility repair may strip a rejected token. That does not
 // grant permission to move the original stateful request to another origin.
 func requestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
-	if ctx != nil {
-		if required, _ := ctx.Value(requestAffinityRequiredKey).(bool); required {
-			return true
-		}
+	if ctx.RequestRequiresAffinity() {
+		return true
 	}
 	required := RequestRequiresAffinity(ctx, req)
-	if required && ctx != nil {
-		ctx.SetValue(requestAffinityRequiredKey, true)
+	if required {
+		ctx.RequireRequestAffinity()
 	}
 	return required
+}
+
+// A reused or derived context begins a new logical request before any routing
+// hook runs. Later phases may add a requirement, but cannot make it portable.
+func beginRequestAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	ctx.ResetRequestAffinity()
+	requestRequiresAffinity(ctx, req)
 }
 
 // RequestRequiresAffinity reports whether a request carries stored resources or

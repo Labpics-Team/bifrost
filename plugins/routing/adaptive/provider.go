@@ -308,10 +308,11 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	if supportsRequest(ctx) {
 		prepareWorkload(ctx, req)
 		if bifrost.RequestRequiresAffinity(ctx, req) {
-			ctx.SetValue(affinityRequiredContextKey{}, true)
+			ctx.RequireRequestAffinity()
+		}
+		if ctx.RequestRequiresAffinity() {
 			return nil // An inferred alternative has no proof it can read this state.
 		}
-		ctx.ClearValue(affinityRequiredContextKey{})
 	}
 	if !cfg.DirectionSelectionEnabled || c.providers == nil {
 		return nil

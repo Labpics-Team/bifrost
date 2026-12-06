@@ -86,6 +86,8 @@ The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` 
 
 When several requests of a brand-new session arrive in parallel, they can land on different providers or keys before any is served. The first successful binding write wins in that store. Requests already in flight keep their original placement, and their outputs may belong to different upstream scopes. Writing the binding does not move or reinterpret that state. An expired binding, an empty store or a session first seen on another node has the same unknown-origin limitation.
 
+A binding identifies configured provider, model and key IDs; it does not snapshot their credentials or endpoint. Replacing a key secret, alias, project, region or provider endpoint under the same IDs can change the upstream scope while the binding still names those IDs. Keep the original configuration available for stored-state continuations, or start a new conversation without that state. Health observations of a changed configuration do not prove that earlier state is accessible there.
+
 ## Stored and signed provider state
 
 Core uses one request-level rule for both unary and streaming requests. A request requires its placement when it carries `previous_response_id`, a `conversation`, encrypted or signed reasoning, compaction state, native replay fragments, or references to stored files, containers and other provider resources. Plain text history, ordinary tool arguments and prompt-cache hints alone do not require it.
@@ -93,6 +95,8 @@ Core uses one request-level rule for both unary and streaming requests. A reques
 Continuing a Claude message thread, through `thread.type: continue` or a stored thread reference, requires its placement. Creating a new thread with `thread.type: create` does not. Cache diagnostics such as `diagnostics.previous_message_id` only compare fingerprints: an unavailable comparison does not make generation depend on that earlier message.
 
 For these requests, a rate limit, rejected credential, model refusal or server error does not establish that another key can read the state. Automatic credential rotation stops unless the provider has positively resolved a compatible placement. A failed turn retains its known binding. A configured fallback chain also does not establish access to the state: the chain is kept as configured, but core returns the primary error instead of dispatching it to another route.
+
+Core records the placement requirement before routing hooks run and checks requests again after routing and per-attempt hooks. Adaptive route selection, session affinity and retries read the same requirement. A later hook can add stored state; removing it does not make the original request portable.
 
 A provider's existing compatibility repair may retry a rejected reasoning token on the same key. The request keeps its original placement requirement even when that repair removes an unverifiable token; the repair does not authorize a later fallback to another origin.
 

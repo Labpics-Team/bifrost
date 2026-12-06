@@ -121,7 +121,7 @@ func TestRequestRequiresAffinityLatch(t *testing.T) {
 	require.False(t, requestRequiresAffinity(ctx, request))
 	request.ResponsesRequest.Params.PreviousResponseID = schemas.Ptr("stored")
 	require.True(t, RequestRequiresAffinity(ctx, request))
-	require.Nil(t, ctx.Value(requestAffinityRequiredKey), "public classification must remain pure")
+	require.False(t, ctx.RequestRequiresAffinity(), "public classification must remain pure")
 	require.True(t, requestRequiresAffinity(ctx, request))
 	request.ResponsesRequest.Params.PreviousResponseID = nil
 	assert.False(t, RequestRequiresAffinity(ctx, request), "the repaired request alone has no stored reference")

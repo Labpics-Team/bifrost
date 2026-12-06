@@ -2,6 +2,10 @@ package adaptive
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -480,5 +484,166 @@ func TestAdaptiveNativeAffinityKeepsRecoveringKeyDuringLiveRequest(t *testing.T)
 	defer a.End()
 	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
 		t.Fatalf("recovering key lost native affinity while a real request was in flight: %s %v", key.ID, ok)
+	}
+}
+
+type affinityHookAccount struct {
+	keys    []schemas.Key
+	baseURL string
+}
+
+func (a *affinityHookAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpenAI}, nil
+}
+func (a *affinityHookAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return a.keys, nil
+}
+func (a *affinityHookAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{
+		NetworkConfig:            schemas.NetworkConfig{BaseURL: a.baseURL, DefaultRequestTimeoutInSeconds: 5, MaxRetries: 0, AllowPrivateNetwork: true},
+		ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 8},
+	}, nil
+}
+
+type affinityStateHook struct {
+	controller *Controller
+	phase      string
+}
+
+func (p *affinityStateHook) GetName() string { return "affinity-" + p.phase }
+func (p *affinityStateHook) Cleanup() error  { return nil }
+func (p *affinityStateHook) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	switch p.phase {
+	case "adaptive":
+		return p.controller.Route(ctx, req)
+	case "pre-request":
+		req.ResponsesRequest.Params.PreviousResponseID = schemas.Ptr("stored-response")
+	case "repair":
+		req.ResponsesRequest.Params.PreviousResponseID = nil
+	}
+	return nil
+}
+func (p *affinityStateHook) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.phase == "pre-llm" {
+		copy := *req
+		request := *req.ResponsesRequest
+		params := *request.Params
+		params.PreviousResponseID = schemas.Ptr("stored-response")
+		request.Params = &params
+		copy.ResponsesRequest = &request
+		req = &copy
+	}
+	return req, nil, nil
+}
+func (p *affinityStateHook) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+// Run the real core hook pipeline and provider worker. The held key remains in
+// the account's eligible pool: health alone cannot make stored state portable.
+func TestAdaptiveAffinityFollowsHookState(t *testing.T) {
+	for _, phase := range []string{"pre-request", "pre-llm", "repair", "portable"} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", phase, streaming), func(t *testing.T) {
+				var aHits, bHits atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Header.Get("Authorization") {
+					case "Bearer sk-a":
+						aHits.Add(1)
+					case "Bearer sk-b":
+						bHits.Add(1)
+					default:
+						t.Errorf("unexpected synthetic credential")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte("{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}"))
+				}))
+				defer server.Close()
+				account := &affinityHookAccount{baseURL: server.URL}
+				for _, id := range []string{"a", "b"} {
+					account.keys = append(account.keys, schemas.Key{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}, Weight: 1})
+				}
+				c, _ := testController()
+				cfg := c.Config()
+				cfg.DirectionSelectionEnabled = false
+				if err := c.Apply(cfg); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range account.keys {
+					c.syncKey(schemas.OpenAI, key)
+				}
+				failed := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: schemas.OpenAI, Model: "m", KeyID: "a", KeyName: "a", Key: account.keys[0]})
+				if failed == nil {
+					t.Fatal("failed attempt was not observed")
+				}
+				failed.Observe(nil, responseError(401))
+				failed.End()
+				if c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, c.now()) == nil {
+					t.Fatal("refusal did not establish the fixture hold")
+				}
+				kv, err := kvstore.New(kvstore.Config{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer kv.Close()
+				ctx := testContext()
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeySessionID, "hook-placement")
+				binding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, string(schemas.OpenAI), "m")
+				if err := kv.SetWithTTL(binding, "a", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				routing := &affinityStateHook{controller: c, phase: "adaptive"}
+				mutating := &affinityStateHook{phase: phase}
+				plugins := []schemas.LLMPlugin{routing, mutating}
+				if phase == "repair" {
+					plugins = []schemas.LLMPlugin{mutating, routing}
+				}
+				client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+					Account: account, InitialPoolSize: 2, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+					LLMPlugins: plugins, KeySelector: c.SelectKey, KVStore: kv,
+					SessionAffinity: c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError))),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Shutdown()
+				request := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m",
+					Params: &schemas.ResponsesParameters{},
+					Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+				}
+				if phase == "repair" {
+					request.Params.PreviousResponseID = schemas.Ptr("stored-response")
+				}
+				var upstreamErr *schemas.BifrostError
+				if streaming {
+					ch, err := client.ResponsesStreamRequest(ctx, request)
+					upstreamErr = err
+					if ch != nil {
+						for chunk := range ch {
+							if chunk.BifrostError != nil {
+								upstreamErr = chunk.BifrostError
+							}
+						}
+					}
+				} else {
+					_, upstreamErr = client.ResponsesRequest(ctx, request)
+				}
+				if upstreamErr == nil || upstreamErr.StatusCode == nil || *upstreamErr.StatusCode != http.StatusTooManyRequests {
+					t.Fatalf("wanted the original provider refusal, got %+v", upstreamErr)
+				}
+				wantA, wantB := int32(1), int32(0)
+				if phase == "portable" {
+					wantA, wantB = 0, 1
+				}
+				if aHits.Load() != wantA || bHits.Load() != wantB {
+					t.Fatalf("upstream A/B calls=%d/%d, want %d/%d", aHits.Load(), bHits.Load(), wantA, wantB)
+				}
+				if value, found := bifrost.SessionStateString(kv, binding); !found || value != "a" {
+					t.Fatalf("failed request changed its known origin: %q, found=%v", value, found)
+				}
+			})
+		}
 	}
 }

@@ -325,8 +325,7 @@ func setSessionAffinityUnavailable(ctx *schemas.BifrostContext, message string) 
 		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
 	}
 	ctx.SetValue(sessionAffinityErrorKey, err)
-	required, _ := ctx.Value(requestAffinityRequiredKey).(bool)
-	return required
+	return ctx.RequestRequiresAffinity()
 }
 
 func logSessionAffinityPlacementError(ctx *schemas.BifrostContext, err *schemas.BifrostError) {
@@ -335,7 +334,7 @@ func logSessionAffinityPlacementError(ctx *schemas.BifrostContext, err *schemas.
 }
 
 func sessionAffinityPlacementError(ctx *schemas.BifrostContext) *schemas.BifrostError {
-	if ctx == nil || ctx.Value(requestAffinityRequiredKey) != true {
+	if !ctx.RequestRequiresAffinity() {
 		return nil
 	}
 	err, _ := ctx.Value(sessionAffinityErrorKey).(*schemas.BifrostError)
@@ -366,11 +365,8 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// else, so whichever way this request goes, including the returns below that never ask the
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
-	ctx.ClearValue(requestAffinityRequiredKey)
 	ctx.ClearValue(sessionAffinityErrorKey)
-	if RequestRequiresAffinity(ctx, req) {
-		ctx.SetValue(requestAffinityRequiredKey, true)
-	}
+	requestRequiresAffinity(ctx, req)
 	if !schemas.IsSessionAffinityActive(ctx) {
 		// A request that carries a session but switched affinity off is routed as if it had none.
 		// Say so: the session id is on the log record either way, so a trail that stayed silent

@@ -3384,7 +3384,7 @@ func TestRequestRequiresAffinityNativePlacement(t *testing.T) {
 	defer parent.Cancel()
 	parent.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 	parent.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityRequired)
-	parent.SetValue(requestAffinityRequiredKey, true)
+	parent.RequireRequestAffinity()
 	child := schemas.NewBifrostContext(parent, schemas.NoDeadline)
 	defer child.Cancel()
 	ClearContextForInternalRequest(child)
@@ -3537,7 +3537,9 @@ func TestSessionAffinityReadFailures(t *testing.T) {
 						}
 						ctx := sessionCtx("read")
 						defer ctx.Cancel()
-						ctx.SetValue(requestAffinityRequiredKey, required)
+						if required {
+							ctx.RequireRequestAffinity()
+						}
 						a := testAffinity(kv)
 						if scope == "route" {
 							chain := []schemas.Route{routeOf(schemas.OpenAI, "m"), routeOf(schemas.Azure, "m")}
@@ -3898,11 +3900,11 @@ func TestSessionAffinityDeferredPlacementDoesNotReachInternalRequest(t *testing.
 	child := schemas.NewBifrostContext(parent, schemas.NoDeadline)
 	defer child.Cancel()
 	ClearContextForInternalRequest(child)
-	child.SetValue(requestAffinityRequiredKey, true)
+	child.RequireRequestAffinity()
 	if err := sessionAffinityPlacementError(child); err != nil {
 		t.Fatalf("internal request inherited the caller's unavailable placement: %+v", err)
 	}
-	parent.SetValue(requestAffinityRequiredKey, true)
+	parent.RequireRequestAffinity()
 	if err := sessionAffinityPlacementError(parent); err == nil {
 		t.Fatal("adding provider state erased the original unavailable placement")
 	}

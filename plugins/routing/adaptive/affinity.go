@@ -18,18 +18,11 @@ type adaptiveAffinity struct {
 	schemas.SessionAffinity
 }
 
-type affinityRequiredContextKey struct{}
-
-func requiresAffinity(ctx *schemas.BifrostContext) bool {
-	required, _ := ctx.Value(affinityRequiredContextKey{}).(bool)
-	return required
-}
-
 func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) []schemas.Route {
 	if ctx == nil || requested.Provider != "" || len(chain) < 2 {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
-	adaptive := a.Enabled() && supportsRequest(ctx) && !requiresAffinity(ctx)
+	adaptive := a.Enabled() && supportsRequest(ctx) && !ctx.RequestRequiresAffinity()
 	access := routingAccess(ctx)
 	allowed := ctx.RoutingAllowedProviders(access == nil)
 	if !adaptive && access == nil && allowed == nil {
@@ -88,7 +81,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 }
 
 func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, keys []schemas.Key) (schemas.Key, bool) {
-	if !a.Enabled() || !supportsRequest(ctx) || requiresAffinity(ctx) {
+	if !a.Enabled() || !supportsRequest(ctx) || ctx.RequestRequiresAffinity() {
 		return a.SessionAffinity.ResolveKey(ctx, provider, model, keys)
 	}
 	for _, key := range keys {

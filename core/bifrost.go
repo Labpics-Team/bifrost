@@ -5576,9 +5576,11 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 	}
 	bifrost.setModelCatalogOnContext(ctx)
 
+	beginRequestAffinity(ctx, req)
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
 	pipeline.RunPreRequestHooks(ctx, req)
+	requestRequiresAffinity(ctx, req)
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
@@ -6267,6 +6269,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// PreRequestHook: once-per-request phase where plugins decide provider/model/fallbacks
 	// (and may mutate other request fields). Mutations commit to req and are observed by
 	// all downstream phases and fallbacks. Plugin errors are non-blocking (logged + skipped).
+	beginRequestAffinity(ctx, req)
 	preReqPipeline := bifrost.getPluginPipeline()
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
@@ -6501,6 +6504,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	bifrost.setModelCatalogOnContext(ctx)
 
 	// PreRequestHook: once-per-request phase. See handleRequest for semantics.
+	beginRequestAffinity(ctx, req)
 	preReqPipeline := bifrost.getPluginPipeline()
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
@@ -8561,9 +8565,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// block, so a single span pair is safe; closed just before key acquisition below.
 		workerSetupSpan := bifrost.startCoreSpan(req.Context, "worker-setup")
 		_, model, _ := req.BifrostRequest.GetRequestFields()
-		if requestRequiresAffinity(req.Context, &req.BifrostRequest) {
-			req.Context.SetValue(requestAffinityRequiredKey, true)
-		}
+		requestRequiresAffinity(req.Context, &req.BifrostRequest)
 
 		var result *schemas.BifrostResponse
 		var stream chan *schemas.BifrostStreamChunk

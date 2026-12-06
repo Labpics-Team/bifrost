@@ -996,3 +996,33 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestAffinityRequirementScope(t *testing.T) {
+	var absent *BifrostContext
+	absent.RequireRequestAffinity()
+	absent.ResetRequestAffinity()
+	if absent.RequestRequiresAffinity() {
+		t.Fatal("absent context acquired a requirement")
+	}
+	parent := NewBifrostContext(context.Background(), NoDeadline)
+	defer parent.Cancel()
+	parent.blockRestrictedWrites.Store(true)
+	parent.RequireRequestAffinity()
+	parent.blockRestrictedWrites.Store(false)
+	if !parent.RequestRequiresAffinity() {
+		t.Fatal("routing hook could not record the shared requirement")
+	}
+	child := NewBifrostContext(parent, NoDeadline)
+	defer child.Cancel()
+	if !child.RequestRequiresAffinity() {
+		t.Fatal("child did not inherit the logical request")
+	}
+	child.ResetRequestAffinity()
+	if child.RequestRequiresAffinity() || !parent.RequestRequiresAffinity() {
+		t.Fatal("new child request either kept or cleared the parent's requirement")
+	}
+	child.RequireRequestAffinity()
+	if !child.RequestRequiresAffinity() {
+		t.Fatal("new request could not establish its own requirement")
+	}
+}
