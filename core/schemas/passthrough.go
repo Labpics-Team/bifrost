@@ -200,7 +200,12 @@ type BifrostPassthroughUsage struct {
 // PassthroughModelListFilter rewrites a provider's raw model-list body, keeping only the models keep accepts.
 type PassthroughModelListFilter func(body []byte, keep func(model string) bool) ([]byte, error)
 
+// BifrostPassthroughResponse preserves the provider's wire response. Its internal
+// output and error observations come from the provider's protocol: raw bytes
+// alone prove neither useful progress nor success.
 type BifrostPassthroughResponse struct {
+	FirstOutput      bool          `json:"-"` // First useful stream frame; never unary or final.
+	ProviderError    *BifrostError `json:"-"` // Native failure, including SSE errors under HTTP 200.
 	StatusCode       int
 	Headers          map[string]string
 	Body             []byte
@@ -209,6 +214,30 @@ type BifrostPassthroughResponse struct {
 	PassthroughUsage *BifrostPassthroughUsage // usage extracted by the provider for billing — set on the unary response (non-streaming) or the final streaming chunk; nil when no billable usage could be extracted
 	ServedModel      string                   // model or agent the upstream reports running, for requests that named none (an Interactions poll)
 	ProviderJob      *BifrostPassthroughJob   // provider-side run the response reports on; its usage is billed at settlement, not on this request
+}
+
+// GetProviderError reports a native failure for internal observers. Passthrough
+// keeps its original HTTP status and body on the wire, so callers must not infer
+// success merely from the absence of a separate BifrostError.
+func (r *BifrostPassthroughResponse) GetProviderError() *BifrostError {
+	if r == nil {
+		return nil
+	}
+	if r.ProviderError != nil {
+		if r.StatusCode >= http.StatusBadRequest {
+			observed := *r.ProviderError
+			observed.StatusCode = Ptr(r.StatusCode)
+			return &observed
+		}
+		return r.ProviderError
+	}
+	if r.StatusCode < http.StatusBadRequest {
+		return nil
+	}
+	return &BifrostError{
+		StatusCode: Ptr(r.StatusCode),
+		Error:      &ErrorField{Message: http.StatusText(r.StatusCode)},
+	}
 }
 
 // BifrostPassthroughJob is a run the provider keeps and reports on every read, such as a Gemini

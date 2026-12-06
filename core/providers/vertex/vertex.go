@@ -5297,6 +5297,8 @@ func (provider *VertexProvider) PassthroughStream(
 	// Anthropic on Vertex streams Anthropic Messages events, so usage is merged across
 	// by the Anthropic accumulator instead of the Gemini parser.
 	hasUsage := gemini.HasGeminiPassthroughUsage
+	hasOutput := gemini.HasGeminiPassthroughOutput
+	parseError := gemini.ParseGeminiPassthroughError
 	observe := func(event []byte) *schemas.BifrostPassthroughUsage {
 		return gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
 	}
@@ -5305,14 +5307,20 @@ func (provider *VertexProvider) PassthroughStream(
 	case schemas.Anthropic:
 		messagesUsage := &anthropic.AnthropicPassthroughStreamUsage{}
 		hasUsage = anthropic.HasAnthropicPassthroughUsage
+		hasOutput = anthropic.HasAnthropicPassthroughOutput
+		parseError = anthropic.ParseAnthropicPassthroughError
 		observe = messagesUsage.ObserveEvent
 	case schemas.Mistral:
 		hasUsage = openai.HasOpenAIPassthroughUsage
+		hasOutput = openai.HasOpenAIPassthroughOutput
+		parseError = openai.ParseOpenAIPassthroughError
 		observe = func(event []byte) *schemas.BifrostPassthroughUsage {
 			return openai.ExtractOAIChatUsage(event)
 		}
 	case schemas.OpenAI:
 		hasUsage = openai.HasOpenAIPassthroughUsage
+		hasOutput = openai.HasOpenAIPassthroughOutput
+		parseError = openai.ParseOpenAIPassthroughError
 		observe = func(event []byte) *schemas.BifrostPassthroughUsage {
 			return openai.ExtractOpenAIPassthroughUsage(req.Method, req.Path, req.Body, event)
 		}
@@ -5336,6 +5344,8 @@ func (provider *VertexProvider) PassthroughStream(
 			UseTerminalDetector: true,
 			Logger:              provider.logger,
 			HasUsage:            hasUsage,
+			HasOutput:           hasOutput,
+			ParseError:          parseError,
 			Observe:             observe,
 			Finalize:            finalize,
 		},

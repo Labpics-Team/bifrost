@@ -3915,6 +3915,18 @@ func (provider *AzureProvider) PassthroughStream(
 			CancellationBody: providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
 			StartTime:        startTime,
 			Logger:           provider.logger,
+			ParseError: func(event []byte) *schemas.BifrostError {
+				if anthropicUsage != nil {
+					return anthropic.ParseAnthropicPassthroughError(event)
+				}
+				return openai.ParseOpenAIPassthroughError(event)
+			},
+			HasOutput: func(event []byte) bool {
+				if anthropicUsage != nil {
+					return anthropic.HasAnthropicPassthroughOutput(event)
+				}
+				return openai.HasOpenAIPassthroughOutput(event)
+			},
 			HasUsage: func(event []byte) bool {
 				if anthropicUsage != nil {
 					return anthropic.HasAnthropicPassthroughUsage(event)

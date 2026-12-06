@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
@@ -169,4 +170,33 @@ func parseGeminiError(resp *fasthttp.Response) *schemas.BifrostError {
 		ApplyRetryInfo(bifrostErr, errorResp.Error.Details)
 	}
 	return bifrostErr
+}
+
+// ParseGeminiPassthroughError observes GenerateContent and Interactions errors
+// in the existing passthrough frame. It reuses their typed stream converters.
+func ParseGeminiPassthroughError(event []byte) *schemas.BifrostError {
+	field := providerUtils.GetJSONField(event, "error")
+	if !field.IsObject() {
+		return nil
+	}
+	if eventType := providerUtils.GetJSONField(event, "event_type").Str; eventType != "" {
+		if eventType != GeminiInteractionsEventError {
+			return nil
+		}
+		native := GeminiInteractionsEvent{EventType: eventType}
+		if sonic.UnmarshalString(field.Raw, &native.Error) != nil {
+			return nil
+		}
+		state := GeminiInteractionsStreamState{}
+		_, err := state.ToBifrostResponsesStream(&native)
+		return err
+	}
+	if !field.Get("code").Exists() && field.Get("status").Str == "" {
+		return nil
+	}
+	var native GeminiGenerationErrorStruct
+	if sonic.UnmarshalString(field.Raw, &native) != nil {
+		return nil
+	}
+	return toGeminiStreamBifrostError(&GeminiStreamAPIError{Err: &native})
 }

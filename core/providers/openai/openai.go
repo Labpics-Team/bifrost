@@ -8782,6 +8782,8 @@ func (provider *OpenAIProvider) PassthroughStream(
 			StartTime:        startTime,
 			Logger:           provider.logger,
 			HasUsage:         HasOpenAIPassthroughUsage,
+			HasOutput:        HasOpenAIPassthroughOutput,
+			ParseError:       ParseOpenAIPassthroughError,
 			EndsStream:       EndsOpenAIPassthroughStream,
 			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 				return ExtractOpenAIPassthroughUsage(req.Method, req.Path, usageRequestBody, event)

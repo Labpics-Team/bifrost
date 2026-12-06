@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -170,4 +172,38 @@ func ParseOpenAIError(resp *fasthttp.Response) *schemas.BifrostError {
 	// Set ExtraFields unconditionally so provider/model/request metadata is always attached
 
 	return bifrostErr
+}
+
+// ParseOpenAIPassthroughError observes a native error without rewriting the
+// passthrough body. Only the error subtree is decoded; output is never rebuilt.
+func ParseOpenAIPassthroughError(event []byte) *schemas.BifrostError {
+	eventType := providerUtils.GetJSONField(event, "type").Str
+	var field gjson.Result
+	switch eventType {
+	case "response.failed":
+		field = providerUtils.GetJSONField(event, "response.error")
+	case "error", "":
+		field = providerUtils.GetJSONField(event, "error")
+		if eventType == "" && (!field.IsObject() ||
+			field.Get("type").Str == "" && field.Get("code").Str == "" && field.Get("message").Str == "") {
+			return nil
+		}
+		eventType = "error"
+	default:
+		return nil
+	}
+	response := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseType(eventType)}
+	if field.IsObject() {
+		_ = sonic.UnmarshalString(field.Raw, &response.Error)
+	}
+	if value := providerUtils.GetJSONField(event, "message"); value.Str != "" {
+		response.Message = schemas.Ptr(value.Str)
+	}
+	if value := providerUtils.GetJSONField(event, "code"); value.Str != "" {
+		response.Code = schemas.Ptr(value.Str)
+	}
+	if value := providerUtils.GetJSONField(event, "param"); value.Str != "" {
+		response.Param = schemas.Ptr(value.Str)
+	}
+	return responsesStreamError(&response)
 }

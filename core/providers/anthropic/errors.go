@@ -232,3 +232,24 @@ func ParseAnthropicError(resp *fasthttp.Response) *schemas.BifrostError {
 	}
 	return bifrostErr
 }
+
+// ParseAnthropicPassthroughError reads the native error envelope from a
+// complete passthrough event, using the same status mapping as typed streams.
+func ParseAnthropicPassthroughError(event []byte) *schemas.BifrostError {
+	eventType := providerUtils.GetJSONField(event, "type").Str
+	if eventType != "" && eventType != "error" {
+		return nil
+	}
+	field := providerUtils.GetJSONField(event, "error")
+	if !field.IsObject() {
+		return nil
+	}
+	errType := field.Get("type").Str
+	if eventType == "" && errType == "" && field.Get("message").Str == "" {
+		return nil
+	}
+	return &schemas.BifrostError{
+		StatusCode: schemas.Ptr(streamErrorStatus(errType)),
+		Error:      &schemas.ErrorField{Type: schemas.Ptr(errType), Message: field.Get("message").Str},
+	}
+}

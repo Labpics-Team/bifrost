@@ -2,10 +2,12 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -197,4 +199,223 @@ func TestStreamPassthrough_StampsChunkIndexes(t *testing.T) {
 	if want := []int{0, 1, 2, 3}; !slices.Equal(indexes, want) {
 		t.Fatalf("chunk indexes = %v, want %v", indexes, want)
 	}
+}
+
+// Passthrough reads are transport chunks, not SSE events. Every possible cut in
+// the useful event must report output on the chunk completing that event, with
+// exactly the original wire bytes and no signal on the final bookkeeping chunk.
+func TestStreamPassthrough_FirstOutputAcrossReadBoundaries(t *testing.T) {
+	preamble := ": keepalive\r\n\r\nevent: response.created\r\ndata: {\"type\":\"response.created\"}\r\n\r\n"
+	output := "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"hello\"}\r\n\r\n"
+	tail := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"again\"}\n\n" + responsesStreamBody
+	for cut := 1; cut < len(output); cut++ {
+		t.Run(fmt.Sprint(cut), func(t *testing.T) {
+			var observed [][]byte
+			responses := collectPassthroughOutput(t, []string{preamble, output[:cut], output[cut:], tail}, PassthroughStreamParams{
+				StatusCode: 200,
+				StartTime:  time.Now().Add(-time.Minute),
+				EndsStream: endsResponsesStream,
+				HasOutput: func(event []byte) bool {
+					observed = append(observed, append([]byte(nil), event...))
+					return GetJSONField(event, "type").Str == "response.output_text.delta" &&
+						GetJSONField(event, "delta").Str != ""
+				},
+			})
+			if len(responses) != 5 {
+				t.Fatalf("responses=%d, want four raw chunks and a final", len(responses))
+			}
+			var wire strings.Builder
+			for i, response := range responses {
+				wire.Write(response.Body)
+				if response.FirstOutput != (i == 2) {
+					t.Fatalf("chunk %d FirstOutput=%v, want true only on chunk 2", i, response.FirstOutput)
+				}
+			}
+			if wire.String() != preamble+output+tail {
+				t.Fatal("passthrough changed the upstream bytes")
+			}
+			if len(observed) != 2 || GetJSONField(observed[1], "delta").Str != "hello" {
+				t.Fatalf("output predicate saw %q, want complete metadata and first output events only", observed)
+			}
+			final := responses[len(responses)-1]
+			if final.Body != nil || final.ExtraFields.Latency < time.Minute.Milliseconds() {
+				t.Fatal("final bookkeeping response lost its total latency")
+			}
+		})
+	}
+}
+
+func TestStreamPassthrough_FirstOutputRequiresKnownPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name, body  string
+		status      int
+		skipFraming bool
+		hasOutput   func([]byte) bool
+		want        bool
+	}{
+		{"metadata", responsesStreamBody, 200, false, passthroughTestOutput, false},
+		{"comment containing JSON", ": {\"delta\":\"hello\"}\n\n", 200, false, passthroughTestOutput, false},
+		{"ping", ": ping\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n", 200, false, passthroughTestOutput, false},
+		{"unknown wire", "data: {\"delta\":\"hello\"}\n\n", 200, false, nil, false},
+		{"failed response", "data: {\"delta\":\"hello\"}\n\n", 400, false, passthroughTestOutput, false},
+		{"incomplete frame", "data: {\"delta\":\"hello\"}", 200, false, passthroughTestOutput, false},
+		{"empty stream", "", 200, false, passthroughTestOutput, false},
+		{"raw unknown", "\x00\x01\x02metadata", 200, true, nil, false},
+		{"raw audio", "\x00\x01\x02audio", 200, true, func(p []byte) bool { return len(p) > 0 }, true},
+		{"SSE", "data: {\"delta\":\"hello\"}\n\n", 200, false, passthroughTestOutput, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := collectPassthroughOutput(t, []string{tc.body}, PassthroughStreamParams{
+				StatusCode: tc.status, StartTime: time.Now(), SkipFraming: tc.skipFraming, HasOutput: tc.hasOutput,
+			})
+			found := false
+			var wire strings.Builder
+			for _, response := range responses {
+				wire.Write(response.Body)
+				if response.FirstOutput {
+					if found || response.Body == nil {
+						t.Fatal("first output was repeated or attached to the final response")
+					}
+					found = true
+				}
+			}
+			if found != tc.want {
+				t.Fatalf("first output=%v, want %v", found, tc.want)
+			}
+			if wire.String() != tc.body {
+				t.Fatal("passthrough changed the upstream bytes")
+			}
+		})
+	}
+}
+
+func TestStreamPassthrough_FirstOutputUsesExistingUndelimitedFrames(t *testing.T) {
+	body := `[{"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}]`
+	responses := collectPassthroughOutput(t, []string{body[:25], body[25:]}, PassthroughStreamParams{
+		StatusCode: 200, StartTime: time.Now(), UseTerminalDetector: true,
+		HasOutput: func(event []byte) bool {
+			return GetJSONField(event, "candidates.0.content.parts.0.text").Str != ""
+		},
+	})
+	if len(responses) != 3 || responses[0].FirstOutput || !responses[1].FirstOutput || responses[2].FirstOutput {
+		t.Fatalf("output was not attached to the completed native JSON frame: %+v", responses)
+	}
+	if string(responses[0].Body)+string(responses[1].Body) != body {
+		t.Fatal("passthrough changed the undelimited response")
+	}
+}
+
+func passthroughTestOutput(event []byte) bool { return GetJSONField(event, "delta").Str != "" }
+
+func collectPassthroughOutput(t *testing.T, parts []string, params PassthroughStreamParams) []*schemas.BifrostPassthroughResponse {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(t.Context(), time.Time{})
+	var responses []*schemas.BifrostPassthroughResponse
+	var errs []*schemas.BifrostError
+	runner := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if response != nil && response.PassthroughResponse != nil {
+			responses = append(responses, response.PassthroughResponse)
+		}
+		return response, err
+	}
+	readers := make([]io.Reader, 0, len(parts))
+	for _, part := range parts {
+		readers = append(readers, strings.NewReader(part))
+	}
+	ch := StreamPassthroughHTTP(ctx, runner, nil, io.NopCloser(io.MultiReader(readers...)), params)
+	for range ch {
+	}
+	if len(errs) != 0 {
+		t.Fatalf("passthrough error: %v", errs[0])
+	}
+	return responses
+}
+
+// BenchmarkStreamPassthroughReadThrough keeps the fixture and byte checks the
+// same on the baseline and current producer. Reflection wires the new optional
+// observers once, outside timing, so this benchmark also compiles before those
+// fields exist. The callbacks use the healthy Responses delta/error fast paths.
+func BenchmarkStreamPassthroughReadThrough(b *testing.B) {
+	created := "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"
+	delta := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+	completed := "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"
+	failed := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n"
+	for _, tc := range []struct {
+		name, body string
+		readSize   int
+	}{
+		{"coalesced", ": ping\n\n" + created + strings.Repeat(delta, 64) + completed, 4096},
+		{"split", ": ping\n\n" + created + strings.Repeat(delta, 16) + completed, 37},
+		{"output and error", created + delta + failed, 4096},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			params := PassthroughStreamParams{
+				StatusCode: 200,
+				EndsStream: func(event []byte) bool {
+					kind := GetJSONField(event, "type").Str
+					return kind == "response.completed" || kind == "response.failed"
+				},
+			}
+			value := reflect.ValueOf(&params).Elem()
+			if field := value.FieldByName("HasOutput"); field.IsValid() {
+				field.Set(reflect.ValueOf(func(event []byte) bool {
+					return GetJSONField(event, "type").Str == "response.output_text.delta" && GetJSONField(event, "delta").Str != ""
+				}))
+			}
+			if field := value.FieldByName("ParseError"); field.IsValid() {
+				field.Set(reflect.ValueOf(func(event []byte) *schemas.BifrostError {
+					if GetJSONField(event, "type").Str != "response.failed" {
+						return nil
+					}
+					return &schemas.BifrostError{StatusCode: schemas.Ptr(502), Error: &schemas.ErrorField{Code: schemas.Ptr("server_error")}}
+				}))
+			}
+			runner := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return response, err
+			}
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				params.StartTime = time.Now()
+				reader := &passthroughBenchmarkReader{body: body, size: tc.readSize}
+				ch := StreamPassthroughHTTP(ctx, runner, nil, io.NopCloser(reader), params)
+				offset := 0
+				for chunk := range ch {
+					if chunk.BifrostError != nil {
+						b.Fatal("raw passthrough unexpectedly emitted a wire error")
+					}
+					if response := chunk.BifrostPassthroughResponse; response != nil {
+						end := offset + len(response.Body)
+						if end > len(body) || !bytes.Equal(response.Body, body[offset:end]) {
+							b.Fatal("passthrough changed upstream bytes")
+						}
+						offset = end
+					}
+				}
+				if offset != len(body) {
+					b.Fatal("passthrough dropped upstream bytes")
+				}
+			}
+		})
+	}
+}
+
+type passthroughBenchmarkReader struct {
+	body []byte
+	size int
+}
+
+func (r *passthroughBenchmarkReader) Read(p []byte) (int, error) {
+	if len(r.body) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body[:min(len(r.body), r.size)])
+	r.body = r.body[n:]
+	return n, nil
 }

@@ -4584,6 +4584,8 @@ func (provider *GeminiProvider) PassthroughStream(
 		UseTerminalDetector: true,
 		Logger:              provider.logger,
 		HasUsage:            HasGeminiPassthroughUsage,
+		HasOutput:           HasGeminiPassthroughOutput,
+		ParseError:          ParseGeminiPassthroughError,
 		Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 			return ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
 		},

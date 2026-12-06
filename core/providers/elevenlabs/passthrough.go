@@ -213,6 +213,12 @@ func (provider *ElevenlabsProvider) PassthroughStream(
 			Logger:           provider.logger,
 			// Audio has no frames to read usage from; the request's own text is what is billed.
 			SkipFraming: true,
+			HasOutput: func(chunk []byte) bool {
+				// Only the documented audio routes make raw bytes proof of output.
+				// Timestamp streams carry JSON and need their own framing.
+				return IsPassthroughStreamPath(req.Method, req.Path) &&
+					!strings.HasSuffix(req.Path, "/with-timestamps") && len(chunk) > 0
+			},
 			Finalize: func(final *schemas.BifrostPassthroughResponse) {
 				final.PassthroughUsage = usage
 			},

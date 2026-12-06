@@ -3638,6 +3638,8 @@ func (provider *AnthropicProvider) PassthroughStream(
 			StartTime:        startTime,
 			Logger:           provider.logger,
 			HasUsage:         HasAnthropicPassthroughUsage,
+			HasOutput:        HasAnthropicPassthroughOutput,
+			ParseError:       ParseAnthropicPassthroughError,
 			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 				if messagesUsage != nil {
 					return messagesUsage.ObserveEvent(event)

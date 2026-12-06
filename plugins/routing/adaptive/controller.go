@@ -513,9 +513,12 @@ func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostE
 	if a.done {
 		return
 	}
+	if err == nil {
+		err = passthroughResponseError(result)
+	}
 	if result != nil {
 		a.observed = true
-		if !a.hasResponse && (!a.streaming || hasOutput(result)) {
+		if !a.hasResponse && (!a.streaming && err == nil || a.streaming && hasOutput(result)) {
 			now := a.controller.now()
 			a.first = now.Sub(a.start)
 			// Stream Latency can be inter-chunk time. First output is measured
@@ -539,10 +542,22 @@ func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostE
 		}
 	}
 	if err != nil {
-		a.failure = bifrost.ClassifyFailure(err)
-		a.retryAfter = err.ExtraFields.RetryAfter
+		failure := bifrost.ClassifyFailure(err)
+		// A transport can report RequestTimedOut after the caller's own
+		// deadline expires. Only an independently observed timeout is evidence
+		// against the provider.
+		if failure == schemas.FailureClassTimeout && a.ctx.Err() != nil {
+			failure = schemas.FailureClassCancelled
+		}
+		ignore := err.IsBifrostError && failure == schemas.FailureClassUnknown
+		// Cleanup can emit cancellation after a real upstream refusal. Keep
+		// that refusal; the later caller/local event cannot undo its evidence.
+		if a.failure == "" || failure != schemas.FailureClassCancelled && !ignore {
+			a.failure = failure
+			a.retryAfter = err.ExtraFields.RetryAfter
+			a.ignore = ignore
+		}
 		a.observed = true
-		a.ignore = err.IsBifrostError && a.failure == schemas.FailureClassUnknown
 	}
 }
 
@@ -556,8 +571,9 @@ func (a *attempt) End() {
 	now := a.controller.now()
 	failure := a.failure
 	// A caller's deadline or abandoned stream says nothing about this key.
-	// Provider/first-token timeouts arrive as a classified provider error above.
-	if a.ctx.Err() != nil {
+	// It also cannot erase an upstream failure already observed before it.
+	// Provider/first-token timeouts arrive as classified provider errors above.
+	if a.ctx.Err() != nil && failure == "" {
 		failure = schemas.FailureClassCancelled
 	}
 	if !a.observed || a.ignore {

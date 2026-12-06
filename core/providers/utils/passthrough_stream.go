@@ -12,7 +12,11 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// PassthroughStreamParams configures StreamPassthrough.
+// PassthroughStreamParams configures StreamPassthrough. HasOutput and ParseError
+// observe the existing bounded JSON/SSE frames without changing their wire bytes.
+// HasOutput is called only until the first positive result. With SkipFraming it
+// receives raw chunks, so callers may set it only when those bytes are themselves
+// output, such as binary audio. Nil leaves unknown wire formats unmeasured.
 type PassthroughStreamParams struct {
 	StatusCode int
 	Headers    map[string]string
@@ -38,7 +42,9 @@ type PassthroughStreamParams struct {
 	// carries a usage field worth parsing. When set, Observe is skipped (no full unmarshal) for
 	// events that fail it — the common case on long streams (content deltas, pings). When nil,
 	// every event is passed to Observe.
-	HasUsage func(event []byte) bool
+	HasUsage   func(event []byte) bool
+	HasOutput  func(event []byte) bool                  // First useful output in this payload.
+	ParseError func(event []byte) *schemas.BifrostError // Native failure metadata; never a replacement wire error.
 	// Observe is called once per complete SSE data event (JSON payload) as it streams, and
 	// returns the running usage (nil when the event adds nothing). The last non-nil value is
 	// attached to the final chunk. Implementations populate usage directly from the event —
@@ -51,8 +57,9 @@ type PassthroughStreamParams struct {
 
 // StreamPassthrough runs the shared passthrough streaming loop. It forwards each raw upstream
 // chunk to the client unchanged (byte-exact, unbounded — forwarding never depends on usage
-// parsing), and in parallel frames complete SSE events into a bounded buffer, feeding each to
-// params.Observe to build usage incrementally. On a terminal marker or EOF it emits the final
+// parsing), and observes complete SSE events in a bounded buffer before sending each chunk.
+// The same frame supplies usage and first-output telemetry; no second accumulator is needed.
+// On a terminal marker or EOF it emits the final
 // chunk carrying RawRequest + the observed usage. No full response body is accumulated.
 //
 // This owns the idle-timeout wrapper, cancellation hookup, response release, and goroutine.
@@ -117,6 +124,8 @@ func streamPassthrough(
 
 		var pending bytes.Buffer
 		var usage *schemas.BifrostPassthroughUsage
+		var providerError *schemas.BifrostError
+		outputObserved := false
 		// Each forwarded chunk is stamped like a typed stream chunk: accumulators fed by several
 		// plugins de-duplicate on ChunkIndex, and telemetry reads per-chunk latency.
 		chunkIndex := 0
@@ -124,10 +133,23 @@ func streamPassthrough(
 
 		success := params.StatusCode >= 200 && params.StatusCode < 300
 
+		observeOutput := func(payload []byte) {
+			if success && providerError == nil && !outputObserved && params.HasOutput != nil && params.HasOutput(payload) {
+				outputObserved = true
+			}
+		}
+
 		observe := func(payload []byte) (terminal bool) {
-			if len(bytes.TrimSpace(payload)) == 0 {
+			payload = bytes.TrimSpace(payload)
+			// Only JSON data (or [DONE]) enters provider observers. SSE comments,
+			// ids and event names can contain arbitrary text, including JSON.
+			if len(payload) == 0 || payload[0] != '{' && payload[0] != '[' {
 				return false
 			}
+			if providerError == nil && params.ParseError != nil {
+				providerError = params.ParseError(payload)
+			}
+			observeOutput(payload)
 			// Cheap gjson gate: only fully parse events that actually carry usage.
 			if success && params.Observe != nil && (params.HasUsage == nil || params.HasUsage(payload)) {
 				if u := params.Observe(payload); u != nil {
@@ -219,6 +241,7 @@ func streamPassthrough(
 				Headers:          params.Headers,
 				ExtraFields:      extraFields,
 				PassthroughUsage: usage,
+				ProviderError:    providerError,
 			}
 			if params.Finalize != nil && success {
 				params.Finalize(final)
@@ -236,22 +259,31 @@ func streamPassthrough(
 				extraFields.Latency = time.Since(lastChunkTime).Milliseconds()
 				lastChunkTime = time.Now()
 				chunkIndex++
+				hadOutput := outputObserved
+				terminal := false
+				if params.SkipFraming {
+					observeOutput(chunk)
+				} else {
+					pending.Write(chunk)
+					terminal = drainFrames()
+				}
+				// Observe before post hooks so the first complete output event is
+				// reported on this chunk, even when it spans several upstream reads.
 				// Forward the raw chunk to the client unchanged.
 				ProcessAndSendResponse(ctx, postHookRunner, &schemas.BifrostResponse{
 					PassthroughResponse: &schemas.BifrostPassthroughResponse{
-						StatusCode:  params.StatusCode,
-						Headers:     params.Headers,
-						Body:        chunk,
-						ExtraFields: extraFields,
+						StatusCode:    params.StatusCode,
+						Headers:       params.Headers,
+						Body:          chunk,
+						ExtraFields:   extraFields,
+						FirstOutput:   outputObserved && !hadOutput,
+						ProviderError: providerError,
 					},
 				}, ch, postHookSpanFinalizer)
 
-				if !params.SkipFraming {
-					pending.Write(chunk)
-					if drainFrames() {
-						finalize()
-						return
-					}
+				if terminal {
+					finalize()
+					return
 				}
 			}
 			if readErr == io.EOF {
