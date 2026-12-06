@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -18,7 +19,7 @@ type adaptiveAffinity struct {
 	schemas.SessionAffinity
 }
 
-func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) []schemas.Route {
+func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) (result []schemas.Route) {
 	if ctx == nil || requested.Provider != "" || len(chain) < 2 {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
@@ -28,15 +29,14 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 	if !adaptive && access == nil && allowed == nil {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
-	// The next real request that can check a due provider belongs to that
-	// check, not to the previous session binding.
-	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && adaptive && lease.Provider == chain[0].Provider && lease.Model == chain[0].Model {
-		a.mu.Lock()
-		current := a.reservationCurrentLocked(lease, a.now())
-		a.mu.Unlock()
-		if current {
-			return chain
-		}
+	// An optional recovery check must not displace a healthy native session.
+	// Release a ticket if the native policy restores another route.
+	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && adaptive {
+		defer func() {
+			if len(result) > 0 && (result[0].Provider != lease.Provider || result[0].Model != lease.Model) {
+				a.releaseUnusedProbe(ctx, lease)
+			}
+		}()
 	}
 	// Only restrict affinity, not the caller's fallback chain. Unknown health
 	// is not a failure and stays eligible.
@@ -91,44 +91,27 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 }
 
 func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, keys []schemas.Key) (schemas.Key, bool) {
-	if !a.Enabled() || !supportsRequest(ctx) {
-		return a.SessionAffinity.ResolveKey(ctx, provider, model, keys)
+	// Ask native affinity against the actual pool, not a filtered singleton.
+	// A singleton has special semantics in core and would lose the preference.
+	key, bound := a.SessionAffinity.ResolveKey(ctx, provider, model, keys)
+	if !bound || !a.Enabled() || !supportsRequest(ctx) {
+		return key, bound
 	}
-	for _, key := range keys {
-		a.syncKey(provider, key)
-	}
+	a.syncKey(provider, key)
+	id := routeID{provider, model, key.ID}
 	now := a.now()
-	adaptiveKeys := a.Config().RouteSelectionEnabled
 	a.mu.Lock()
-	var eligible []schemas.Key
-	for i, key := range keys {
-		id := routeID{provider, model, key.ID}
-		hold := a.holdLocked(id, now)
-		r := a.routes[id]
-		// A due check must have a chance even if all requests are sticky.
-		if hold != nil && !hold.HoldUntil.After(now) && !hold.ProbeUntil.After(now) ||
-			adaptiveKeys && a.recoveryDueLocked(r, now) {
-			a.mu.Unlock()
-			return schemas.Key{}, false
-		}
-		if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && !lease.providerOnly && lease.routeID == id && a.reservationCurrentLocked(lease, now) {
-			a.mu.Unlock()
-			return schemas.Key{}, false
-		}
-		if hold != nil || adaptiveKeys && r != nil && r.failed(now) {
-			if eligible == nil {
-				eligible = make([]schemas.Key, 0, len(keys)-1)
-				eligible = append(eligible, keys[:i]...)
-			}
-			continue
-		}
-		if eligible != nil {
-			eligible = append(eligible, key)
-		}
-	}
+	held := a.holdLocked(id, now) != nil
+	r := a.routes[id]
+	failed := a.Config().RouteSelectionEnabled && r != nil && r.failed(now)
 	a.mu.Unlock()
-	if eligible == nil {
-		eligible = keys
+	if held || failed {
+		// Native Observe will settle the binding from the actual outcome.
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Session preference for %s on %s/%s is unavailable; selecting an eligible key", key.Name, provider, model))
+		return schemas.Key{}, false
 	}
-	return a.SessionAffinity.ResolveKey(ctx, provider, model, eligible)
+	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && !lease.providerOnly && lease.routeID != id {
+		a.releaseUnusedProbe(ctx, lease)
+	}
+	return key, true
 }

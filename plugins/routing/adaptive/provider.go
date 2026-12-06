@@ -64,9 +64,38 @@ func (c *Controller) pruneProviderChecksLocked(now time.Time) {
 	}
 }
 
+// releaseUnusedProbe relinquishes an admission that never reached dispatch.
+func (c *Controller) releaseUnusedProbe(ctx *schemas.BifrostContext, reserved probeReservation) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := ctx.Value(probeContextKey{}).(probeReservation); !ok || current != reserved {
+		return
+	}
+	c.releaseUnusedProbeLocked(reserved)
+	ctx.ClearValue(probeContextKey{})
+}
+
+// Caller holds mu. A superseded lease cannot clear the current check.
+func (c *Controller) releaseUnusedProbeLocked(reserved probeReservation) {
+	if !c.reservationCurrentLocked(reserved, c.now()) {
+		return
+	}
+	if reserved.providerOnly {
+		delete(c.providerChecks, reserved.routeID)
+	} else if hold := c.holdLocked(reserved.routeID, c.now()); hold != nil {
+		copy := *hold
+		copy.ProbeID = 0
+		copy.ProbeUntil = time.Time{}
+		c.conditions[hold.routeID] = &copy
+	} else if r := c.routes[reserved.routeID]; r != nil {
+		r.ProbeID = 0
+		r.ProbeUntil = time.Time{}
+	}
+}
+
 func (c *Controller) setProbeReservationLocked(ctx *schemas.BifrostContext, reserved probeReservation) {
-	if previous, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && previous.providerOnly {
-		c.finishProviderCheckLocked(previous, c.now())
+	if previous, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && previous != reserved {
+		c.releaseUnusedProbeLocked(previous)
 	}
 	ctx.SetValue(probeContextKey{}, reserved)
 }

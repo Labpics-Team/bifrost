@@ -221,6 +221,7 @@
       "TestAdaptiveReholdResumesAndResetsLadder",
       "TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey",
       "TestAdaptiveNativeAffinityKeepsHealthyBindingAfterFiltering",
+      "TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling",
       "TestAdaptiveNativeAffinityRespectsConfiguredKeyWeightsMode",
       "TestAdaptiveTransientCooldownReturnsReducedTrafficWithoutObservation",
       "TestAdaptiveCooldownMaintenanceAndRestartPreserveEvidence",
