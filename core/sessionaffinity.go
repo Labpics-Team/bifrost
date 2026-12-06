@@ -627,8 +627,13 @@ func explicitSessionKeyPin(ctx *schemas.BifrostContext) bool {
 	return strings.TrimSpace(id) != "" || strings.TrimSpace(name) != ""
 }
 
-func newSessionOrigin(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string) *sessionOrigin {
-	if !schemas.IsSessionAffinityActive(ctx) {
+func newSessionOrigin(ctx *schemas.BifrostContext, affinity schemas.SessionAffinity, provider schemas.ModelProvider, model, keyID string) *sessionOrigin {
+	if affinity == nil || !schemas.IsSessionAffinityActive(ctx) {
+		return nil
+	}
+	// The shipped policy cannot bind without a store. Explicit custom policies
+	// and decorators still receive outcomes even when Bifrost has no KV store.
+	if native, ok := affinity.(*sessionAffinity); ok && (native == nil || native.kv == nil) {
 		return nil
 	}
 	requested := requestedRouteFromContext(ctx)

@@ -3901,32 +3901,27 @@ func (provider *AzureProvider) PassthroughStream(
 	}
 
 	usageRequestBody := providerUtils.PassthroughUsageRequestBody(req)
+	hasOutput := openai.HasOpenAIPassthroughOutput
+	parseError := openai.ParseOpenAIPassthroughError
 	var anthropicUsage *anthropic.AnthropicPassthroughStreamUsage
 	if schemas.IsAnthropicModelFamily(ctx, req.Model) {
 		anthropicUsage = &anthropic.AnthropicPassthroughStreamUsage{RequestBody: req.Body}
+		hasOutput = anthropic.HasAnthropicPassthroughOutput
+		parseError = anthropic.ParseAnthropicPassthroughError
 	}
 	return providerUtils.StreamPassthrough(
 		ctx, postHookRunner, postHookSpanFinalizer, resp, rawBodyStream,
 		providerUtils.PassthroughStreamParams{
-			StatusCode:       resp.StatusCode(),
-			Headers:          headers,
-			Path:             req.Path,
-			RawRequest:       req.Body,
-			CancellationBody: providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
-			StartTime:        startTime,
-			Logger:           provider.logger,
-			ParseError: func(event []byte) *schemas.BifrostError {
-				if anthropicUsage != nil {
-					return anthropic.ParseAnthropicPassthroughError(event)
-				}
-				return openai.ParseOpenAIPassthroughError(event)
-			},
-			HasOutput: func(event []byte) bool {
-				if anthropicUsage != nil {
-					return anthropic.HasAnthropicPassthroughOutput(event)
-				}
-				return openai.HasOpenAIPassthroughOutput(event)
-			},
+			StatusCode:             resp.StatusCode(),
+			Headers:                headers,
+			Path:                   req.Path,
+			RawRequest:             req.Body,
+			CancellationBody:       providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
+			StartTime:              startTime,
+			Logger:                 provider.logger,
+			ParseError:             parseError,
+			SkipOutcomeObservation: !req.StreamObservationEnabled(),
+			HasOutput:              hasOutput,
 			HasUsage: func(event []byte) bool {
 				if anthropicUsage != nil {
 					return anthropic.HasAnthropicPassthroughUsage(event)

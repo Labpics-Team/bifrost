@@ -1,6 +1,8 @@
 package schemas
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -96,5 +98,46 @@ func TestPassthroughRouteRuleMatches(t *testing.T) {
 		if got := tc.rule.Matches(tc.method, tc.apiVersion, tc.path); got != tc.want {
 			t.Errorf("%+v %s %q %s: got %v, want %v", tc.rule, tc.method, tc.apiVersion, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestPassthroughStreamObservationCopy(t *testing.T) {
+	body := []byte("caller body")
+	request := &BifrostPassthroughRequest{
+		Provider: OpenAI, Model: "gpt-4", Method: "POST", Path: "/v1/responses",
+		Body: body, BodySource: NewBytesBodySource(body), SafeHeaders: map[string]string{"x-test": "kept"},
+	}
+	if request.StreamObservationEnabled() || request.WithStreamObservation(false) != request {
+		t.Fatal("an unobserved request was copied or enabled")
+	}
+	if allocations := testing.AllocsPerRun(100, func() {
+		if request.WithStreamObservation(false) != request {
+			t.Fatal("the disabled path copied its request")
+		}
+	}); allocations != 0 {
+		t.Fatalf("disabled observation allocated %v times", allocations)
+	}
+	observed := request.WithStreamObservation(true)
+	if observed == request || !observed.StreamObservationEnabled() || request.StreamObservationEnabled() {
+		t.Fatal("enabling an attempt mutated the caller's observation setting")
+	}
+	if observed.WithStreamObservation(true) != observed {
+		t.Fatal("an unchanged setting copied the attempt again")
+	}
+	if &observed.Body[0] != &request.Body[0] || observed.BodySource != request.BodySource || observed.SafeHeaders["x-test"] != "kept" {
+		t.Fatal("observation copied or dropped request payloads")
+	}
+	disabled := observed.WithStreamObservation(false)
+	if disabled == observed || disabled.StreamObservationEnabled() || !observed.StreamObservationEnabled() {
+		t.Fatal("resubmitting a marked request retained or mutated the earlier attempt")
+	}
+	before, beforeErr := json.Marshal(request)
+	after, afterErr := json.Marshal(observed)
+	if beforeErr != nil || afterErr != nil || !bytes.Equal(before, after) {
+		t.Fatalf("observation changed serialized request: before=%s after=%s errors=%v/%v", before, after, beforeErr, afterErr)
+	}
+	var absent *BifrostPassthroughRequest
+	if absent.WithStreamObservation(true) != nil || absent.StreamObservationEnabled() {
+		t.Fatal("nil request gained observation state")
 	}
 }

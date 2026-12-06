@@ -8891,7 +8891,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
 				}
-				origin := newSessionOrigin(req.Context, provider.GetProviderKey(), originalModelRequested, k.ID)
+				origin := newSessionOrigin(req.Context, bifrost.sessionAffinity, provider.GetProviderKey(), originalModelRequested, k.ID)
 				req.sessionOrigin = origin
 				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
 				// Arm this attempt's TTFT deadline before the provider dials: it
@@ -9018,10 +9018,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					streamCh, streamErr = bifrost.startInjectedResponsesStream(req.Context, provider, config, k, req.BifrostRequest.ResponsesRequest, injectedTools, postHookRunner, postHookSpanFinalizer)
 				case isKeyScopedLookupRequest(&req.BifrostRequest):
 					streamCh, streamErr = callAcrossKeys(req.Context, k, keys, req.sessionOrigin, func(key schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-						return bifrost.handleProviderStreamRequest(provider, config, req, key, postHookRunner, postHookSpanFinalizer)
+						return bifrost.handleProviderStreamRequest(provider, config, req, key, postHookRunner, postHookSpanFinalizer, origin != nil || attempt != nil)
 					})
 				default:
-					streamCh, streamErr = bifrost.handleProviderStreamRequest(provider, config, req, k, postHookRunner, postHookSpanFinalizer)
+					streamCh, streamErr = bifrost.handleProviderStreamRequest(provider, config, req, k, postHookRunner, postHookSpanFinalizer, origin != nil || attempt != nil)
 				}
 				// If stream setup failed before any provider goroutine started,
 				// no deferred finalizer will run — release the pipeline directly
@@ -9061,7 +9061,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
 				}
-				origin := newSessionOrigin(req.Context, provider.GetProviderKey(), originalModelRequested, k.ID)
+				origin := newSessionOrigin(req.Context, bifrost.sessionAffinity, provider.GetProviderKey(), originalModelRequested, k.ID)
 				req.sessionOrigin = origin
 				if origin != nil {
 					defer func() {
@@ -10446,7 +10446,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 }
 
 // handleProviderStreamRequest handles the stream request to the provider based on the request type
-func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), observeStream bool) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	switch req.RequestType {
 	case schemas.TextCompletionStreamRequest:
 		if changeType, ok := req.Context.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
@@ -10478,7 +10478,7 @@ func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, c
 		if bifrostError := preparePassthroughBody(provider, req.BifrostRequest.PassthroughRequest); bifrostError != nil {
 			return nil, bifrostError
 		}
-		return provider.PassthroughStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.PassthroughRequest)
+		return provider.PassthroughStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.PassthroughRequest.WithStreamObservation(observeStream))
 	default:
 		_, model, _ := req.BifrostRequest.GetRequestFields()
 		return nil, &schemas.BifrostError{

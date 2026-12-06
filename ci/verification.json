@@ -202,7 +202,12 @@
       "TestSessionOriginRequiresSuccessfulNativeUnary",
       "TestSessionOriginSkippedAndBufferedNativeOutput",
       "TestSessionOriginSnapshotKeepsIdentityAndGeneration",
-      "TestSessionOriginStreamPreambleIsNotSuccess"
+      "TestSessionOriginStreamPreambleIsNotSuccess",
+      "TestPassthroughObservationDemand",
+      "TestPassthroughObservationReusedAndDerivedRequests",
+      "TestPassthroughObservationOpaqueTimestampOrigin",
+      "TestPassthroughObservationPreparedBodySurvivesAttempts",
+      "TestPassthroughObservationAzureAnthropic"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -221,7 +226,8 @@
       "TestStreamPassthrough_OutputAcrossReadBoundaries",
       "TestStreamPassthrough_OutputRequiresKnownPayload",
       "TestStreamPassthrough_OutputUsesExistingUndelimitedFrames",
-      "TestStreamPassthrough_StampsChunkIndexes"
+      "TestStreamPassthrough_StampsChunkIndexes",
+      "TestStreamPassthrough_ObservationDemand"
     ],
     "github.com/maximhq/bifrost/core/schemas": [
       "TestScopedCancelPropagatesToStandardChild",
@@ -234,7 +240,8 @@
       "TestFasthttpContextCancellationReachesChildrenSynchronously",
       "TestFasthttpContextChildDeadlineStaysIndependent",
       "TestGatewayAutoExecutionOwnershipIsNotWireData",
-      "TestRequestAffinityRequirementScope"
+      "TestRequestAffinityRequirementScope",
+      "TestPassthroughStreamObservationCopy"
     ],
     "github.com/maximhq/bifrost/plugins/governance": [
       "TestRateLimitFeedbackWindows",

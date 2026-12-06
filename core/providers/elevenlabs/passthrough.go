@@ -201,6 +201,12 @@ func (provider *ElevenlabsProvider) PassthroughStream(
 
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
 	usage := ExtractPassthroughUsage(req.Method, req.Path, req.Body)
+	// Only plain audio makes each byte proof of output. Timestamp JSON-lines
+	// and unknown routes remain opaque and can complete at a successful EOF.
+	var hasOutput func([]byte) bool
+	if IsPassthroughStreamPath(req.Method, req.Path) && !strings.HasSuffix(req.Path, "/with-timestamps") {
+		hasOutput = func(chunk []byte) bool { return len(chunk) > 0 }
+	}
 	return providerUtils.StreamPassthrough(
 		ctx, postHookRunner, postHookSpanFinalizer, resp, bodyStream,
 		providerUtils.PassthroughStreamParams{
@@ -212,13 +218,9 @@ func (provider *ElevenlabsProvider) PassthroughStream(
 			StartTime:        startTime,
 			Logger:           provider.logger,
 			// Audio has no frames to read usage from; the request's own text is what is billed.
-			SkipFraming: true,
-			HasOutput: func(chunk []byte) bool {
-				// Only the documented audio routes make raw bytes proof of output.
-				// Timestamp streams carry JSON and need their own framing.
-				return IsPassthroughStreamPath(req.Method, req.Path) &&
-					!strings.HasSuffix(req.Path, "/with-timestamps") && len(chunk) > 0
-			},
+			SkipFraming:            true,
+			SkipOutcomeObservation: !req.StreamObservationEnabled(),
+			HasOutput:              hasOutput,
 			Finalize: func(final *schemas.BifrostPassthroughResponse) {
 				final.PassthroughUsage = usage
 			},

@@ -1949,7 +1949,7 @@ func TestBillingHeaderDispatch(t *testing.T) {
 				client := &Bifrost{}
 				if stream {
 					message.RequestType = schemas.ResponsesStreamRequest
-					_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil)
+					_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil, false)
 					require.Nil(t, bifrostErr)
 				} else {
 					_, bifrostErr := client.handleProviderRequest(provider, nil, message, schemas.Key{}, nil)
@@ -2075,7 +2075,7 @@ func TestChatReasoningModeDispatch(t *testing.T) {
 				client := &Bifrost{}
 				if stream {
 					message.RequestType = schemas.ChatCompletionStreamRequest
-					_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil)
+					_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil, false)
 					require.Nil(t, bifrostErr)
 				} else {
 					_, bifrostErr := client.handleProviderRequest(provider, nil, message, schemas.Key{}, nil)
@@ -2125,7 +2125,7 @@ func TestChatReasoningModeDispatch(t *testing.T) {
 			var bifrostErr *schemas.BifrostError
 			if stream {
 				message.RequestType = schemas.ChatCompletionStreamRequest
-				_, bifrostErr = client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil)
+				_, bifrostErr = client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil, false)
 			} else {
 				_, bifrostErr = client.handleProviderRequest(provider, nil, message, schemas.Key{}, nil)
 			}
@@ -2221,7 +2221,7 @@ func TestChatReasoningModeDispatch(t *testing.T) {
 				var bifrostErr *schemas.BifrostError
 				if stream {
 					message.RequestType = schemas.ChatCompletionStreamRequest
-					_, bifrostErr = client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil)
+					_, bifrostErr = client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, nil, nil, false)
 				} else {
 					_, bifrostErr = client.handleProviderRequest(provider, nil, message, schemas.Key{}, nil)
 				}
@@ -2294,7 +2294,7 @@ func TestChatReasoningModeForwardsLogProbs(t *testing.T) {
 				passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					return r, e
 				}
-				_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, passthrough, nil)
+				_, bifrostErr := client.handleProviderStreamRequest(provider, nil, message, schemas.Key{}, passthrough, nil, false)
 				require.Nil(t, bifrostErr, "logprobs must not block the reasoning.mode reroute")
 				require.NotNil(t, provider.streamed)
 				chat = provider.streamed.ChatResponse
@@ -2375,7 +2375,7 @@ func TestChatReasoningModePreservesZeroUsage(t *testing.T) {
 				hook := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					return r, e
 				}
-				ch, err := client.handleProviderStreamRequest(provider, config, request, key, hook, nil)
+				ch, err := client.handleProviderStreamRequest(provider, config, request, key, hook, nil, false)
 				require.Nil(t, err)
 				var responses []*schemas.BifrostChatResponse
 				for chunk := range ch {

@@ -425,3 +425,65 @@ func (r *passthroughBenchmarkReader) Read(p []byte) (int, error) {
 	r.body = r.body[n:]
 	return n, nil
 }
+
+func TestStreamPassthrough_ObservationDemand(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disabled=%v", disabled), func(t *testing.T) {
+			parts := []string{
+				"data: {\"type\":\"response.created\"}\n\n",
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+				"data: {\"type\":\"response.failed\"}\n\n",
+			}
+			var outputCalls, errorCalls, usageCalls, terminalCalls, finalCalls int
+			failure := &schemas.BifrostError{StatusCode: schemas.Ptr(502), Error: &schemas.ErrorField{Message: "synthetic failure"}}
+			responses := collectPassthroughOutput(t, parts, PassthroughStreamParams{
+				StatusCode: 200, StartTime: time.Now(), SkipOutcomeObservation: disabled,
+				HasOutput: func(event []byte) bool {
+					outputCalls++
+					return GetJSONField(event, "delta").Str != ""
+				},
+				ParseError: func(event []byte) *schemas.BifrostError {
+					errorCalls++
+					if GetJSONField(event, "type").Str == "response.failed" {
+						return failure
+					}
+					return nil
+				},
+				Observe: func([]byte) *schemas.BifrostPassthroughUsage {
+					usageCalls++
+					return &schemas.BifrostPassthroughUsage{LLMUsage: &schemas.BifrostLLMUsage{PromptTokens: 5}}
+				},
+				EndsStream: func(event []byte) bool {
+					terminalCalls++
+					return GetJSONField(event, "type").Str == "response.failed"
+				},
+				Finalize: func(*schemas.BifrostPassthroughResponse) { finalCalls++ },
+			})
+			var body strings.Builder
+			output, failed := false, false
+			for _, response := range responses {
+				body.Write(response.Body)
+				output = output || response.HasOutput
+				failed = failed || response.ProviderError != nil
+				if !response.OutputTracked {
+					t.Fatal("disabling a consumer lost format recognition")
+				}
+			}
+			if body.String() != strings.Join(parts, "") {
+				t.Fatal("observation demand changed forwarded bytes")
+			}
+			if disabled {
+				if outputCalls != 0 || errorCalls != 0 || output || failed {
+					t.Fatalf("disabled observers executed: output=%d error=%d useful=%v failed=%v", outputCalls, errorCalls, output, failed)
+				}
+			} else if outputCalls != 2 || errorCalls != 3 || !output || !failed {
+				t.Fatalf("direct callbacks lost observations: output=%d error=%d useful=%v failed=%v", outputCalls, errorCalls, output, failed)
+			}
+			final := responses[len(responses)-1]
+			if usageCalls != 3 || terminalCalls != 3 || finalCalls != 1 || final.HasOutput || final.Body != nil ||
+				final.PassthroughUsage == nil || final.PassthroughUsage.LLMUsage.PromptTokens != 5 {
+				t.Fatalf("observation demand changed usage or finalization: usage=%d terminal=%d final=%d", usageCalls, terminalCalls, finalCalls)
+			}
+		})
+	}
+}

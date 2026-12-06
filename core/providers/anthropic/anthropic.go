@@ -3630,16 +3630,17 @@ func (provider *AnthropicProvider) PassthroughStream(
 	return providerUtils.StreamPassthrough(
 		ctx, postHookRunner, postHookSpanFinalizer, resp, bodyStream,
 		providerUtils.PassthroughStreamParams{
-			StatusCode:       resp.StatusCode(),
-			Headers:          headers,
-			Path:             req.Path,
-			RawRequest:       req.Body,
-			CancellationBody: req.Body,
-			StartTime:        startTime,
-			Logger:           provider.logger,
-			HasUsage:         HasAnthropicPassthroughUsage,
-			HasOutput:        HasAnthropicPassthroughOutput,
-			ParseError:       ParseAnthropicPassthroughError,
+			StatusCode:             resp.StatusCode(),
+			Headers:                headers,
+			Path:                   req.Path,
+			RawRequest:             req.Body,
+			CancellationBody:       req.Body,
+			StartTime:              startTime,
+			Logger:                 provider.logger,
+			HasUsage:               HasAnthropicPassthroughUsage,
+			SkipOutcomeObservation: !req.StreamObservationEnabled(),
+			HasOutput:              HasAnthropicPassthroughOutput,
+			ParseError:             ParseAnthropicPassthroughError,
 			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 				if messagesUsage != nil {
 					return messagesUsage.ObserveEvent(event)

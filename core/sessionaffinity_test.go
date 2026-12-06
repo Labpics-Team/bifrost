@@ -4221,7 +4221,7 @@ func TestSessionOriginSnapshotKeepsIdentityAndGeneration(t *testing.T) {
 	policy.Observe(ctx, requested, servedBy(served, "key-a", false))
 	policy.ResolveRoute(ctx, requested, []schemas.Route{served})
 	policy.ResolveKey(ctx, served.Provider, served.Model, sessionTestPool)
-	origin := newSessionOrigin(ctx, served.Provider, served.Model, "key-b")
+	origin := newSessionOrigin(ctx, policy, served.Provider, served.Model, "key-b")
 	if origin == nil {
 		t.Fatal("missing participating origin")
 	}
@@ -4265,7 +4265,7 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 			served := routeOf(schemas.OpenAI, "gpt-4")
 			stampRequestedRoute(ctx, served)
 			policy.ResolveKey(ctx, served.Provider, served.Model, sessionTestPool)
-			origin := newSessionOrigin(ctx, served.Provider, served.Model, "key-a")
+			origin := newSessionOrigin(ctx, policy, served.Provider, served.Model, "key-a")
 			done := make(chan schemas.RouteOutcome, 2)
 			client := &Bifrost{sessionAffinity: &sessionOriginForwardingPolicy{SessionAffinity: policy, observed: func(outcome schemas.RouteOutcome) { done <- outcome }}}
 			source := make(chan *schemas.BifrostStreamChunk, 2)
@@ -4273,7 +4273,7 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 			case "matching":
 				source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
 			case "other_attempt":
-				source <- &schemas.BifrostStreamChunk{StreamOrigin: newSessionOrigin(ctx, served.Provider, served.Model, "key-b")}
+				source <- &schemas.BifrostStreamChunk{StreamOrigin: newSessionOrigin(ctx, policy, served.Provider, served.Model, "key-b")}
 			case "startup_only":
 				source <- &schemas.BifrostStreamChunk{}
 			case "opaque_eof":
@@ -4571,7 +4571,7 @@ func TestSessionOriginLookupUsesActualCredential(t *testing.T) {
 			kv := newMockKVStore()
 			policy := NewSessionAffinity(kv, NewDefaultLogger(schemas.LogLevelError))
 			client := &Bifrost{sessionAffinity: policy}
-			origin := newSessionOrigin(ctx, schemas.OpenAI, "gpt-4", "")
+			origin := newSessionOrigin(ctx, policy, schemas.OpenAI, "gpt-4", "")
 			if lookup {
 				keys := []schemas.Key{{ID: "key-a"}, {ID: "key-b"}}
 				var seen []string

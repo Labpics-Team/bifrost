@@ -4575,17 +4575,18 @@ func (provider *GeminiProvider) PassthroughStream(
 
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
 	params := providerUtils.PassthroughStreamParams{
-		StatusCode:          resp.StatusCode(),
-		Headers:             headers,
-		Path:                req.Path,
-		RawRequest:          req.Body,
-		CancellationBody:    providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
-		StartTime:           startTime,
-		UseTerminalDetector: true,
-		Logger:              provider.logger,
-		HasUsage:            HasGeminiPassthroughUsage,
-		HasOutput:           HasGeminiPassthroughOutput,
-		ParseError:          ParseGeminiPassthroughError,
+		StatusCode:             resp.StatusCode(),
+		Headers:                headers,
+		Path:                   req.Path,
+		RawRequest:             req.Body,
+		CancellationBody:       providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
+		StartTime:              startTime,
+		UseTerminalDetector:    true,
+		Logger:                 provider.logger,
+		HasUsage:               HasGeminiPassthroughUsage,
+		SkipOutcomeObservation: !req.StreamObservationEnabled(),
+		HasOutput:              HasGeminiPassthroughOutput,
+		ParseError:             ParseGeminiPassthroughError,
 		Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 			return ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
 		},

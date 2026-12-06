@@ -149,6 +149,28 @@ type BifrostPassthroughRequest struct {
 	Form         *multipart.Form     // parsed multipart form (fields, file headers) behind BodySource; valid during the request
 	FormTypes    map[string][]string // Content-Type of each Form.Value part, by name and index; nil when unknown
 	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT)
+
+	observeStream bool
+}
+
+// WithStreamObservation returns this attempt's observation setting without
+// changing the caller's request. Payloads remain shared; only the outer request
+// is copied when the setting changes. Core calls it after preparing BodySource.
+// A standalone provider caller opts into output/error metadata with true; the
+// shared stream helper still observes any callbacks supplied directly to it.
+func (r *BifrostPassthroughRequest) WithStreamObservation(enabled bool) *BifrostPassthroughRequest {
+	if r == nil || r.observeStream == enabled {
+		return r
+	}
+	observed := *r
+	observed.observeStream = enabled
+	return &observed
+}
+
+// StreamObservationEnabled reports whether the attempt consumes output and
+// failure metadata. It is internal routing state, never part of the wire request.
+func (r *BifrostPassthroughRequest) StreamObservationEnabled() bool {
+	return r != nil && r.observeStream
 }
 
 // PassthroughBodySourceSender is implemented by providers whose Passthrough and

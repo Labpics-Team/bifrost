@@ -99,6 +99,13 @@ successful streams measure the first useful output, not the duration of generati
 Empty startup, role and reasoning-item events do not count as output. A later
 stream error still records a failure even after early output improved latency.
 
+Raw passthrough observes output and failures only when the actual attempt has
+an observer or an active session policy. Usage and stream termination still run
+without those consumers. Each attempt carries its own immutable decision; the
+caller request and context are not changed. Recognized formats identify useful
+output from complete frames. Opaque streams, including timestamped ElevenLabs
+audio, can establish session placement only after a successful EOF.
+
 Latency comparisons separate request types, stream and unary operations, coarse
 inline-input sizes, media presence, requested service tiers, reasoning settings
 and output budgets. Tool arguments and outputs count toward input size, including

@@ -37,7 +37,11 @@ type PassthroughStreamParams struct {
 	// unframed streams (an AWS event stream) where there is no usage to observe and a "\n\n" byte
 	// pair means nothing.
 	SkipFraming bool
-	Logger      schemas.Logger
+	// SkipOutcomeObservation disables HasOutput and ParseError for attempts with
+	// no consumer. Format recognition, usage and stream termination stay intact.
+	// The default keeps explicitly supplied callbacks active for direct callers.
+	SkipOutcomeObservation bool
+	Logger                 schemas.Logger
 	// HasUsage is an optional cheap gjson presence check: it returns true only when an event
 	// carries a usage field worth parsing. When set, Observe is skipped (no full unmarshal) for
 	// events that fail it — the common case on long streams (content deltas, pings). When nil,
@@ -96,6 +100,10 @@ func streamPassthrough(
 	rawBodyStream io.Reader,
 	params PassthroughStreamParams,
 ) chan *schemas.BifrostStreamChunk {
+	outputTracked := params.HasOutput != nil
+	if params.SkipOutcomeObservation {
+		params.HasOutput, params.ParseError = nil, nil
+	}
 	// Wrap reader with idle timeout to detect stalled streams.
 	bodyStream, stopIdleTimeout := NewIdleTimeoutReader(rawBodyStream, rawBodyStream, GetStreamIdleTimeout(ctx), ctx)
 	// Cancellation must close the raw stream to unblock reads.
@@ -242,7 +250,7 @@ func streamPassthrough(
 				ExtraFields:      extraFields,
 				PassthroughUsage: usage,
 				ProviderError:    providerError,
-				OutputTracked:    params.HasOutput != nil,
+				OutputTracked:    outputTracked,
 			}
 			if params.Finalize != nil && success {
 				params.Finalize(final)
@@ -278,7 +286,7 @@ func streamPassthrough(
 						Body:          chunk,
 						ExtraFields:   extraFields,
 						HasOutput:     chunkHasOutput,
-						OutputTracked: params.HasOutput != nil,
+						OutputTracked: outputTracked,
 						ProviderError: providerError,
 					},
 				}, ch, postHookSpanFinalizer)
