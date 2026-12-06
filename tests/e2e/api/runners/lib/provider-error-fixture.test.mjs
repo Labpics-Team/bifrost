@@ -175,3 +175,26 @@ test("raw Responses failures preserve wire bytes and distinguish real credential
   assert.equal((await refused.json()).error.code, "rate_limit_exceeded");
   assert.equal((await post(unary, "/v1/responses", { Authorization: "Bearer placement-key-b" })).status, 200);
 });
+
+test("ElevenLabs timestamp streams require xi-api-key and preserve EOF bytes", async (t) => {
+  const post = await startFixture(t);
+  const model = "eleven_v4_turbo~timestamp-origin";
+  const request = { model_id: model, text: "hi" };
+  const path = "/v1/text-to-speech/voice123/stream/with-timestamps";
+  const wire = '{"audio_base64":"YXVkaW8=","alignment":null,"normalized_alignment":null}\n';
+  const a = await post(request, path, { "xi-api-key": "placement-key-a" });
+  assert.equal(a.status, 200);
+  assert.equal(a.headers.get("content-type").split(";")[0], "application/json");
+  assert.equal(await a.text(), wire);
+  const b = await post(request, path, { "xi-api-key": "placement-key-b" });
+  assert.equal(b.status, 200, "B is a real successful upstream if the gateway loses the binding");
+  assert.equal(await b.text(), wire);
+  const invalid = await post(request, path, { "xi-api-key": "placement-key-a-invalid" });
+  assert.equal(invalid.status, 401);
+  const wrongCarrier = await post(request, path, { Authorization: "Bearer placement-key-a" });
+  assert.equal(wrongCarrier.status, 401, "a Bearer token cannot stand in for the actual xi-api-key");
+  const snapshot = (await (await fetch(new URL("/__hits", a.url))).json()).data[0];
+  assert.equal(snapshot.hits[model], 4);
+  assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1, "invalid-a": 1, unknown: 1 });
+  assert.equal(JSON.stringify(snapshot).includes("placement-key"), false);
+});

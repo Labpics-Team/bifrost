@@ -185,7 +185,8 @@ const server = http.createServer((req, res) => {
 		return;
 	}
 	const nativeGemini = path.match(/^\/v1beta\/models\/([^/]+):(generateContent|streamGenerateContent)$/);
-	if (req.method !== "POST" || (!nativeGemini && path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
+	const nativeElevenlabsTimestamp = path === "/v1/text-to-speech/voice123/stream/with-timestamps";
+	if (req.method !== "POST" || (!nativeGemini && !nativeElevenlabsTimestamp && path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -230,14 +231,23 @@ const server = http.createServer((req, res) => {
 		} catch {}
 		// A model that is not a string names no behaviour, so it is answered as an unknown model rather
 		// than reaching the string handling below, which would throw and stop the fixture.
-		const model = nativeGemini ? decodeURIComponent(nativeGemini[1]) : typeof parsed.model === "string" ? parsed.model : "";
-		const credential = credentialLabel(req, url);
+		const rawModel = nativeElevenlabsTimestamp ? parsed.model_id : parsed.model;
+		const model = nativeGemini ? decodeURIComponent(nativeGemini[1]) : typeof rawModel === "string" ? rawModel : "";
+		// ElevenLabs must carry its actual xi-api-key; another valid synthetic carrier cannot stand in for it.
+		const credential = nativeElevenlabsTimestamp
+			? credentialLabels.get(req.headers["xi-api-key"]) ?? "unknown" : credentialLabel(req, url);
 		countAttempt(model, credential);
-		if (!acceptedCredentials.has(credential)) {
+		if (nativeElevenlabsTimestamp ? !["a", "b"].includes(credential) : !acceptedCredentials.has(credential)) {
 			const body = nativeGemini
 				? JSON.stringify({ error: { code: 401, message: "Incorrect API key provided", status: "UNAUTHENTICATED" } })
 				: errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key");
 			return send(401, {}, body);
+		}
+		if (nativeElevenlabsTimestamp) {
+			if (!model.startsWith("eleven_v4_turbo~") || typeof parsed.text !== "string") {
+				return send(400, {}, errorBody("timestamp fixture needs a model_id and text", "invalid_request_error", "invalid_request"));
+			}
+			return send(200, {}, '{"audio_base64":"YXVkaW8=","alignment":null,"normalized_alignment":null}\n');
 		}
 		if (nativeGemini) {
 			// Only fixed synthetic evidence leaves the native IMAGE fixture, never request bodies.

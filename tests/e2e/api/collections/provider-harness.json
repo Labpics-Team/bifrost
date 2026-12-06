@@ -380320,6 +380320,214 @@
               }
             }
           ]
+        },
+        {
+          "name": "Native ElevenLabs timestamp origin [SERIAL] (session-placement)",
+          "description": "Uses the built-in provider only after confirming it is absent. Both xi-api-key credentials have real local timestamp responses. A successful opaque stream EOF must bind its origin before a stateful replay can be attempted.",
+          "item": [
+            {
+              "name": "428.17 elevenlabs opaque timestamp stream preserves its session origin (session-placement)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-session-id",
+                    "value": "{{sessionPlacementSession}}"
+                  },
+                  {
+                    "key": "x-model-provider",
+                    "value": "{{sessionPlacementProvider}}"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"text\": \"hi\",\n  \"model_id\": \"{{sessionPlacementModel}}\"\n}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/elevenlabs_passthrough/v1/text-to-speech/voice123/stream/with-timestamps",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "elevenlabs_passthrough",
+                    "v1",
+                    "text-to-speech",
+                    "voice123",
+                    "stream",
+                    "with-timestamps"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "function nativeAttempts(label, snapshot, state, wantedA, wantedB) {",
+                      "  if (!snapshot.credential_hits) throw new Error('fixture credential counters are missing');",
+                      "  var counts = snapshot.credential_hits[state.model] || {};",
+                      "  equal(label + ': model attempts', snapshot.hits[state.model] || 0, wantedA + wantedB);",
+                      "  equal(label + ': credential A attempts', counts.a || 0, wantedA);",
+                      "  equal(label + ': credential B attempts', counts.b || 0, wantedB);",
+                      "  var other = Object.keys(counts).reduce(function (total, key) { return total + (key === 'a' || key === 'b' ? 0 : counts[key]); }, 0);",
+                      "  equal(label + ': no other credential used this model', other, 0);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                      "  pm.execution.skipRequest();",
+                      "} else {",
+                      "  (async function () {",
+                      "    var tag = Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                      "    var state = { provider: 'elevenlabs', providers: [], session: 'timestamp-origin-' + tag,",
+                      "      model: 'eleven_v4_turbo~' + tag };",
+                      "    pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    pm.variables.set('sessionPlacementSession', state.session);",
+                      "    pm.variables.set('sessionPlacementProvider', state.provider);",
+                      "    pm.variables.set('sessionPlacementModel', state.model);",
+                      "    try {",
+                      "      var absent = await call('GET', BASE + '/api/providers/elevenlabs', null);",
+                      "      status('setup: native elevenlabs provider is absent; never replace shared configuration', absent, 404);",
+                      "      var config = { provider: state.provider,",
+                      "        network_config: { base_url: FIXTURE, max_retries: 0,",
+                      "          retry_backoff_initial: 100, retry_backoff_max: 100, default_request_timeout_in_seconds: 10 } };",
+                      "      var created = await call('POST', BASE + '/api/providers', config);",
+                      "      status('setup: created isolated timestamp origin provider', created, 200);",
+                      "      state.providers.push(state.provider);",
+                      "      for (var name of ['a', 'b']) {",
+                      "        var response = await call('POST', BASE + '/api/providers/' + state.provider + '/keys', {",
+                      "          name: 'timestamp-origin-' + tag + '-' + name, value: 'placement-key-' + name, models: [state.model],",
+                      "          weight: name === 'a' ? 1 : 0 });",
+                      "        status('setup: created isolated timestamp origin key ' + name, response, 200);",
+                      "        state[name] = response.json();",
+                      "      }",
+                      "      pm.variables.set('sessionPlacement', JSON.stringify(state));",
+                      "    } catch (error) {",
+                      "      pm.test('timestamp origin fixture setup completed', function () { pm.expect.fail(String(error)); });",
+                      "      await cleanup(state);",
+                      "      pm.execution.skipRequest();",
+                      "    }",
+                      "  })();",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var BASE = pm.variables.get('baseUrl');",
+                      "var FIXTURE = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
+                      "function call(method, url, body, headers) {",
+                      "  return new Promise(function (resolve, reject) {",
+                      "    var request = { method: method, url: url, header: Object.assign({ 'Content-Type': 'application/json' }, headers || {}) };",
+                      "    if (body !== null) request.body = { mode: 'raw', raw: JSON.stringify(body) };",
+                      "    pm.sendRequest(request, function (err, res) { if (err) reject(err); else resolve(res); });",
+                      "  });",
+                      "}",
+                      "function status(label, response, wanted) {",
+                      "  pm.test(label, function () { pm.expect(response.code, response.text()).to.eql(wanted); });",
+                      "  if (response.code !== wanted) throw new Error(label + ': ' + response.code + ' ' + response.text());",
+                      "}",
+                      "function equal(label, actual, wanted) {",
+                      "  pm.test(label, function () { pm.expect(actual).to.eql(wanted); });",
+                      "  if (actual !== wanted) throw new Error(label + ': ' + actual + ' != ' + wanted);",
+                      "}",
+                      "function nativeAttempts(label, snapshot, state, wantedA, wantedB) {",
+                      "  if (!snapshot.credential_hits) throw new Error('fixture credential counters are missing');",
+                      "  var counts = snapshot.credential_hits[state.model] || {};",
+                      "  equal(label + ': model attempts', snapshot.hits[state.model] || 0, wantedA + wantedB);",
+                      "  equal(label + ': credential A attempts', counts.a || 0, wantedA);",
+                      "  equal(label + ': credential B attempts', counts.b || 0, wantedB);",
+                      "  var other = Object.keys(counts).reduce(function (total, key) { return total + (key === 'a' || key === 'b' ? 0 : counts[key]); }, 0);",
+                      "  equal(label + ': no other credential used this model', other, 0);",
+                      "}",
+                      "async function cleanup(state) {",
+                      "  var firstError;",
+                      "  for (var provider of ((state && state.providers) || []).slice().reverse()) {",
+                      "    try {",
+                      "      var response = await call('DELETE', BASE + '/api/providers/' + encodeURIComponent(provider), null);",
+                      "      status('cleanup: removed this case provider', response, 200);",
+                      "    } catch (error) { if (!firstError) firstError = error; }",
+                      "  }",
+                      "  if (firstError) throw firstError;",
+                      "}",
+                      "var state = JSON.parse(pm.variables.get('sessionPlacement') || 'null');",
+                      "(async function () {",
+                      "  try {",
+                      "    if (!state || !state.a || !state.b) throw new Error('fixture keys were not created');",
+                      "    status('native timestamp stream succeeds', pm.response, 200);",
+                      "    equal('native timestamp content type is preserved', (pm.response.headers.get('content-type') || '').split(';')[0], 'application/json');",
+                      "    equal('native timestamp JSON-lines and final EOF remain unchanged', pm.response.text(), \"{\\\"audio_base64\\\":\\\"YXVkaW8=\\\",\\\"alignment\\\":null,\\\"normalized_alignment\\\":null}\\n\");",
+                      "    var response = await call('GET', FIXTURE + '/__hits', null);",
+                      "    status('read successful timestamp upstream attempts', response, 200);",
+                      "    var snapshot = response.json().data[0];",
+                      "    nativeAttempts('timestamp stream actually used xi-api-key A', snapshot, state, 1, 0);",
+                      "    response = await call('PUT', BASE + '/api/providers/' + state.provider + '/keys/' + state.a.id,",
+                      "      { name: state.a.name, enabled: false });",
+                      "    status('make the confirmed origin unavailable', response, 200);",
+                      "    // Timestamp framing is intentionally opaque. Its successful native EOF establishes A;",
+                      "    // a later raw request must preserve that known origin without assuming shared voice state.",
+                      "    var replay = await call('POST', BASE + '/elevenlabs_passthrough/v1/text-to-speech/voice123/stream/with-timestamps',",
+                      "      { text: 'Continue', model_id: state.model },",
+                      "      { 'x-bf-session-id': state.session, 'x-model-provider': state.provider });",
+                      "    response = await call('GET', FIXTURE + '/__hits', null);",
+                      "    status('read attempts after the unavailable-origin request', response, 200);",
+                      "    snapshot = response.json().data[0];",
+                      "    pm.test('the known unavailable timestamp origin refuses before dispatch', function () {",
+                      "      pm.expect(replay.code, replay.text()).to.eql(409);",
+                      "    });",
+                      "    pm.test('the refusal identifies the unavailable session placement', function () {",
+                      "      var error = replay.json().error;",
+                      "      pm.expect(error && error.type, replay.text()).to.eql('session_affinity_unavailable');",
+                      "    });",
+                      "    pm.test('healthy credential B receives no opaque replay', function () {",
+                      "      pm.expect((snapshot.credential_hits[state.model] || {}).b || 0).to.eql(0);",
+                      "    });",
+                      "    nativeAttempts('known timestamp origin is retained without another upstream request', snapshot, state, 1, 0);",
+                      "  } catch (error) {",
+                      "    pm.test('timestamp origin sequence completed', function () { pm.expect.fail(String(error)); });",
+                      "  } finally {",
+                      "    await cleanup(state);",
+                      "  }",
+                      "})();"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
         }
       ]
     }
