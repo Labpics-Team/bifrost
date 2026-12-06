@@ -202,9 +202,9 @@ func TestStreamPassthrough_StampsChunkIndexes(t *testing.T) {
 }
 
 // Passthrough reads are transport chunks, not SSE events. Every possible cut in
-// the useful event must report output on the chunk completing that event, with
+// the useful event must report output on each chunk completing an event, with
 // exactly the original wire bytes and no signal on the final bookkeeping chunk.
-func TestStreamPassthrough_FirstOutputAcrossReadBoundaries(t *testing.T) {
+func TestStreamPassthrough_OutputAcrossReadBoundaries(t *testing.T) {
 	preamble := ": keepalive\r\n\r\nevent: response.created\r\ndata: {\"type\":\"response.created\"}\r\n\r\n"
 	output := "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"hello\"}\r\n\r\n"
 	tail := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"again\"}\n\n" + responsesStreamBody
@@ -227,15 +227,15 @@ func TestStreamPassthrough_FirstOutputAcrossReadBoundaries(t *testing.T) {
 			var wire strings.Builder
 			for i, response := range responses {
 				wire.Write(response.Body)
-				if response.FirstOutput != (i == 2) {
-					t.Fatalf("chunk %d FirstOutput=%v, want true only on chunk 2", i, response.FirstOutput)
+				if response.HasOutput != (i == 2 || i == 3) {
+					t.Fatalf("chunk %d HasOutput=%v, want true on chunks 2 and 3", i, response.HasOutput)
 				}
 			}
 			if wire.String() != preamble+output+tail {
 				t.Fatal("passthrough changed the upstream bytes")
 			}
-			if len(observed) != 2 || GetJSONField(observed[1], "delta").Str != "hello" {
-				t.Fatalf("output predicate saw %q, want complete metadata and first output events only", observed)
+			if len(observed) != 3 || GetJSONField(observed[1], "delta").Str != "hello" || GetJSONField(observed[2], "delta").Str != "again" {
+				t.Fatalf("output predicate saw %q, want complete metadata and one useful event per output chunk", observed)
 			}
 			final := responses[len(responses)-1]
 			if final.Body != nil || final.ExtraFields.Latency < time.Minute.Milliseconds() {
@@ -245,7 +245,7 @@ func TestStreamPassthrough_FirstOutputAcrossReadBoundaries(t *testing.T) {
 	}
 }
 
-func TestStreamPassthrough_FirstOutputRequiresKnownPayload(t *testing.T) {
+func TestStreamPassthrough_OutputRequiresKnownPayload(t *testing.T) {
 	for _, tc := range []struct {
 		name, body  string
 		status      int
@@ -278,15 +278,15 @@ func TestStreamPassthrough_FirstOutputRequiresKnownPayload(t *testing.T) {
 				if got, want := response.OutputTracked, tc.hasOutput != nil; got != want {
 					t.Fatalf("output tracking=%v, want %v on raw and final responses", got, want)
 				}
-				if response.FirstOutput {
-					if found || response.Body == nil {
-						t.Fatal("first output was repeated or attached to the final response")
+				if response.HasOutput {
+					if response.Body == nil {
+						t.Fatal("output was attached to the final response")
 					}
 					found = true
 				}
 			}
 			if found != tc.want {
-				t.Fatalf("first output=%v, want %v", found, tc.want)
+				t.Fatalf("output=%v, want %v", found, tc.want)
 			}
 			if wire.String() != tc.body {
 				t.Fatal("passthrough changed the upstream bytes")
@@ -295,7 +295,7 @@ func TestStreamPassthrough_FirstOutputRequiresKnownPayload(t *testing.T) {
 	}
 }
 
-func TestStreamPassthrough_FirstOutputUsesExistingUndelimitedFrames(t *testing.T) {
+func TestStreamPassthrough_OutputUsesExistingUndelimitedFrames(t *testing.T) {
 	body := `[{"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}]`
 	responses := collectPassthroughOutput(t, []string{body[:25], body[25:]}, PassthroughStreamParams{
 		StatusCode: 200, StartTime: time.Now(), UseTerminalDetector: true,
@@ -303,7 +303,7 @@ func TestStreamPassthrough_FirstOutputUsesExistingUndelimitedFrames(t *testing.T
 			return GetJSONField(event, "candidates.0.content.parts.0.text").Str != ""
 		},
 	})
-	if len(responses) != 3 || responses[0].FirstOutput || !responses[1].FirstOutput || responses[2].FirstOutput {
+	if len(responses) != 3 || responses[0].HasOutput || !responses[1].HasOutput || responses[2].HasOutput {
 		t.Fatalf("output was not attached to the completed native JSON frame: %+v", responses)
 	}
 	if string(responses[0].Body)+string(responses[1].Body) != body {

@@ -55,7 +55,7 @@ func TestAdaptiveOutputUsesPassthroughProducerSignal(t *testing.T) {
 		want     bool
 	}{
 		{"unknown body", schemas.BifrostPassthroughResponse{Body: []byte("data: hello\n\n")}, false},
-		{"split frame completes", schemas.BifrostPassthroughResponse{Body: []byte("lo\"}\n\n"), FirstOutput: true}, true},
+		{"split frame completes", schemas.BifrostPassthroughResponse{Body: []byte("lo\"}\n\n"), HasOutput: true}, true},
 		{"final total latency", schemas.BifrostPassthroughResponse{ExtraFields: schemas.BifrostResponseExtraFields{Latency: 90000}}, false},
 		{"unary body", schemas.BifrostPassthroughResponse{Body: []byte(`{"output":"hello"}`)}, false},
 	} {
@@ -372,5 +372,40 @@ func TestAdaptiveOutputAnthropicSignatureMatchesNative(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAdaptivePassthroughRepeatedOutputKeepsFirstLatency(t *testing.T) {
+	c, now := testController()
+	ctx := testContext()
+	a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", KeyID: "a", RequestType: schemas.PassthroughStreamRequest})
+	outputs := 0
+	runner := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if response != nil && response.PassthroughResponse != nil && len(response.PassthroughResponse.Body) > 0 {
+			*now = now.Add(time.Second)
+			if response.HasStreamOutput() {
+				outputs++
+			}
+		}
+		a.Observe(response, err)
+		return response, err
+	}
+	body := io.MultiReader(
+		strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"),
+		strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"again\"}\n\n"),
+		strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"),
+	)
+	ch := providerUtils.StreamPassthroughHTTP(ctx, runner, nil, io.NopCloser(body), providerUtils.PassthroughStreamParams{
+		StatusCode: 200, StartTime: time.Now(), HasOutput: openai.HasOpenAIPassthroughOutput,
+		ParseError: openai.ParseOpenAIPassthroughError, EndsStream: openai.EndsOpenAIPassthroughStream,
+	})
+	for range ch {
+	}
+	a.End()
+	if outputs != 2 {
+		t.Fatalf("useful chunks=%d, want both provider outputs", outputs)
+	}
+	if status := c.Status()[0]; status.LatencySamples != 1 || status.LatencyMS != 1000 || status.Samples != 1 || status.ErrorRate != 0 {
+		t.Fatalf("later output changed first-output latency or completed samples: %+v", status)
 	}
 }

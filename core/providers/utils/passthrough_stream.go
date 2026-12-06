@@ -125,7 +125,7 @@ func streamPassthrough(
 		var pending bytes.Buffer
 		var usage *schemas.BifrostPassthroughUsage
 		var providerError *schemas.BifrostError
-		outputObserved := false
+		chunkHasOutput := false
 		// Each forwarded chunk is stamped like a typed stream chunk: accumulators fed by several
 		// plugins de-duplicate on ChunkIndex, and telemetry reads per-chunk latency.
 		chunkIndex := 0
@@ -134,8 +134,8 @@ func streamPassthrough(
 		success := params.StatusCode >= 200 && params.StatusCode < 300
 
 		observeOutput := func(payload []byte) {
-			if success && providerError == nil && !outputObserved && params.HasOutput != nil && params.HasOutput(payload) {
-				outputObserved = true
+			if success && providerError == nil && !chunkHasOutput && params.HasOutput != nil && params.HasOutput(payload) {
+				chunkHasOutput = true
 			}
 		}
 
@@ -260,7 +260,7 @@ func streamPassthrough(
 				extraFields.Latency = time.Since(lastChunkTime).Milliseconds()
 				lastChunkTime = time.Now()
 				chunkIndex++
-				hadOutput := outputObserved
+				chunkHasOutput = false
 				terminal := false
 				if params.SkipFraming {
 					observeOutput(chunk)
@@ -277,7 +277,7 @@ func streamPassthrough(
 						Headers:       params.Headers,
 						Body:          chunk,
 						ExtraFields:   extraFields,
-						FirstOutput:   outputObserved && !hadOutput,
+						HasOutput:     chunkHasOutput,
 						OutputTracked: params.HasOutput != nil,
 						ProviderError: providerError,
 					},

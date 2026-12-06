@@ -3,13 +3,13 @@ package schemas
 // HasStreamOutput reports useful provider output in a stream response. Lifecycle
 // metadata, usage and unknown events do not prove output, even when they commit
 // a stream for retry safety. Passthrough producers supply their protocol-aware
-// FirstOutput marker; raw transport chunks are not parsed here.
+// HasOutput marker; raw transport chunks are not parsed here.
 func (result *BifrostResponse) HasStreamOutput() bool {
 	if result == nil {
 		return false
 	}
 	if r := result.PassthroughResponse; r != nil {
-		return r.FirstOutput
+		return r.HasOutput
 	}
 	if r := result.ResponsesStreamResponse; r != nil {
 		if streamOutputHasText(r.Delta) || streamOutputHasText(r.Text) || streamOutputHasText(r.Refusal) || streamOutputHasText(r.Arguments) ||
