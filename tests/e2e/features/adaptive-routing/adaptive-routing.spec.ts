@@ -219,7 +219,7 @@ test('dashboard groups live keys and opens an overlapping incident on the select
   await overview.getByTestId('adaptive-routing-group').filter({ hasText: 'small' }).click()
   const firstStream = overview.getByTestId('adaptive-routing-key').filter({ hasText: 'No API key' })
   await expect(firstStream).toContainText('132 ms')
-  await expect(firstStream.locator('div').filter({ has: page.locator('dt', { hasText: 'Samples', exact: true }) }).last()).toContainText('0')
+  await expect(firstStream.locator('div').filter({ has: page.locator('dt', { hasText: 'Samples', exact: true }) }).last().locator('dd')).toHaveText('0')
 
   const timeline = page.getByTestId('adaptive-routing-history')
   const span = timeline.getByTestId('adaptive-routing-incident-span')

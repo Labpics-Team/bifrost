@@ -51,7 +51,7 @@
 		"configured": "Configuré",
 		"unconfigured": "Non configuré",
 		"unconfiguredHelp": "Enregistrez les paramètres pour activer un profil de routage adaptatif. D'ici là, Bifrost conserve sa sélection native des fournisseurs et clés.",
-		"healthHelp": "L’état est mesuré à partir du trafic de ce nœud. Le score de clé de 0 à 100 combine erreurs, variations de latence pour des requêtes comparables, charge et récupération. Chaque requête compare aussi les clés admissibles pour son type de travail.",
+		"healthHelp": "L’état est mesuré à partir du trafic de ce nœud. Le score de clé de 0 à 100 combine erreurs, variations de latence pour des requêtes comparables, charge et récupération. Lorsque la sélection adaptative des clés est activée, le choix automatique compare les clés admissibles pour le type de requête ; sinon, il utilise les poids configurés.",
 		"routeHealth": "État actuel des routes",
 		"historyTitle": "Historique des incidents",
 		"historyRange": "Période",

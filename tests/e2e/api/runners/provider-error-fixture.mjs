@@ -106,11 +106,35 @@ const responsesFor = (body, count) => {
 	};
 };
 
-// Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.
+// Count the resolved model and actual credential independently: preserving a model alias does
+// not prove that the gateway kept the key. Only fixed synthetic labels are exposed, never
+// arbitrary credential values supplied by a caller.
 const hits = Object.create(null);
+const credentialHits = Object.create(null);
+const credentialLabels = new Map([
+	["test-key", "default"],
+	["placement-key-a", "a"],
+	["placement-key-b", "b"],
+	["placement-key-f", "fallback"],
+	["placement-key-a-invalid", "invalid-a"],
+]);
+const acceptedCredentials = new Set(["none", "default", "a", "b", "fallback"]);
+const credentialLabel = (req, url) => {
+	const auth = req.headers.authorization;
+	const value = auth !== undefined
+		? auth.startsWith("Bearer ") ? auth.slice(7) : ""
+		: req.headers["x-goog-api-key"] ?? url.searchParams.get("key");
+	return value == null ? "none" : credentialLabels.get(value) ?? "unknown";
+};
+const countAttempt = (model, label) => {
+	hits[model] = (hits[model] || 0) + 1;
+	const counts = credentialHits[model] ??= Object.create(null);
+	counts[label] = (counts[label] || 0) + 1;
+};
 
 const server = http.createServer((req, res) => {
-	const path = new URL(req.url, "http://localhost").pathname;
+	const url = new URL(req.url, "http://localhost");
+	const path = url.pathname;
 	const send = (status, headers, body) => {
 		res.writeHead(status, { "Content-Type": "application/json", ...headers });
 		res.end(body);
@@ -127,10 +151,11 @@ const server = http.createServer((req, res) => {
 	}
 	if (req.method === "POST" && path === "/__reset") {
 		for (const k of Object.keys(hits)) delete hits[k];
+		for (const k of Object.keys(credentialHits)) delete credentialHits[k];
 		return send(200, {}, JSON.stringify({ data: [{ reset: true }] }));
 	}
 	if (req.method === "GET" && path === "/__hits") {
-		return send(200, {}, JSON.stringify({ data: [{ hits: { ...hits } }] }));
+		return send(200, {}, JSON.stringify({ data: [{ hits: { ...hits }, credential_hits: credentialHits }] }));
 	}
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
@@ -145,7 +170,7 @@ const server = http.createServer((req, res) => {
 				return m ? m[1] : "";
 			};
 			const model = field("model");
-			hits[model] = (hits[model] || 0) + 1;
+			countAttempt(model, credentialLabel(req, url));
 			if (req.headers.authorization !== "Bearer test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
 			}
@@ -206,7 +231,14 @@ const server = http.createServer((req, res) => {
 		// A model that is not a string names no behaviour, so it is answered as an unknown model rather
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = nativeGemini ? decodeURIComponent(nativeGemini[1]) : typeof parsed.model === "string" ? parsed.model : "";
-		hits[model] = (hits[model] || 0) + 1;
+		const credential = credentialLabel(req, url);
+		countAttempt(model, credential);
+		if (!acceptedCredentials.has(credential)) {
+			const body = nativeGemini
+				? JSON.stringify({ error: { code: 401, message: "Incorrect API key provided", status: "UNAUTHENTICATED" } })
+				: errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key");
+			return send(401, {}, body);
+		}
 		if (nativeGemini) {
 			// Only fixed synthetic evidence leaves the native IMAGE fixture, never request bodies.
 			// The native gateway must retain the signed image and requested modalities even when
@@ -239,12 +271,6 @@ const server = http.createServer((req, res) => {
 				return res.end("data: " + body + "\n\n");
 			}
 			return send(200, {}, body);
-		}
-		// test-key is the only credential the fixture accepts. A request bearing any other key is refused
-		// with 401 before its model is looked at, which is how a provider refuses a caller's direct key.
-		const auth = req.headers.authorization;
-		if (auth !== undefined && auth !== "Bearer test-key") {
-			return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
 		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].

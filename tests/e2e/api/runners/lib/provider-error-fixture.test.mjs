@@ -27,11 +27,11 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
-  const post = async (body, path = "/v1/chat/completions") => {
+  const post = async (body, path = "/v1/chat/completions", headers = {}) => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
       });
     } catch (err) {
@@ -111,4 +111,42 @@ test("native Gemini IMAGE healthy sibling has a real local success response", as
   }, "/v1beta/models/upstream-ok~native-image-healthy:generateContent");
   assert.equal(response.status, 200);
   assert.equal((await response.json()).candidates[0].content.parts[0].inlineData.data, "aW1hZ2U=");
+});
+
+test("placement counters distinguish credentials independently of the resolved model", async (t) => {
+  const post = await startFixture(t);
+  const model = "upstream-ok~credential-pair";
+  const request = { model, messages: [{ role: "user", content: "hi" }] };
+  const a = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-a" });
+  assert.equal(a.status, 200);
+  const b = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-b" });
+  assert.equal(b.status, 200);
+  const refused = await post(request, "/v1/chat/completions", { Authorization: "Bearer placement-key-a-invalid" });
+  assert.equal(refused.status, 401);
+  const countsURL = a.url.replace(/\/v1\/chat\/completions$/, "/__hits");
+  const snapshot = (await (await fetch(countsURL)).json()).data[0];
+  assert.equal(snapshot.hits[model], 3);
+  assert.ok(snapshot.credential_hits, "fixture exposes per-credential attempt counters");
+  assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1, "invalid-a": 1 });
+  assert.equal(JSON.stringify(snapshot).includes("placement-key"), false, "counters expose fixed labels, not credential values");
+  await fetch(countsURL.replace("/__hits", "/__reset"), { method: "POST" });
+  const reset = (await (await fetch(countsURL)).json()).data[0];
+  assert.deepEqual(reset.hits, {});
+  assert.deepEqual(reset.credential_hits, {});
+});
+
+test("native Gemini placement counters read both supported API key carriers", async (t) => {
+  const post = await startFixture(t);
+  const model = "upstream-ok~native-credential-pair";
+  const body = { contents: [{ role: "user", parts: [{ text: "Draw" }] }] };
+  const path = "/v1beta/models/" + model + ":generateContent";
+  const a = await post(body, path, { "x-goog-api-key": "placement-key-a" });
+  assert.equal(a.status, 200);
+  const b = await post(body, path + "?key=placement-key-b");
+  assert.equal(b.status, 200);
+  const countsURL = a.url.replace(/\/v1beta\/models\/.*/, "/__hits");
+  const snapshot = (await (await fetch(countsURL)).json()).data[0];
+  assert.equal(snapshot.hits[model], 2);
+  assert.ok(snapshot.credential_hits, "fixture exposes per-credential attempt counters");
+  assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1 });
 });
