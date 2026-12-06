@@ -2,11 +2,46 @@
 // `node provider-error-fixture.test.mjs`.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "..", "provider-error-fixture.mjs");
+
+// Exercise the assertion that Newman actually runs; a second validator could share its blind spot.
+const harness = JSON.parse(readFileSync(new URL("../../collections/provider-harness.json", import.meta.url), "utf8"));
+function findModelOnlyCase(folder) {
+  for (const item of folder.item || []) {
+    if (item.name.startsWith("428.18 ")) return item;
+    const found = findModelOnlyCase(item);
+    if (found) return found;
+  }
+}
+const modelOnlyScript = findModelOnlyCase(harness).event.find((event) => event.listen === "test").script.exec.join("\n");
+const streamHelperStart = modelOnlyScript.indexOf("function completedStream(");
+const streamHelperEnd = modelOnlyScript.indexOf("\nvar state =", streamHelperStart);
+assert.ok(streamHelperStart >= 0 && streamHelperEnd > streamHelperStart, "find the actual collection stream validator");
+const completedStream = runInNewContext("(" + modelOnlyScript.slice(streamHelperStart, streamHelperEnd) + ")", {
+  status: (label, response, wanted) => assert.equal(response.code, wanted, label),
+  equal: (label, actual, wanted) => assert.equal(actual, wanted, label),
+  pm: {
+    test: (_label, check) => check(),
+    expect: (value) => ({ to: {
+      eql: (wanted) => assert.deepEqual(value, wanted),
+      include: (wanted) => assert.ok(value.includes(wanted)),
+    } }),
+  },
+});
+function assertCompleteStream(events) {
+  completedStream("native Responses fixture", {
+    code: 200,
+    headers: new Headers({ "content-type": "text/event-stream" }),
+    text: () => events.map((event, sequence_number) =>
+      "event: " + event.type + "\ndata: " + JSON.stringify({ ...event, sequence_number }) + "\n\n").join(""),
+  });
+}
 
 // startFixture boots the fixture on a random port and resolves once it listens. The returned post
 // sends one chat completion and, when the fixture does not answer, fails with what it printed on its
@@ -221,16 +256,7 @@ test("model-only continuation fixture preserves previous_response_id and complet
   assert.ok(events.some((event) => event.type === "response.output_text.delta" && event.delta === "hello"));
   assert.equal(events.at(-1).type, "response.completed");
   assert.equal(events.at(-1).response.status, "completed");
-  const announcedText = events.filter((event) => event.type === "response.output_item.added" && event.item.type === "message")
-    .flatMap((event) => event.item.content).filter((part) => part.type === "output_text")
-    .map((part) => part.text).join("");
-  const streamedText = announcedText + events.filter((event) => event.type === "response.output_text.delta")
-    .map((event) => event.delta).join("");
-  const completedText = events.at(-1).response.output.filter((item) => item.type === "message")
-    .flatMap((item) => item.content).filter((part) => part.type === "output_text")
-    .map((part) => part.text).join("");
-  assert.equal(streamedText, "hello", "announced message text plus deltas reconstructs one complete result");
-  assert.equal(streamedText, completedText, "stream reconstruction matches its terminal response");
+  assertCompleteStream(events);
   const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] }];
   const normalized = await post({ ...continuation, input }, "/v1/responses", headers);
   assert.equal(normalized.status, 200);
@@ -246,4 +272,93 @@ test("model-only continuation fixture preserves previous_response_id and complet
   const counts = (await (await fetch(new URL("/__hits", first.url))).json()).data[0];
   assert.deepEqual(counts.credential_hits[model], { a: 7, b: 1 });
   assert.equal(counts.hits[model + ":previous-response-intact"], 4);
+});
+
+
+test("model-only harness rejects undeclared, mismatched and closed Responses parts", async (t) => {
+  const post = await startFixture(t);
+  const response = await post({
+    model: "upstream-model-only~protocol-controls", input: "Continue",
+    previous_response_id: "resp_fixture_1", stream: true,
+  }, "/v1/responses", { Authorization: "Bearer placement-key-a" });
+  assert.equal(response.status, 200);
+  const events = (await response.text()).trim().split(/\n\n/).map((frame) =>
+    JSON.parse(frame.split("\n").find((line) => line.startsWith("data: ")).slice(6)));
+  const find = (list, type) => list.find((event) => event.type === type);
+  const message = (event) => event.type.startsWith("response.output_item.") && event.item.type === "message";
+  assertCompleteStream(events);
+
+  await t.test("valid text can arrive in more than one delta", () => {
+    const split = structuredClone(events);
+    const at = split.findIndex((event) => event.type === "response.output_text.delta");
+    split.splice(at, 1, { ...split[at], delta: "he" }, { ...split[at], delta: "llo" });
+    assertCompleteStream(split);
+  });
+
+  const corruptions = [
+    ["missing message announcement", (list) => list.splice(list.findIndex((event) => message(event) && event.type.endsWith(".added")), 1)],
+    ["missing content-part announcement", (list) => list.splice(list.findIndex((event) => event.type === "response.content_part.added"), 1)],
+    ["duplicate content-part announcement", (list) => {
+      const at = list.findIndex((event) => event.type === "response.content_part.added");
+      list.splice(at, 0, structuredClone(list[at]));
+    }],
+    ["item closes with a different ID", (list) => { list.find((event) => message(event) && event.type.endsWith(".done")).item.id = "unannounced"; }],
+    ["item closes at a different index", (list) => { list.find((event) => message(event) && event.type.endsWith(".done")).output_index = 99; }],
+    ["completed response changes the message ID", (list) => { find(list, "response.completed").response.output.find((item) => item.type === "message").id = "unannounced"; }],
+    ["content-part close changes the reconstructed text", (list) => { find(list, "response.content_part.done").part.text = "different"; }],
+  ];
+  for (const type of ["response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done"]) {
+    for (const [field, value] of [["item_id", "unannounced"], ["output_index", 99], ["content_index", 99]]) {
+      // content_part.added legitimately introduces its index; a non-contiguous declaration is invalid.
+      corruptions.push([type + " has the wrong " + field, (list) => { find(list, type)[field] = value; }]);
+    }
+  }
+  for (const close of ["response.output_text.done", "response.content_part.done", "response.output_item.done"]) {
+    const closesMessage = (event) => event.type === close && (close !== "response.output_item.done" || message(event));
+    corruptions.push(["delta after " + close, (list) => {
+      // Keep the entire valid prefix; an empty late delta only violates the close boundary.
+      const delta = { ...find(list, "response.output_text.delta"), delta: "" };
+      list.splice(list.findIndex(closesMessage) + 1, 0, delta);
+    }, {
+      "response.output_text.done": /no delta after output text close/,
+      "response.content_part.done": /no event after content part close/,
+      "response.output_item.done": /no event after output item close/,
+    }[close]]);
+    corruptions.push(["duplicate " + close, (list) => {
+      const at = list.findIndex(closesMessage);
+      list.splice(at, 0, structuredClone(list[at]));
+    }]);
+    corruptions.push(["missing " + close, (list) => list.splice(list.findIndex(closesMessage), 1)]);
+  }
+  corruptions.push(["new content part after item close", (list) => {
+    const added = structuredClone(find(list, "response.content_part.added"));
+    added.content_index = 1;
+    const at = list.findIndex((event) => message(event) && event.type.endsWith(".done"));
+    list.splice(at + 1, 0, added);
+  }]);
+  corruptions.push(["event after response completion", (list) => list.push({ type: "response.in_progress" })]);
+  for (const [label, corrupt, expected] of corruptions) {
+    await t.test(label, () => {
+      const broken = structuredClone(events);
+      corrupt(broken);
+      assert.throws(() => assertCompleteStream(broken), expected || { name: "AssertionError" }, label);
+    });
+  }
+});
+
+test("model-only portable control succeeds only on C while A and B keep serving stateful input", async (t) => {
+  const post = await startFixture(t);
+  const model = "upstream-model-only~portable-control";
+  const forms = ["Portable control", [{ type: "message", role: "user", content: [{ type: "input_text", text: "Portable control" }] }]];
+  for (const credential of ["a", "b", "c"]) {
+    const headers = { Authorization: "Bearer placement-key-" + credential };
+    for (const input of forms) {
+      const response = await post({ model, input }, "/v1/responses", headers);
+      assert.equal(response.status, credential === "c" ? 200 : 503, "portable control on " + credential);
+    }
+    const response = await post({
+      model, input: "Continue", previous_response_id: "resp_fixture_1",
+    }, "/v1/responses", headers);
+    assert.equal(response.status, 200, "a real stateful alternative still serves on " + credential);
+  }
 });

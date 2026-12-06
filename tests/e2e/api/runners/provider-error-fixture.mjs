@@ -317,10 +317,16 @@ const server = http.createServer((req, res) => {
 		if (path === "/v1/responses") {
 
 			// This continuation fixture must fail if the gateway strips the stored response ID.
-			const continuation = parsed.input === "Continue" || Array.isArray(parsed.input) && parsed.input.some((item) =>
-				item?.role === "user" && (item.content === "Continue" ||
-					Array.isArray(item.content) && item.content.some((part) => part?.type === "input_text" && part.text === "Continue")));
-			if (name === "upstream-model-only" && continuation) {
+			const hasInput = (text) => parsed.input === text || Array.isArray(parsed.input) && parsed.input.some((item) =>
+				item?.role === "user" && (item.content === text ||
+					Array.isArray(item.content) && item.content.some((part) => part?.type === "input_text" && part.text === text)));
+			// A portable control always finishes on C, even if adaptive routing first rechecks A/B.
+			// Stateful input still succeeds on every real alternative, exposing accidental dispatch.
+			if (name === "upstream-model-only" && hasInput("Portable control") && credential !== "c") {
+				const refused = behaviours["upstream-503"]();
+				return send(refused.status, refused.headers, refused.body);
+			}
+			if (name === "upstream-model-only" && hasInput("Continue")) {
 				if (parsed.previous_response_id !== "resp_fixture_1") {
 					return send(400, {}, errorBody("previous_response_id was not preserved", "invalid_request_error", "missing_previous_response"));
 				}
@@ -370,8 +376,6 @@ const server = http.createServer((req, res) => {
 				}
 				return send(r.status, r.headers, r.body);
 			};
-			// A is a slower, still healthy origin; C can demonstrate a real competing provider preference.
-			if (name === "upstream-model-only" && credential === "a") return setTimeout(answer, 100);
 			return answer();
 		}
 		const behaviour = name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
