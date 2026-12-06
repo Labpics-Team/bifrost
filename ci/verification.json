@@ -14,7 +14,8 @@
       "TestToOpenAIResponsesRequest_StripsGeminiResidueFromResponsesInput",
       "TestCustomOpenAIProviderRerankUsesGenericEndpoint",
       "TestCustomOpenAIRerankPreservesUpstreamDocument",
-      "TestCustomOpenAIRerankHonorsAllowedRequests"
+      "TestCustomOpenAIRerankHonorsAllowedRequests",
+      "TestHasOpenAIPassthroughOutput"
     ],
     "github.com/maximhq/bifrost/framework/vectorstore": [
       "TestCacheRetentionQdrantRejectsUnsafeFilters",
@@ -164,7 +165,44 @@
       "TestRequestRequiresAffinityNativePlacement",
       "TestRequestRequiresAffinityMediaParams",
       "TestRequestRequiresAffinityReplayMetadata",
-      "TestRequestRequiresAffinityVoice"
+      "TestRequestRequiresAffinityVoice",
+      "TestClearCtxForFallback_ClearsPreviousFallbackPin",
+      "TestClearCtxForFallback_DropsCallerSuppliedKey",
+      "TestObserveSessionOutcomeReportsServedRouteAndKey",
+      "TestRequestRequiresAffinityBytePlusResources",
+      "TestRequestRequiresAffinityDecisionParts",
+      "TestRequestRequiresAffinityGoogleMaps",
+      "TestRequestRequiresAffinityLatch",
+      "TestRequestRequiresAffinityMessageThread",
+      "TestRequestRequiresAffinityVideoResources",
+      "TestScenarioCancelKeepsTheBindingATimeoutMovesIt",
+      "TestSessionAffinityBindsOnOutcomeThenReuses",
+      "TestSessionAffinityConcurrentFailureKeepsSuccessfulPlacement",
+      "TestSessionAffinityConcurrentFirstRequestsConverge",
+      "TestSessionAffinityDeferredPlacementDoesNotReachInternalRequest",
+      "TestSessionAffinityFailureKeepsKnownPlacement",
+      "TestSessionAffinityObserveRoute",
+      "TestSessionAffinityReadFailureRefusesBeforeDispatch",
+      "TestSessionAffinityReadFailures",
+      "TestSessionAffinityResolveRoute",
+      "TestSessionKeyRejectedOutrightMovesToItsSibling",
+      "TestSessionMessageThreadKeepsItsCredential",
+      "TestSessionStatefulPreLLMHookKeepsLastUsableStream",
+      "TestSessionStatefulPreLLMHookKeepsUnavailableRoute",
+      "TestSessionStatefulPreLLMHookStopsFallbacks",
+      "TestSessionOriginLateParticipationCannotReusePreviousAttempt",
+      "TestSessionOriginLookupSnapshotsExistingGeneration",
+      "TestSessionOriginLookupUsesActualCredential",
+      "TestSessionOriginNativeOutputSurvivesLaterFailure",
+      "TestSessionOriginPluginSuccessDoesNotBind",
+      "TestSessionOriginPostHookOutcomeDoesNotInventOrigin",
+      "TestSessionOriginRawSkippedOutputStillBinds",
+      "TestSessionOriginRecognizedPreambleEOFDoesNotBind",
+      "TestSessionOriginRelayCommitsOnlyMatchingHandoff",
+      "TestSessionOriginRequiresSuccessfulNativeUnary",
+      "TestSessionOriginSkippedAndBufferedNativeOutput",
+      "TestSessionOriginSnapshotKeepsIdentityAndGeneration",
+      "TestSessionOriginStreamPreambleIsNotSuccess"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -174,7 +212,16 @@
       "TestRetryAfterHint",
       "TestHandleProviderAPIError_RetryAfter",
       "TestApplyRetryAfter_KeepsParserHint",
-      "TestRetryAfterSerialization"
+      "TestRetryAfterSerialization",
+      "TestIsStoredResourceURI",
+      "TestStreamPassthrough_ClientHangupSkipsFinalize",
+      "TestStreamPassthrough_EndsStreamAbandonsParkedUpstream",
+      "TestStreamPassthrough_EndsStreamFinalizesBeforeClientHangup",
+      "TestStreamPassthrough_FinalizeCompletesFinalResponse",
+      "TestStreamPassthrough_OutputAcrossReadBoundaries",
+      "TestStreamPassthrough_OutputRequiresKnownPayload",
+      "TestStreamPassthrough_OutputUsesExistingUndelimitedFrames",
+      "TestStreamPassthrough_StampsChunkIndexes"
     ],
     "github.com/maximhq/bifrost/core/schemas": [
       "TestScopedCancelPropagatesToStandardChild",
@@ -186,7 +233,8 @@
       "TestListModelsPaginationLargePage",
       "TestFasthttpContextCancellationReachesChildrenSynchronously",
       "TestFasthttpContextChildDeadlineStaysIndependent",
-      "TestGatewayAutoExecutionOwnershipIsNotWireData"
+      "TestGatewayAutoExecutionOwnershipIsNotWireData",
+      "TestRequestAffinityRequirementScope"
     ],
     "github.com/maximhq/bifrost/plugins/governance": [
       "TestRateLimitFeedbackWindows",
@@ -222,7 +270,8 @@
       "TestToAnthropicChatCompletionError",
       "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage",
       "TestAnthropicRequestAffinity",
-      "TestAnthropicTextRequestAffinity"
+      "TestAnthropicTextRequestAffinity",
+      "TestHasAnthropicPassthroughOutput"
     ],
     "github.com/maximhq/bifrost/framework/configstore": [
       "TestOIDCConfig",
@@ -349,7 +398,26 @@
       "TestAdaptiveWorkloadSeparatesReasoningModes",
       "TestAdaptiveWorkloadDistinguishesMediaAfterLongText",
       "TestAdaptiveWorkloadSeparatesOutputBudgets",
-      "TestAdaptiveWorkloadHistoryIsBounded"
+      "TestAdaptiveWorkloadHistoryIsBounded",
+      "TestAdaptiveAffinityFollowsHookState",
+      "TestAdaptiveFirstOutputLatencyTransitionReachesHistory",
+      "TestAdaptiveOutputAnthropicSignatureMatchesNative",
+      "TestAdaptiveOutputEncryptedReasoningMatchesNative",
+      "TestAdaptiveOutputRecognizesCompletedImageGeneration",
+      "TestAdaptiveOutputSharedSchemaIsNilSafe",
+      "TestAdaptiveOutputUsesPassthroughProducerSignal",
+      "TestAdaptivePassthroughCancellationHandlerKeepsKnownFailure",
+      "TestAdaptivePassthroughCoalescedOutputAndFailureRemainIndependent",
+      "TestAdaptivePassthroughControlEventsDoNotFail",
+      "TestAdaptivePassthroughErrorMetadataPreservesHTTPStatusAndRetryHint",
+      "TestAdaptivePassthroughFailuresDoNotRecoverKey",
+      "TestAdaptivePassthroughKnownFailureSurvivesClientCancellation",
+      "TestAdaptivePassthroughNativeErrorClasses",
+      "TestAdaptivePassthroughObservedErrorIsSharedAndDoesNotMutateMetadata",
+      "TestAdaptivePassthroughRepeatedOutputKeepsFirstLatency",
+      "TestAdaptiveStreamsMeasureFirstResponseAndIgnoreCancellation",
+      "TestAdaptiveTransportTimeoutDistinguishesCallerDeadline",
+      "TestAdaptiveUsesNativeLatencyForInjectedTools"
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",
@@ -361,18 +429,23 @@
     "github.com/maximhq/bifrost/core/providers/vertex": [
       "TestVertexInteractionsResolveContinuationKeys",
       "TestVertexInteractionsContinuationKeysUseDispatch",
-      "TestUseVertexInteractions"
+      "TestUseVertexInteractions",
+      "TestVertexInteractionsContinuationKeys",
+      "TestVertexInteractionsContinuationKeysConfirmCredential"
     ],
     "github.com/maximhq/bifrost/framework/kvstore": [
       "TestStoreVersionedUpdatesFenceReplacedAndRemoteValues",
       "TestStoreVersionedConcurrentWritersHaveOneWinner",
-      "TestStoreVersionedUpdateCannotResurrectExpiredGeneration"
+      "TestStoreVersionedUpdateCannotResurrectExpiredGeneration",
+      "TestStoreTTLExpiration"
     ],
     "github.com/maximhq/bifrost/core/providers/gemini": [
       "TestGenAINativeHistoryPreservesPlacementState",
       "TestGenAINativeToolHistoryIsNotTrailingReasoning",
       "TestGenAINativeThoughtImageKeepsPayload",
-      "TestNativeRequestAffinity"
+      "TestNativeRequestAffinity",
+      "TestGenAINativeHistoryKeepsSignatureOnItsPart",
+      "TestHasGeminiPassthroughOutput"
     ],
     "github.com/maximhq/bifrost/core/providers/bedrock": [
       "TestBedrockConverseRequestAffinity"
