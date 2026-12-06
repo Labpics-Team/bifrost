@@ -92,7 +92,8 @@
       "TestAdaptiveIncidentAPIReadsDurableLifecycle",
       "TestAdaptiveReleaseRejectsAmbiguousCondition",
       "TestMCPGateway_ListsCompleteArgumentSchema",
-      "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools"
+      "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools",
+      "TestStreamingResponseCancellationTerminal"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations": [
       "TestStreamErrorEventFramingPerRoute",
@@ -106,7 +107,8 @@
       "Test_handleStreaming_ConverterPanicIsRecovered",
       "Test_handleStreaming_TeardownPanicsAreRecovered",
       "TestPassthroughStreamTeardownPanicIsRecovered",
-      "TestNativeRequestPlacementSurvivesNormalization"
+      "TestNativeRequestPlacementSurvivesNormalization",
+      "TestIntegrationStreamingCancellationTerminal"
     ],
     "github.com/maximhq/bifrost/core": [
       "TestStreamStartupDiagnostics",
@@ -221,7 +223,9 @@
       "TestPassthroughObservationAudioProtocol",
       "TestPluginPipelineStreamingRace",
       "TestSessionOriginOwnedStreamCommitsAtCallerHandoff",
-      "TestSessionVertexNativeContinuationPlacement"
+      "TestSessionVertexNativeContinuationPlacement",
+      "TestSessionOriginCancelledReadyHandoffDoesNotBind",
+      "TestSessionOriginCancellationWaitsForNativeCleanup"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -477,6 +481,9 @@
     ],
     "github.com/maximhq/bifrost/core/providers/bedrock": [
       "TestBedrockConverseRequestAffinity"
+    ],
+    "github.com/maximhq/bifrost/plugins/compat": [
+      "TestAutomaticConversionHonorsProviderOperation"
     ]
   }
 }
