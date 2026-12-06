@@ -8053,7 +8053,8 @@ func executeRequestWithRetries[T any](
 		// request one more attempt on the same key: the turn continues with summaries
 		// only instead of failing outright.
 		//
-		// The gate is a 400 that names a reasoning token by family word, not the
+		// The gate is a 400 with the explicit encrypted-content code or a message
+		// naming a reasoning token by family word, not the
 		// provider's verdict sentence (see shouldStripReasoningAfterClientError):
 		// providers word the verdict differently and reword it without notice, and a
 		// missed phrasing handed a healable 400 to the client. stripUnverifiableReasoning

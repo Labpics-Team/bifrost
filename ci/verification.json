@@ -117,6 +117,8 @@
       "TestListAllModelsTimeoutDoesNotHidePolicy",
       "TestListAllModelsDeadlineOriginScope",
       "TestFixedKeyRetriesTheSameKeyAfterATransientFailure",
+      "TestNativeReasoningRecoveryPreservesCompaction",
+      "TestStripReasoningRetainsOpaqueCompaction",
       "TestScenarioFailureClassLadder",
       "TestStreamFallbackAfterSilentPrimaryHeaderTimeout",
       "TestStreamRetryBudgetWhenUpstreamClosesBeforeHeaders",
