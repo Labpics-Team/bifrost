@@ -3833,3 +3833,77 @@ func TestSessionStatefulPreLLMHookStopsFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionStatefulPreLLMHookKeepsUnavailableRoute(t *testing.T) {
+	for _, unavailable := range []string{"omitted route", "unreadable route", "store failure"} {
+		for _, replace := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/replacement=%v/stream=%v", unavailable, replace, stream), func(t *testing.T) {
+					u := newScenarioUpstream(t)
+					u.answer("sk-b", http.StatusTooManyRequests)
+					account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provB: {scenarioKey("b", 1)}})
+					setMaxRetries(account, provB, 0)
+					ctx := sessionCtx("late-state")
+					defer ctx.Cancel()
+					base := newMockKVStore()
+					routeKey := SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+					_ = base.SetWithTTL(routeKey, "prov-a/m", time.Minute)
+					var kv schemas.KVStore = base
+					if unavailable == "unreadable route" {
+						_ = base.SetWithTTL(routeKey, nil, time.Minute)
+					} else if unavailable == "store failure" {
+						kv = &sessionReadFailureStore{mockKVStore: base, read: func(key string) (any, uint64, error) {
+							if key == routeKey {
+								return nil, 0, errors.New("session store unavailable")
+							}
+							return base.GetWithVersion(key)
+						}}
+					}
+					router := &scenarioRouter{route: chainOf(provB)}
+					plugin := &sessionStatePreLLMPlugin{fakeRoutingPlugin: fakeRoutingPlugin{name: "add-stored-state"}, provider: provB, replace: replace}
+					client, err := Init(context.Background(), schemas.BifrostConfig{
+						Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), KVStore: kv,
+						LLMPlugins: []schemas.LLMPlugin{router, plugin},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(client.Shutdown)
+					req := &schemas.BifrostResponsesRequest{Model: "m",
+						Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+					}
+					var bifrostErr *schemas.BifrostError
+					if stream {
+						_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+					} else {
+						_, bifrostErr = client.ResponsesRequest(ctx, req)
+					}
+					requireStatus(t, bifrostErr, http.StatusConflict, schemas.SessionAffinityUnavailable)
+					requireHits(t, u, map[string]int{"sk-b": 0})
+				})
+			}
+		}
+	}
+}
+
+func TestSessionAffinityDeferredPlacementDoesNotReachInternalRequest(t *testing.T) {
+	parent := sessionCtx("parent")
+	defer parent.Cancel()
+	if setSessionAffinityUnavailable(parent, "The original route is unavailable") {
+		t.Fatal("a portable request was refused")
+	}
+	if err := sessionAffinityPlacementError(parent); err != nil {
+		t.Fatalf("portable request received a placement error: %+v", err)
+	}
+	child := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	defer child.Cancel()
+	ClearContextForInternalRequest(child)
+	child.SetValue(requestAffinityRequiredKey, true)
+	if err := sessionAffinityPlacementError(child); err != nil {
+		t.Fatalf("internal request inherited the caller's unavailable placement: %+v", err)
+	}
+	parent.SetValue(requestAffinityRequiredKey, true)
+	if err := sessionAffinityPlacementError(parent); err == nil {
+		t.Fatal("adding provider state erased the original unavailable placement")
+	}
+}

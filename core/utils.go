@@ -578,6 +578,8 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyUseRawRequestBody)
 	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyAffinity)
 	ctx.ClearValue(requestAffinityRequiredKey)
+	ctx.ClearValue(sessionAffinityErrorKey)
+	ctx.ClearValue(sessionAffinityResolvedKey)
 	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawRequest)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawResponse)

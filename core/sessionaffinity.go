@@ -312,10 +312,11 @@ func (a *sessionAffinity) remember(ctx *schemas.BifrostContext, update func(*ses
 	ctx.SetValue(sessionAffinityResolvedKey, resolution)
 }
 
-// SessionAffinity predates error returns. Its native implementation records a
-// refused stateful placement on the request; core checks it before dispatch.
+// SessionAffinity predates error returns. Remember an unavailable placement even
+// while the request is portable: a later hook can add stored provider state.
+// Core exposes that refusal only when the current request requires placement.
 func setSessionAffinityUnavailable(ctx *schemas.BifrostContext, message string) bool {
-	if required, _ := ctx.Value(requestAffinityRequiredKey).(bool); !required {
+	if ctx == nil {
 		return false
 	}
 	err := &schemas.BifrostError{
@@ -324,7 +325,8 @@ func setSessionAffinityUnavailable(ctx *schemas.BifrostContext, message string) 
 		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
 	}
 	ctx.SetValue(sessionAffinityErrorKey, err)
-	return true
+	required, _ := ctx.Value(requestAffinityRequiredKey).(bool)
+	return required
 }
 
 func logSessionAffinityPlacementError(ctx *schemas.BifrostContext, err *schemas.BifrostError) {
@@ -333,7 +335,7 @@ func logSessionAffinityPlacementError(ctx *schemas.BifrostContext, err *schemas.
 }
 
 func sessionAffinityPlacementError(ctx *schemas.BifrostContext) *schemas.BifrostError {
-	if ctx == nil {
+	if ctx == nil || ctx.Value(requestAffinityRequiredKey) != true {
 		return nil
 	}
 	err, _ := ctx.Value(sessionAffinityErrorKey).(*schemas.BifrostError)

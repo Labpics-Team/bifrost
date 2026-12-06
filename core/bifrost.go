@@ -6762,6 +6762,12 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
 	startQueueWaitSpan(ctx, tracer, msg)
 
+	// A pre-hook can make a previously portable routing decision unsafe.
+	if placementErr := sessionAffinityPlacementError(ctx); placementErr != nil {
+		logSessionAffinityPlacementError(ctx, placementErr)
+		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, placementErr)
+	}
+
 	// If the queue is closing, check whether the provider was updated (new queue
 	// available) or removed. On update, transparently re-route to the new queue
 	// so in-flight producers don't get spurious errors. On removal, error out.
@@ -7161,6 +7167,12 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
 	startQueueWaitSpan(ctx, tracer, msg)
+
+	// A pre-hook can make a previously portable routing decision unsafe.
+	if placementErr := sessionAffinityPlacementError(ctx); placementErr != nil {
+		logSessionAffinityPlacementError(ctx, placementErr)
+		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, placementErr)
+	}
 
 	// If the queue is closing, check whether the provider was updated (new queue
 	// available) or removed. On update, transparently re-route to the new queue

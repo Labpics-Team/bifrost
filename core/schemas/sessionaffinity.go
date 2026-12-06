@@ -42,11 +42,11 @@ func IsSessionAffinityActive(ctx *BifrostContext) bool {
 // SessionAffinity keeps a request that carries a session id on what served that session
 // before. Core asks it at three points and applies the answers; the policy behind them
 // belongs to the implementation. The one Bifrost ships keeps a session on the provider and
-// key that last served it, as far as the request's own outcome shows. It forgets a
-// failed binding only if the request carries no stored or signed provider state
-// and the observed generation still matches. A deployment that knows more, such
-// as the health of its providers and keys, registers its own through
-// BifrostConfig.SessionAffinity.
+// key that last served it, as far as the request's own outcome shows. An
+// unsuccessful request retains known placement; only a served replacement or
+// expiry changes it, and every update compares the observed generation. A
+// deployment that knows more, such as the health of its providers and keys,
+// registers its own through BifrostConfig.SessionAffinity.
 //
 // Core asks only for requests IsSessionAffinityActive reports as taking part: ones that carry
 // a session id and have not switched affinity off. Every method receives the request context,
