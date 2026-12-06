@@ -101,8 +101,13 @@ func TestAdaptiveStatefulRequestKeepsKnownPlacementThroughHold(t *testing.T) {
 	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: "p1", Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: &previous}}}
 	ctx := testContext()
 	ctx.SetValue(schemas.BifrostContextKeySessionID, "stored-session")
+	// Core records the incoming continuation before routing hooks run.
+	ctx.RequireRequestContinuation(previous)
 	if err := c.Route(ctx, req); err != nil {
 		t.Fatal(err)
+	}
+	if !ctx.RequestAllowsContinuationPlacement(previous) {
+		t.Fatal("routing widened the recorded continuation to unrelated provider state")
 	}
 	if provider, _, fallbacks := req.GetRequestFields(); provider != "p1" || len(fallbacks) != 0 {
 		t.Fatalf("inferred alternative moved stored state: %s %+v", provider, fallbacks)
