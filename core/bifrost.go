@@ -6146,8 +6146,8 @@ func (bifrost *Bifrost) scopeRequestContext(ctx *schemas.BifrostContext) (*schem
 }
 
 // finishRequestStream gives session observation and owned-context cleanup one
-// final handoff boundary. A native origin can bind only after its marked output
-// enters the channel returned to the caller, or after successful opaque EOF.
+// final handoff boundary. A native origin can bind only after the caller receives
+// its marked output while the request is still active, or after successful opaque EOF.
 // Ordinary caller contexts without a participating origin keep the direct path.
 func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, owned bool, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, err *schemas.BifrostError) chan *schemas.BifrostStreamChunk {
 	active := schemas.IsSessionAffinityActive(ctx)
@@ -6164,9 +6164,10 @@ func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source 
 	if !trackOrigin && !owned {
 		return source
 	}
-	// Session observation needs one bounded slot. Other owned requests retain
-	// the provider buffer so finite streams can finish before their caller reads.
-	buffer := 1
+	// An unbuffered handoff proves receipt: cancellation cannot withdraw a
+	// queued result after it has established placement. Other owned requests
+	// retain the provider buffer so finite streams can finish before any read.
+	buffer := 0
 	if !trackOrigin {
 		buffer = max(1, cap(source))
 	}
@@ -6184,20 +6185,33 @@ func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source 
 			}
 		}()
 		bind := func() {
-			if !bound {
+			// A send and cancellation can both be ready. Only a live handoff
+			// may establish placement; concurrent cancellation is conservative.
+			if !bound && ctx.Err() == nil {
 				bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
 				bound = true
 			}
 		}
 		reportCancellation := func() {
-			if !owned {
-				return
+			finalErr = newBifrostCtxDoneError(ctx, "while receiving stream")
+			if trackOrigin {
+				// Closing the public stream must not overtake native cancellation
+				// hooks and resource release. Startup wrappers also drain before
+				// closing, so this waits for the provider without a public reader.
+				for range source {
+				}
 			}
-			chunk := &schemas.BifrostStreamChunk{BifrostError: newBifrostCtxDoneError(ctx, "while receiving stream")}
+			chunk := &schemas.BifrostStreamChunk{BifrostError: finalErr}
 			select {
 			case output <- chunk:
 				return
 			default:
+			}
+			if trackOrigin {
+				// The caller may have stopped reading after cancellation. Do not
+				// retain a goroutine just to deliver an error on an unbuffered
+				// channel; a ready reader received it above, otherwise close.
+				return
 			}
 			// A stopped reader must not retain the relay. Replace one queued
 			// chunk with the error that makes this truncation explicit. Only
@@ -6228,6 +6242,10 @@ func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source 
 					} else if err := chunk.BifrostPassthroughResponse.GetProviderError(); err != nil {
 						finalErr = err
 					}
+				}
+				if ctx.Err() != nil {
+					reportCancellation()
+					return
 				}
 				select {
 				case output <- chunk:
