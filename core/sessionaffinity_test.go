@@ -1689,10 +1689,7 @@ func TestSessionAffinityFailureKeepsKnownPlacement(t *testing.T) {
 
 	// Neither cancellation nor a deadline proves that a different key can read the session.
 	t.Run("cancellation and timeout keep the known placement", func(t *testing.T) {
-		for _, tc := range []struct {
-			errType string
-			kept    bool
-		}{{schemas.RequestCancelled, true}, {schemas.RequestTimedOut, true}} {
+		for _, errType := range []string{schemas.RequestCancelled, schemas.RequestTimedOut} {
 			kv := newMockKVStore()
 			a := testAffinity(kv)
 			ctx := sessionCtx("session-1")
@@ -1701,12 +1698,12 @@ func TestSessionAffinityFailureKeepsKnownPlacement(t *testing.T) {
 			_ = kv.SetWithTTL(openaiKey, "key-b", time.Minute)
 			a.ResolveRoute(ctx, requested, chain)
 			a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
-			errType := tc.errType
 			a.Observe(ctx, requested, schemas.RouteOutcome{Err: &schemas.BifrostError{Error: &schemas.ErrorField{Type: &errType}}})
-			_, routeBound := kv.data[route]
-			_, keyBound := kv.data[openaiKey]
-			if routeBound != tc.kept || keyBound != tc.kept {
-				t.Fatalf("%s: route bound=%v key bound=%v, want both %v", tc.errType, routeBound, keyBound, tc.kept)
+			if entry, found := kv.data[route]; !found || entry.value != "openai/gpt-4o" {
+				t.Fatalf("%s changed the route binding: %+v", errType, entry)
+			}
+			if entry, found := kv.data[openaiKey]; !found || entry.value != "key-b" {
+				t.Fatalf("%s changed the key binding: %+v", errType, entry)
 			}
 		}
 	})
@@ -4398,7 +4395,7 @@ func TestSessionOriginSnapshotKeepsIdentityAndGeneration(t *testing.T) {
 }
 
 func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
-	for _, mode := range []string{"matching", "other_attempt", "startup_only", "opaque_eof", "cancel_full_buffer"} {
+	for _, mode := range []string{"matching", "matching_reused", "other_attempt", "other_reused", "startup_only", "opaque_eof", "cancel_full_buffer"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := sessionCtx("relay-" + mode)
@@ -4413,9 +4410,9 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 				client := &Bifrost{sessionAffinity: &sessionOriginForwardingPolicy{SessionAffinity: policy, observed: func(outcome schemas.RouteOutcome) { done <- outcome }}}
 				source := make(chan *schemas.BifrostStreamChunk, 2)
 				switch mode {
-				case "matching":
+				case "matching", "matching_reused":
 					source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
-				case "other_attempt":
+				case "other_attempt", "other_reused":
 					source <- &schemas.BifrostStreamChunk{StreamOrigin: newSessionOrigin(ctx, policy, served.Provider, served.Model, "key-b")}
 				case "startup_only":
 					source <- &schemas.BifrostStreamChunk{}
@@ -4442,10 +4439,18 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 						t.Fatal("cancelled relay did not finish")
 					}
 				}
-				for range stream {
+				for chunk := range stream {
+					// The SDK caller owns the chunk after receiving it. Reusing its
+					// storage must neither erase nor manufacture a confirmed origin.
+					switch mode {
+					case "matching_reused":
+						*chunk = schemas.BifrostStreamChunk{}
+					case "other_reused":
+						*chunk = schemas.BifrostStreamChunk{StreamOrigin: origin}
+					}
 				}
 				bound, found := SessionStateString(kv, origin.keyKey)
-				want := mode == "matching" || mode == "opaque_eof"
+				want := mode == "matching" || mode == "matching_reused" || mode == "opaque_eof"
 				if found != want || (want && bound != "key-a") {
 					t.Fatalf("mode %s binding=%q found=%v", mode, bound, found)
 				}

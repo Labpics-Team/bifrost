@@ -6249,9 +6249,11 @@ func (bifrost *Bifrost) finishRequestStream(ctx, callerCtx *schemas.BifrostConte
 					reportCancellation()
 					return
 				}
+				// The receiver owns the chunk after the handoff and may mutate it.
+				matchesOrigin := trackOrigin && chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin
 				select {
 				case output <- chunk:
-					if trackOrigin && chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin {
+					if matchesOrigin {
 						bind()
 					}
 				case <-ctx.Done():
