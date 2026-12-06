@@ -1025,4 +1025,14 @@ func TestRequestAffinityRequirementScope(t *testing.T) {
 	if !child.RequestRequiresAffinity() {
 		t.Fatal("new request could not establish its own requirement")
 	}
+
+	// Independence starts at reset, even before the parent has any state.
+	parent.ResetRequestAffinity()
+	earlyChild := NewBifrostContext(parent, NoDeadline)
+	defer earlyChild.Cancel()
+	earlyChild.ResetRequestAffinity()
+	parent.RequireRequestAffinity()
+	if earlyChild.RequestRequiresAffinity() {
+		t.Fatal("new logical request inherited a later parent requirement")
+	}
 }

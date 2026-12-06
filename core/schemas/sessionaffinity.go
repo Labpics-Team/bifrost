@@ -98,7 +98,7 @@ func (ctx *BifrostContext) RequireRequestAffinity() {
 // ResetRequestAffinity starts a new logical request. It also masks a requirement
 // inherited by a fresh child context without changing the parent's requirement.
 func (ctx *BifrostContext) ResetRequestAffinity() {
-	if ctx.RequestRequiresAffinity() {
+	if ctx != nil {
 		ctx.SetValue(requestAffinityContextKey{}, false)
 	}
 }
