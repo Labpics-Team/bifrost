@@ -3988,6 +3988,11 @@ func ProcessAndSendResponse(
 	}
 
 	streamResponse := BuildClientStreamChunk(ctx, processedResponse, processedError)
+	final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
+	var completion deferredStreamSpan
+	if final {
+		completion = prepareDeferredSpan(ctx, processedResponse, processedError)
+	}
 
 	// Complete the final-chunk span even if the client send fails, so a dropped connection can't strand it.
 	// Time the send: a block here is the transport/client failing to drain (downstream
@@ -3996,12 +4001,9 @@ func ProcessAndSendResponse(
 	GateSendChunk(ctx, streamResponse, responseChan)
 	schemas.AddStreamBackpressure(ctx, time.Since(sendStart))
 
-	// Check if this is the final chunk and complete deferred span with post-processed data
-	if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
-		if final, ok := isFinalChunk.(bool); ok && final {
-			markStreamTerminalHandled(ctx)
-			completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
-		}
+	if final {
+		markStreamTerminalHandled(ctx)
+		completion.finish(ctx, postHookSpanFinalizer)
 	}
 }
 
@@ -4033,15 +4035,17 @@ func ProcessAndSendBifrostError(
 	}
 
 	streamResponse := BuildClientStreamChunk(ctx, processedResponse, processedError)
+	final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool)
+	var completion deferredStreamSpan
+	if final {
+		completion = prepareDeferredSpan(ctx, processedResponse, processedError)
+	}
 
 	GateSendChunk(ctx, streamResponse, responseChan)
 
-	// Check if this is the final chunk and complete deferred span with post-processed data
-	if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
-		if final, ok := isFinalChunk.(bool); ok && final {
-			markStreamTerminalHandled(ctx)
-			completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
-		}
+	if final {
+		markStreamTerminalHandled(ctx)
+		completion.finish(ctx, postHookSpanFinalizer)
 	}
 }
 
@@ -5267,49 +5271,56 @@ func GetBudgetTokensFromReasoningEffort(
 	return budget, nil
 }
 
-// completeDeferredSpan completes the deferred LLM span for streaming requests.
-// This is called when the final chunk is processed (when StreamEndIndicator is true).
-// It retrieves the deferred span handle from TraceStore using the trace ID from context,
-// populates response attributes from accumulated chunks, and ends the span.
+// deferredStreamSpan keeps only the tracing handles and scalar outcome needed
+// after a stream payload has been handed to the delivery pipeline.
+type deferredStreamSpan struct {
+	tracer  schemas.Tracer
+	traceID string
+	handle  schemas.SpanHandle
+	failed  bool
+}
+
+// completeDeferredSpan completes a terminal path that does not transfer a payload,
+// such as a skipped final chunk or CloseStream's unfinished-span safety net.
 func completeDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError, postHookSpanFinalizer func(context.Context)) {
+	completion := prepareDeferredSpan(ctx, result, err)
+	completion.finish(ctx, postHookSpanFinalizer)
+}
+
+// prepareDeferredSpan consumes the post-hook payload while the provider still
+// owns it. Sending helpers must call this before GateSendChunk: the receiver may
+// immediately recycle the response or error, even before the send returns.
+func prepareDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) deferredStreamSpan {
 	if ctx == nil {
-		return
+		return deferredStreamSpan{}
 	}
 	// A provider-injected tool loop chains several upstream streams into one client
 	// stream. While another turn will follow, this stream's end is not the request's,
 	// so the request's single LLM span stays open for the final turn to complete.
 	if pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool); pending {
-		return
+		return deferredStreamSpan{}
 	}
 
-	// Get the trace ID from context (this IS available in the provider's goroutine)
 	traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
 	if !ok || traceID == "" {
-		return
+		return deferredStreamSpan{}
 	}
-
-	// Get the tracer from context
-	tracerVal := ctx.Value(schemas.BifrostContextKeyTracer)
-	if tracerVal == nil {
-		return
-	}
-	tracer, ok := tracerVal.(schemas.Tracer)
+	tracer, ok := ctx.Value(schemas.BifrostContextKeyTracer).(schemas.Tracer)
 	if !ok || tracer == nil {
-		return
+		return deferredStreamSpan{}
 	}
 
-	// Stamp now the stream has drained; the handler returned long ago. Before the
-	// guard below so it still runs when there is no deferred span.
-	ctx.StampUpstreamLatency()
-	ctx.StampStreamOverhead()
-
-	// Get the deferred span handle from TraceStore using trace ID
-	handle := tracer.GetDeferredSpanHandle(traceID)
-	if handle == nil {
-		return
+	completion := deferredStreamSpan{
+		tracer: tracer, traceID: traceID,
+		handle: tracer.GetDeferredSpanHandle(traceID),
+		failed: err != nil,
 	}
+	if completion.handle == nil {
+		return completion
+	}
+	handle := completion.handle
 
-	// Set total latency from the final chunk
+	// Set total latency from the final chunk before its ownership is transferred.
 	if result != nil {
 		extraFields := result.GetExtraFields()
 		if extraFields.Latency > 0 {
@@ -5317,12 +5328,8 @@ func completeDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostRe
 		}
 	}
 
-	// Get accumulated response with full data (content, tool calls, reasoning, etc.)
-	// This builds a complete BifrostResponse from all the streaming chunks
+	// Get accumulated response with full data (content, tool calls, reasoning, etc.).
 	accumulatedResp, ttftNs, chunkCount := tracer.GetAccumulatedChunks(traceID)
-
-	// Set TTFT and chunk count attributes regardless of accumulated response availability
-	// (GetAccumulatedChunks may return nil response while still providing valid metrics)
 	if ttftNs > 0 {
 		tracer.SetAttribute(handle, schemas.AttrTimeToFirstChunk, float64(ttftNs)/1e9) // spec: seconds
 	}
@@ -5331,31 +5338,40 @@ func completeDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostRe
 	}
 
 	if accumulatedResp != nil {
-		// Use accumulated response for attributes (includes full content, tool calls, etc.)
 		tracer.PopulateLLMResponseAttributes(ctx, handle, accumulatedResp, err)
 	} else if result != nil {
-		// Fall back to final chunk if no accumulated data (shouldn't happen normally)
 		tracer.PopulateLLMResponseAttributes(ctx, handle, result, err)
 	} else if err != nil {
-		// Stream failed before the first chunk — still stamp error attributes.
 		tracer.PopulateLLMResponseAttributes(ctx, handle, nil, err)
 	}
+	return completion
+}
 
-	// End the per-plugin post-hook spans (opened under this span) before the span itself.
+// finish runs after the final send, without retaining or rereading its payload.
+// This keeps downstream backpressure in the timing stamps and leaves post-hook
+// finalization and the LLM span's end ordered after delivery.
+func (completion deferredStreamSpan) finish(ctx *schemas.BifrostContext, postHookSpanFinalizer func(context.Context)) {
+	if completion.tracer == nil {
+		return
+	}
+	// Stamp even when there is no deferred span, as on the original terminal path.
+	ctx.StampUpstreamLatency()
+	ctx.StampStreamOverhead()
+	if completion.handle == nil {
+		return
+	}
+
+	// End the per-plugin post-hook spans before the LLM span itself.
 	if postHookSpanFinalizer != nil {
 		postHookSpanFinalizer(ctx)
 	}
-
-	// Error attributes are stamped by PopulateLLMResponseAttributes above.
 	StreamDiagnosticsFromContext(ctx).Stamp()
-	if err != nil {
-		tracer.EndSpan(handle, schemas.SpanStatusError, "streaming request failed")
+	if completion.failed {
+		completion.tracer.EndSpan(completion.handle, schemas.SpanStatusError, "streaming request failed")
 	} else {
-		tracer.EndSpan(handle, schemas.SpanStatusOk, "")
+		completion.tracer.EndSpan(completion.handle, schemas.SpanStatusOk, "")
 	}
-
-	// Clear the deferred span from TraceStore
-	tracer.ClearDeferredSpan(traceID)
+	completion.tracer.ClearDeferredSpan(completion.traceID)
 }
 
 // ModelMatchesDenylist reports whether any of the candidate model IDs matches

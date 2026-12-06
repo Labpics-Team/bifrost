@@ -4766,3 +4766,45 @@ func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
 		<-ch
 	}
 }
+
+func BenchmarkProcessAndSendTerminalPayload(b *testing.B) {
+	for _, tc := range []struct {
+		name        string
+		errorHelper bool
+		final       bool
+		traced      bool
+	}{
+		{name: "response_nonfinal"},
+		{name: "response_final", final: true},
+		{name: "response_final_traced", final: true, traced: true},
+		{name: "error_final", errorHelper: true, final: true},
+		{name: "error_final_traced", errorHelper: true, final: true, traced: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			runner := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return r, e
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, tc.final)
+			tracer := &finalizerTestTracer{}
+			if tc.traced {
+				ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+				ctx.SetValue(schemas.BifrostContextKeyTraceID, "benchmark")
+			}
+			response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+			bifrostErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "failed"}}
+			ch := make(chan *schemas.BifrostStreamChunk, 1)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				tracer.parked = tc.traced
+				if tc.errorHelper {
+					ProcessAndSendBifrostError(ctx, runner, bifrostErr, ch, nil, nil)
+				} else {
+					ProcessAndSendResponse(ctx, runner, response, ch, nil)
+				}
+				<-ch
+			}
+		})
+	}
+}
