@@ -5427,6 +5427,7 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 		passthrough         bool
 		wantParent          string
 		wantSignature       bool
+		wantSeed            *int
 		noReference         bool
 		disabled            bool
 		wantKey             string
@@ -5437,7 +5438,7 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 		{name: "typed parent overlay", extra: map[string]any{"previous_interaction_id": "v1_changed"}, passthrough: true, wantParent: "v1_changed", wantKey: "a"},
 		{name: "typed opaque input overlay", extra: map[string]any{"input": json.RawMessage(`[{"type":"thought","signature":"opaque","summary":[]}]`)}, passthrough: true, wantSignature: true, wantKey: "a"},
 		{name: "typed overlay not forwarded", extra: map[string]any{"previous_interaction_id": "v1_changed"}, wantKey: "b", wantReads: 2},
-		{name: "typed native generation parameter", extra: map[string]any{"seed": 12}, passthrough: true, wantKey: "b", wantReads: 2},
+		{name: "typed native generation parameter", extra: map[string]any{"seed": 12}, passthrough: true, wantSeed: schemas.Ptr(12), wantKey: "b", wantReads: 2},
 		{name: "matching native continuation", body: originalBody, wantKey: "b", wantReads: 2},
 		{name: "native cached content added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","cached_content":"cachedContents/cache-a"}`, wantKey: "a"},
 		{name: "native cached content without parent", body: `{"model":"gemini-3.8-flash","input":"continue","cached_content":"cachedContents/cache-a"}`, noReference: true, wantKey: "a"},
@@ -5489,7 +5490,7 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 					}
 					mu.Unlock()
 					if r.Method == http.MethodGet {
-						if key != "b" || !strings.HasSuffix(r.URL.Path, "/interactions/v1_origin") {
+						if key != "b" || r.URL.Path != "/v1beta1/projects/project-b/locations/global/interactions/v1_origin" {
 							w.WriteHeader(http.StatusNotFound)
 							_, _ = io.WriteString(w, `{"error":{"code":404,"message":"not found","status":"NOT_FOUND"}}`)
 							return
@@ -5607,10 +5608,17 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 				if streaming {
 					var chunks chan *schemas.BifrostStreamChunk
 					chunks, bifrostErr = client.ResponsesStreamRequest(ctx, request)
+					if tc.wantStatus != 0 && chunks != nil {
+						t.Error("placement refusal returned a stream channel")
+					}
 					if bifrostErr == nil {
-						for chunk := range chunks {
-							if chunk.BifrostError != nil {
-								bifrostErr = chunk.BifrostError
+						if chunks == nil {
+							t.Error("stream startup returned neither a channel nor an error")
+						} else {
+							for chunk := range chunks {
+								if chunk.BifrostError != nil {
+									t.Errorf("native stream failed after startup: %s", chunk.BifrostError.GetErrorString())
+								}
 							}
 						}
 					}
@@ -5636,6 +5644,18 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 				if len(reads) != tc.wantReads {
 					t.Errorf("placement reads = %+v, want %d", reads, tc.wantReads)
 				}
+				wantReadKeys := []string{"a", "b"}
+				for i, sent := range reads {
+					if i >= len(wantReadKeys) {
+						t.Errorf("unexpected placement read %d: %+v", i, sent)
+						continue
+					}
+					wantKey := wantReadKeys[i]
+					wantPath := "/v1beta1/projects/project-" + wantKey + "/locations/global/interactions/v1_origin"
+					if sent.key != wantKey || sent.path != wantPath {
+						t.Errorf("placement read %d reached key %q at %q, want key %q at %q", i, sent.key, sent.path, wantKey, wantPath)
+					}
+				}
 				wantCreates := 2
 				if tc.wantStatus != 0 {
 					wantCreates = 0
@@ -5649,8 +5669,11 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 					}
 					if tc.body == "" {
 						var native struct {
-							Previous string          `json:"previous_interaction_id"`
-							Input    json.RawMessage `json:"input"`
+							Previous         string          `json:"previous_interaction_id"`
+							Input            json.RawMessage `json:"input"`
+							GenerationConfig struct {
+								Seed *int `json:"seed"`
+							} `json:"generation_config"`
 						}
 						if err := json.Unmarshal([]byte(sent.body), &native); err != nil {
 							t.Errorf("generation %d has invalid native body: %v", i, err)
@@ -5664,6 +5687,9 @@ func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
 						}
 						if tc.wantSignature && !strings.Contains(string(native.Input), `"signature":"opaque"`) {
 							t.Errorf("generation %d lost the fixture's opaque overlay: %s", i, native.Input)
+						}
+						if tc.wantSeed != nil && (native.GenerationConfig.Seed == nil || *native.GenerationConfig.Seed != *tc.wantSeed) {
+							t.Errorf("generation %d did not preserve seed %d: %s", i, *tc.wantSeed, sent.body)
 						}
 					}
 					if tc.body != "" {
