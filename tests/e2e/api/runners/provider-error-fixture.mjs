@@ -314,6 +314,18 @@ const server = http.createServer((req, res) => {
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
 		if (path === "/v1/responses") {
+
+			// This continuation fixture must fail if the gateway strips the stored response ID.
+			const continuation = parsed.input === "Continue" || Array.isArray(parsed.input) && parsed.input.some((item) =>
+				item?.role === "user" && (item.content === "Continue" ||
+					Array.isArray(item.content) && item.content.some((part) => part?.type === "input_text" && part.text === "Continue")));
+			if (name === "upstream-model-only" && continuation) {
+				if (parsed.previous_response_id !== "resp_fixture_1") {
+					return send(400, {}, errorBody("previous_response_id was not preserved", "invalid_request_error", "missing_previous_response"));
+				}
+				const intact = model + ":previous-response-intact";
+				hits[intact] = (hits[intact] || 0) + 1;
+			}
 			// Raw passthrough preserves its request body; credential identity, not an alias, picks the synthetic origin.
 			if (name === "upstream-origin-unary" && credential === "a") {
 				const refused = behaviours["upstream-429-ms"]();
@@ -335,6 +347,25 @@ const server = http.createServer((req, res) => {
 				body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 			} catch {}
 			const r = responsesFor(body, (k) => { hits[k] = (hits[k] || 0) + 1; });
+			if (name === "upstream-model-only" && parsed.stream === true && r.status === 200) {
+				const response = JSON.parse(r.body);
+				const events = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
+				for (const [output_index, item] of response.output.entries()) {
+					events.push({ type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } });
+					if (item.type === "message") {
+						const part = item.content[0];
+						const position = { item_id: item.id, output_index, content_index: 0 };
+						events.push({ type: "response.content_part.added", ...position, part: { ...part, text: "" } });
+						events.push({ type: "response.output_text.delta", ...position, delta: part.text });
+						events.push({ type: "response.output_text.done", ...position, text: part.text });
+						events.push({ type: "response.content_part.done", ...position, part });
+					}
+					events.push({ type: "response.output_item.done", output_index, item });
+				}
+				events.push({ type: "response.completed", response });
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(events.map((event, sequence_number) => "event: " + event.type + "\ndata: " + JSON.stringify({ ...event, sequence_number }) + "\n\n").join(""));
+			}
 			return send(r.status, r.headers, r.body);
 		}
 		const behaviour = name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
