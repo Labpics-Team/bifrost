@@ -1335,7 +1335,7 @@ func (m *mockKVStore) Get(key string) (any, error) {
 	if e, ok := m.data[key]; ok {
 		return e.value, nil
 	}
-	return nil, fmt.Errorf("key not found")
+	return nil, schemas.ErrKeyNotFound
 }
 
 func (m *mockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
@@ -1381,7 +1381,7 @@ func (m *mockKVStore) GetWithVersion(key string) (any, uint64, error) {
 	if e, ok := m.data[key]; ok {
 		return e.value, m.versions[key], nil
 	}
-	return nil, 0, fmt.Errorf("key not found")
+	return nil, 0, schemas.ErrKeyNotFound
 }
 
 func (m *mockKVStore) CompareAndSwapWithTTL(key string, version uint64, value any, ttl time.Duration) (bool, error) {
@@ -4303,18 +4303,18 @@ func TestClearCtxForFallback_DropsCallerSuppliedKey(t *testing.T) {
 func TestShouldContinueWithFallbacksHandlesIncompleteBifrostError(t *testing.T) {
 	statusCode := http.StatusServiceUnavailable
 	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
-	fallback := schemas.Fallback{Provider: schemas.Anthropic}
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic}}
 	fallbackErr := &schemas.BifrostError{StatusCode: &statusCode}
 
-	if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+	if !bifrost.shouldContinueWithFallbacks(nil, req, fallbackErr) {
 		t.Fatal("incomplete plugin error should allow the next fallback")
 	}
 }
 
 func TestShouldContinueWithFallbacksStopsOnNilError(t *testing.T) {
 	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
-	fallback := schemas.Fallback{Provider: schemas.Anthropic}
-	if bifrost.shouldContinueWithFallbacks(fallback, nil) {
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic}}
+	if bifrost.shouldContinueWithFallbacks(nil, req, nil) {
 		t.Fatal("nil error should stop fallback processing")
 	}
 }

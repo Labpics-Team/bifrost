@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 var (
 	ErrClosed     = errors.New("kvstore is closed")
 	ErrEmptyKey   = errors.New("key cannot be empty")
-	ErrNotFound   = errors.New("key not found")
+	ErrNotFound   = schemas.ErrKeyNotFound
 	ErrInvalidTTL = errors.New("ttl cannot be negative")
 )
 

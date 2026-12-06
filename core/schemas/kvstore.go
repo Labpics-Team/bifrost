@@ -1,11 +1,21 @@
 package schemas
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrKeyNotFound distinguishes an absent or expired entry from a failed read.
+// Stores may wrap it; callers use errors.Is instead of matching error text.
+var ErrKeyNotFound = errors.New("key not found")
 
 // KVStore is a minimal interface for a key-value store used by Bifrost internals.
 // The concrete implementation (e.g. framework/kvstore.Store) is injected by the
 // caller and must satisfy this interface. Passing nil disables KV-backed features.
 type KVStore interface {
+	// Get returns ErrKeyNotFound for an absent or expired entry. A nil value
+	// with a nil error also means absence for stores that use that convention.
+	// Other errors do not establish that the entry is absent.
 	Get(key string) (any, error)
 	SetWithTTL(key string, value any, ttl time.Duration) error
 	SetNXWithTTL(key string, value any, ttl time.Duration) (bool, error)

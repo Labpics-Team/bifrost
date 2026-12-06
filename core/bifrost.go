@@ -6090,7 +6090,7 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 
 // shouldContinueWithFallbacks processes errors from fallback attempts
 // Returns true if we should continue with more fallbacks, false if we should stop
-func (bifrost *Bifrost) shouldContinueWithFallbacks(fallback schemas.Fallback, fallbackErr *schemas.BifrostError) bool {
+func (bifrost *Bifrost) shouldContinueWithFallbacks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, fallbackErr *schemas.BifrostError) bool {
 	if fallbackErr == nil {
 		return false
 	}
@@ -6104,7 +6104,13 @@ func (bifrost *Bifrost) shouldContinueWithFallbacks(fallback schemas.Fallback, f
 		return false
 	}
 
-	bifrost.logger.Debug("Fallback provider %s failed: %s", fallback.Provider, fallbackErr.GetErrorString())
+	// A hook on this fallback may have introduced stored or signed state after
+	// the original chain was admitted. Recheck before every following origin.
+	if requestRequiresAffinity(ctx, req) {
+		return false
+	}
+	provider, _, _ := req.GetRequestFields()
+	bifrost.logger.Debug("Fallback provider %s failed: %s", provider, fallbackErr.GetErrorString())
 	return true
 }
 
@@ -6381,7 +6387,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if !bifrost.shouldContinueWithFallbacks(ctx, fallbackReq, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6635,7 +6641,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if !bifrost.shouldContinueWithFallbacks(ctx, fallbackReq, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6701,6 +6707,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	// Hooks may replace the request or add state before returning an error.
+	// Remember its placement requirement even when no worker is dispatched.
+	requestRequiresAffinity(ctx, preReq)
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
@@ -6989,6 +6998,11 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	// A hook can add state after the caller chose the fallback deadline.
+	// An attempt with no usable later origin must keep its normal timeout.
+	if requestRequiresAffinity(ctx, preReq) {
+		firstTokenTimeout = 0
+	}
 	if shortCircuit != nil {
 		// A stream's headers are written from the routing info a provider worker records for each
 		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's

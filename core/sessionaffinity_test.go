@@ -1219,10 +1219,9 @@ func TestSessionAffinityFallbackReplacesAnOlderKeyBindingOnItsProvider(t *testin
 	if entry := kv.data[openaiKey]; entry.value != "key-c" {
 		t.Fatalf("openai key binding after its fallback served on key-c: %+v, want key-c", entry)
 	}
-	// Azure failed on the key the session followed, so that binding is dropped rather than kept
-	// for the rest of its TTL: the next time azure serves this session, a key is picked afresh.
-	if entry, bound := kv.data[azureKey]; bound {
-		t.Fatalf("azure key binding survived azure failing on it: %+v", entry)
+	// A served fallback updates its own placement without forgetting the primary's key.
+	if entry := kv.data[azureKey]; entry.value != "key-b" {
+		t.Fatalf("azure key binding was changed by another provider serving: %+v", entry)
 	}
 }
 
@@ -1489,15 +1488,15 @@ func TestSessionAffinityObserveRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("a fallback that served a direct-key request drops the route it followed", func(t *testing.T) {
+	t.Run("a fallback that served a direct-key request keeps the route it followed", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
 		ctx := sessionCtx("session-1")
 		_ = kv.SetWithTTL(routeKeyOf(ctx), "azure/gpt-4o", time.Minute)
 		a.ResolveRoute(ctx, requested, chain)
 		a.Observe(ctx, requested, directKeyServedBy(routeOf(schemas.OpenAI, "gpt-4o"), "oa-1", true))
-		if entry, bound := kv.data[routeKeyOf(ctx)]; bound {
-			t.Fatalf("route binding after a fallback served without the caller's key: %+v, want none", entry)
+		if entry := kv.data[routeKeyOf(ctx)]; entry.value != "azure/gpt-4o" {
+			t.Fatalf("route binding changed after a fallback served without the caller's key: %+v", entry)
 		}
 	})
 
@@ -1511,10 +1510,9 @@ func TestSessionAffinityObserveRoute(t *testing.T) {
 	})
 }
 
-// A binding the request followed into a failure is dropped, at both levels, so the next request
-// is routed and keyed afresh instead of returning to what just failed for up to the TTL. A binding
-// the request did not follow says nothing about the failure and is left alone.
-func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
+// A failure cannot establish that stored state moved or became portable. Only a served
+// replacement updates an observed generation; unsuccessful requests leave known placement intact.
+func TestSessionAffinityFailureKeepsKnownPlacement(t *testing.T) {
 	requested := routeOf("", "gpt-4o")
 	chain := []schemas.Route{routeOf(schemas.OpenAI, "gpt-4o"), routeOf(schemas.Azure, "gpt-4o")}
 	failed := schemas.RouteOutcome{Err: &schemas.BifrostError{}}
@@ -1524,7 +1522,7 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 			SessionStateKey(ctx, SessionStateKindKey, "azure", "gpt-4o")
 	}
 
-	t.Run("a failed request drops the route and the key it followed", func(t *testing.T) {
+	t.Run("a failed request keeps the route and the key it followed", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
 		ctx := sessionCtx("session-1")
@@ -1537,27 +1535,26 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 			t.Fatalf("setup: the session did not follow key-b: %q ok=%v", key.ID, ok)
 		}
 		a.Observe(ctx, requested, failed)
-		if _, bound := kv.data[route]; bound {
-			t.Fatalf("the route binding survived the failure of the provider it named: %+v", kv.data[route])
+		if entry := kv.data[route]; entry.value != "openai/gpt-4o" {
+			t.Fatalf("failure changed the known route binding: %+v", entry)
 		}
-		if _, bound := kv.data[openaiKey]; bound {
-			t.Fatalf("the key binding survived the failure of the key it named: %+v", kv.data[openaiKey])
+		if entry := kv.data[openaiKey]; entry.value != "key-b" {
+			t.Fatalf("failure changed the known key binding: %+v", entry)
 		}
 		if entry := kv.data[azureKey]; entry.value != "az-1" {
 			t.Fatalf("a key binding the request never followed was touched: %+v", entry)
 		}
-		if !trailMentions(ctx, "failed") {
-			t.Fatalf("dropping the bindings left no trace in the trail: %v", ctx.GetRoutingEngineLogs())
+		if !trailMentions(ctx, "keeps its known provider and key") {
+			t.Fatalf("keeping known placement left no trace in the trail: %v", ctx.GetRoutingEngineLogs())
 		}
 	})
 
-	// A caller that gives up on a request says nothing about the provider or key it followed, so
-	// a cancellation keeps both bindings. A deadline is the provider's failure to answer and drops.
-	t.Run("a request the caller cancelled keeps what it followed, a timeout does not", func(t *testing.T) {
+	// Neither cancellation nor a deadline proves that a different key can read the session.
+	t.Run("cancellation and timeout keep the known placement", func(t *testing.T) {
 		for _, tc := range []struct {
 			errType string
 			kept    bool
-		}{{schemas.RequestCancelled, true}, {schemas.RequestTimedOut, false}} {
+		}{{schemas.RequestCancelled, true}, {schemas.RequestTimedOut, true}} {
 			kv := newMockKVStore()
 			a := testAffinity(kv)
 			ctx := sessionCtx("session-1")
@@ -1596,7 +1593,7 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 		}
 	})
 
-	t.Run("a fallback that served drops the key the primary followed and binds its own", func(t *testing.T) {
+	t.Run("a fallback that served keeps the primary key and binds its own", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
 		ctx := sessionCtx("session-1")
@@ -1606,8 +1603,8 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 		a.ResolveRoute(ctx, requested, chain)
 		a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
 		a.Observe(ctx, requested, servedBy(routeOf(schemas.Azure, "gpt-4o"), "az-1", true))
-		if _, bound := kv.data[openaiKey]; bound {
-			t.Fatalf("the key the primary followed into its failure survived: %+v", kv.data[openaiKey])
+		if entry := kv.data[openaiKey]; entry.value != "key-b" {
+			t.Fatalf("the fallback changed the primary key binding: %+v", entry)
 		}
 		if entry := kv.data[azureKey]; entry.value != "az-1" {
 			t.Fatalf("the fallback's key was not bound: %+v", entry)
@@ -1627,8 +1624,8 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 		// The route was followed; the key was decided by a pin, so ResolveKey was never asked.
 		a.ResolveRoute(ctx, requested, chain)
 		a.Observe(ctx, requested, failed)
-		if _, bound := kv.data[route]; bound {
-			t.Fatalf("the route binding survived the failure: %+v", kv.data[route])
+		if entry := kv.data[route]; entry.value != "openai/gpt-4o" {
+			t.Fatalf("failure changed the route binding: %+v", entry)
 		}
 		if entry := kv.data[openaiKey]; entry.value != "key-b" {
 			t.Fatalf("a key binding a pinned request never consulted was touched: %+v", entry)
@@ -2707,7 +2704,7 @@ func (s *clockKVStore) Get(key string) (any, error) {
 	if entry, ok := s.live(key); ok {
 		return entry.value, nil
 	}
-	return nil, errors.New("key not found")
+	return nil, schemas.ErrKeyNotFound
 }
 
 // SetWithTTL implements schemas.KVStore.
@@ -2746,7 +2743,7 @@ func (s *clockKVStore) GetWithVersion(key string) (any, uint64, error) {
 	if entry, ok := s.live(key); ok {
 		return entry.value, entry.version, nil
 	}
-	return nil, 0, errors.New("key not found")
+	return nil, 0, schemas.ErrKeyNotFound
 }
 
 func (s *clockKVStore) CompareAndSwapWithTTL(key string, version uint64, value any, ttl time.Duration) (bool, error) {
@@ -2842,9 +2839,8 @@ func TestScenarioEveryProviderFailsBeforeABinding(t *testing.T) {
 }
 
 // A session bound to A, the rule's primary, whose every provider then fails: the turn retries A's
-// bound key and then B three times each, returns A's error, the primary's, and drops the binding it
-// followed with a trail line saying so. With both healed the next turn follows the rule to A and
-// binds it again (plan row PS-05).
+// bound key and then B three times each, returns A's error, the primary's, and keeps the known
+// placement. With both healed the next turn follows the same binding to A (plan row PS-05).
 func TestScenarioEveryProviderFailsAfterFollowingABinding(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -2868,9 +2864,10 @@ func TestScenarioEveryProviderFailsAfterFollowingABinding(t *testing.T) {
 	if got := u.count("sk-a1") + u.count("sk-a2"); got != 3 {
 		t.Fatalf("A's keys reached the upstream %d times, want 3", got)
 	}
-	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "")
-	if logs := routingLogs(ctx); !strings.Contains(logs, "The provider this session followed for m failed") {
-		t.Fatalf("the turn should report dropping the binding it followed:\n%s", logs)
+	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", boundKey)
+	if logs := routingLogs(ctx); !strings.Contains(logs, "keeps its known provider and key") {
+		t.Fatalf("the turn should report keeping its known placement:\n%s", logs)
 	}
 
 	for _, token := range []string{"sk-a1", "sk-a2", "sk-b1"} {
@@ -2921,7 +2918,7 @@ func TestScenarioSessionTTLExpiresAndRefreshes(t *testing.T) {
 }
 
 // A bound provider that routing no longer offers, because it was removed from the virtual key, is
-// dropped on the next turn with a trail line saying so; whatever serves becomes the binding and the
+// declined on the next turn with a trail line saying so; whatever serves becomes the binding and the
 // turn after it stays there (plan row PS-09).
 func TestScenarioBoundProviderLeavesTheChain(t *testing.T) {
 	u := newScenarioUpstream(t)
@@ -2938,7 +2935,7 @@ func TestScenarioBoundProviderLeavesTheChain(t *testing.T) {
 		t.Fatalf("the turn after A left the chain was served by %q (err %v)", first, err)
 	}
 	if !strings.Contains(routingLogs(ctx), "which this request cannot use") {
-		t.Fatalf("dropping the binding should be on the trail:\n%s", routingLogs(ctx))
+		t.Fatalf("declining the binding should be on the trail:\n%s", routingLogs(ctx))
 	}
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", string(first)+"/m")
 	for range 5 {
@@ -2948,7 +2945,7 @@ func TestScenarioBoundProviderLeavesTheChain(t *testing.T) {
 }
 
 // A bound provider deleted from Bifrost causes no error: when routing stops offering it the binding
-// is dropped and rebound, and when routing still offers it (a stale chain) the attempt on it fails,
+// changes only when a replacement serves, and when routing still offers it (a stale chain) the attempt fails,
 // a fallback serves, and the session moves there (plan row PS-10).
 func TestScenarioBoundProviderDeleted(t *testing.T) {
 	t.Run("routing stops offering it", func(t *testing.T) {
@@ -2969,7 +2966,7 @@ func TestScenarioBoundProviderDeleted(t *testing.T) {
 				t.Fatalf("served by %q after A was deleted (err %v)", served, err)
 			}
 			if turn == 0 && !strings.Contains(routingLogs(ctx), "which this request cannot use") {
-				t.Fatalf("dropping the binding to the deleted provider should be on the trail:\n%s", routingLogs(ctx))
+				t.Fatalf("declining the binding to the deleted provider should be on the trail:\n%s", routingLogs(ctx))
 			}
 		}
 		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", string(served)+"/m")
@@ -3037,7 +3034,7 @@ func TestScenarioCancelKeepsTheBindingATimeoutMovesIt(t *testing.T) {
 		requireServed(t, served, err, provB)
 		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 1})
 		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-b/m")
-		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
+		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
 	})
 }
 
@@ -3491,6 +3488,348 @@ func TestRequestRequiresAffinityVoice(t *testing.T) {
 		}}
 		if got := RequestRequiresAffinity(nil, r); got != tc.want {
 			t.Fatalf("%s voice affinity = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
+}
+
+// sessionReadFailureStore exposes real compare operations while controlling only reads.
+// Hiding VersionedKVStore below exercises the original external-store contract too.
+type sessionReadFailureStore struct {
+	*mockKVStore
+	read func(string) (any, uint64, error)
+}
+
+func (s *sessionReadFailureStore) Get(key string) (any, error) {
+	value, _, err := s.read(key)
+	return value, err
+}
+
+func (s *sessionReadFailureStore) GetWithVersion(key string) (any, uint64, error) {
+	return s.read(key)
+}
+
+func TestSessionAffinityReadFailures(t *testing.T) {
+	for _, versioned := range []bool{false, true} {
+		for _, required := range []bool{false, true} {
+			for _, scope := range []string{"route", "key"} {
+				for _, tc := range []struct {
+					name        string
+					value       any
+					version     uint64
+					err         error
+					unavailable bool
+				}{
+					{name: "store unavailable", err: errors.New("connection lost"), unavailable: true},
+					{name: "matching error text is not absence", err: errors.New("key not found"), unavailable: true},
+					{name: "wrapped absence", err: fmt.Errorf("lookup: %w", schemas.ErrKeyNotFound)},
+					{name: "empty legacy result"},
+					{name: "invalid stored value", value: 42, version: 7, unavailable: true},
+					{name: "empty stored value", value: "", version: 7, unavailable: true},
+					{name: "nil stored generation", version: 7, unavailable: versioned},
+				} {
+					t.Run(fmt.Sprintf("%s/%s/versioned=%v/required=%v", scope, tc.name, versioned, required), func(t *testing.T) {
+						fault := &sessionReadFailureStore{mockKVStore: newMockKVStore(), read: func(string) (any, uint64, error) {
+							return tc.value, tc.version, tc.err
+						}}
+						var kv schemas.KVStore = fault
+						if !versioned {
+							kv = struct{ schemas.KVStore }{fault}
+						}
+						ctx := sessionCtx("read")
+						defer ctx.Cancel()
+						ctx.SetValue(requestAffinityRequiredKey, required)
+						a := testAffinity(kv)
+						if scope == "route" {
+							chain := []schemas.Route{routeOf(schemas.OpenAI, "m"), routeOf(schemas.Azure, "m")}
+							got := a.ResolveRoute(ctx, routeOf("", "m"), chain)
+							if !slices.Equal(got, chain) {
+								t.Fatalf("unreadable route reordered the request: %+v", got)
+							}
+						} else if key, ok := a.ResolveKey(ctx, schemas.OpenAI, "m", sessionTestPool); ok {
+							t.Fatalf("unreadable key selected %q", key.ID)
+						}
+						err := sessionAffinityPlacementError(ctx)
+						if want := required && tc.unavailable; (err != nil) != want {
+							t.Fatalf("placement error = %+v, want unavailable=%v", err, want)
+						}
+						if err != nil && (err.StatusCode == nil || *err.StatusCode != http.StatusConflict ||
+							err.Type == nil || *err.Type != schemas.SessionAffinityUnavailable) {
+							t.Fatalf("unreadable placement returned the wrong error: %+v", err)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	t.Run("a portable success replaces the corrupt generation it observed", func(t *testing.T) {
+		kv := newMockKVStore()
+		a := testAffinity(kv)
+		ctx := sessionCtx("corrupt")
+		defer ctx.Cancel()
+		requested, served := routeOf("", "m"), routeOf(schemas.OpenAI, "m")
+		routeKey := SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+		keyKey := SessionStateKey(ctx, SessionStateKindKey, "openai", "m")
+		_ = kv.SetWithTTL(routeKey, nil, time.Minute)
+		_ = kv.SetWithTTL(keyKey, nil, time.Minute)
+		a.ResolveRoute(ctx, requested, []schemas.Route{served})
+		a.ResolveKey(ctx, schemas.OpenAI, "m", sessionTestPool)
+		a.Observe(ctx, requested, servedBy(served, "key-b", false))
+		if route, _ := SessionStateString(kv, routeKey); route != "openai/m" {
+			t.Fatalf("served request could not replace corrupt route generation: %q", route)
+		}
+		if key, _ := SessionStateString(kv, keyKey); key != "key-b" {
+			t.Fatalf("served request could not replace corrupt key generation: %q", key)
+		}
+	})
+}
+
+func TestSessionAffinityReadFailureRefusesBeforeDispatch(t *testing.T) {
+	for _, versioned := range []bool{false, true} {
+		for _, scope := range []string{"route", "key"} {
+			for _, stateful := range []bool{false, true} {
+				for _, stream := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/versioned=%v/stateful=%v/stream=%v", scope, versioned, stateful, stream), func(t *testing.T) {
+						u := newScenarioUpstream(t)
+						u.answer("sk-a", http.StatusTooManyRequests)
+						u.answer("sk-b", http.StatusTooManyRequests)
+						account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+							provA: {scenarioKey("a", 1), scenarioKey("b", 1)},
+						})
+						setMaxRetries(account, provA, 0)
+						ctx := sessionCtx("unreadable")
+						defer ctx.Cancel()
+						readKey := SessionStateKey(ctx, SessionStateKindKey, string(provA), "m")
+						var router *scenarioRouter
+						provider := provA
+						if scope == "route" {
+							provider = ""
+							router = &scenarioRouter{route: chainOf(provA)}
+							readKey = SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+						}
+						base := newMockKVStore()
+						fault := &sessionReadFailureStore{mockKVStore: base, read: func(key string) (any, uint64, error) {
+							if key == readKey {
+								return nil, 0, errors.New("session store unavailable")
+							}
+							return base.GetWithVersion(key)
+						}}
+						var kv schemas.KVStore = fault
+						if !versioned {
+							kv = struct{ schemas.KVStore }{fault}
+						}
+						client := scenarioClient(t, account, router, kv)
+						req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "m",
+							Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+						}
+						if stateful {
+							req.Input = append([]schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+								ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}}}, req.Input...)
+						}
+						var bifrostErr *schemas.BifrostError
+						if stream {
+							_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+						} else {
+							_, bifrostErr = client.ResponsesRequest(ctx, req)
+						}
+						wantStatus, wantCalls := http.StatusTooManyRequests, 1
+						if stateful {
+							wantStatus, wantCalls = http.StatusConflict, 0
+						}
+						requireStatus(t, bifrostErr, wantStatus, "")
+						if stateful && (bifrostErr.Type == nil || *bifrostErr.Type != schemas.SessionAffinityUnavailable) {
+							t.Fatalf("want unavailable placement, got %+v", bifrostErr)
+						}
+						if calls := u.count("sk-a") + u.count("sk-b"); calls != wantCalls {
+							t.Fatalf("provider calls = %d, want %d", calls, wantCalls)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// These two requests read one generation before either completes. A failure is
+// not an update and must not prevent the concurrent success from refreshing it.
+func TestSessionAffinityConcurrentFailureKeepsSuccessfulPlacement(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		for _, replacement := range []bool{false, true} {
+			t.Run(fmt.Sprintf("failure-first=%v/replacement=%v", failFirst, replacement), func(t *testing.T) {
+				kv := newMockKVStore()
+				a := testAffinity(kv)
+				failed, success := sessionCtx("concurrent-outcomes"), sessionCtx("concurrent-outcomes")
+				defer failed.Cancel()
+				defer success.Cancel()
+				requested, route := routeOf("", "m"), routeOf(schemas.OpenAI, "m")
+				routeKey := SessionStateKey(failed, SessionStateKindRoute, "", "m")
+				keyKey := SessionStateKey(failed, SessionStateKindKey, "openai", "m")
+				_ = kv.SetWithTTL(routeKey, "openai/m", time.Minute)
+				_ = kv.SetWithTTL(keyKey, "key-a", time.Minute)
+				_, routeVersion, _ := kv.GetWithVersion(routeKey)
+				_, keyVersion, _ := kv.GetWithVersion(keyKey)
+				for _, ctx := range []*schemas.BifrostContext{failed, success} {
+					a.ResolveRoute(ctx, requested, []schemas.Route{route})
+					a.ResolveKey(ctx, schemas.OpenAI, "m", sessionTestPool)
+				}
+				wantKey := "key-a"
+				if replacement {
+					wantKey = "key-b"
+				}
+				fail := func() { a.Observe(failed, requested, schemas.RouteOutcome{Err: &schemas.BifrostError{}}) }
+				serve := func() { a.Observe(success, requested, servedBy(route, wantKey, false)) }
+				if failFirst {
+					fail()
+					serve()
+				} else {
+					serve()
+					fail()
+				}
+				gotRoute, newRouteVersion, _ := kv.GetWithVersion(routeKey)
+				gotKey, newKeyVersion, _ := kv.GetWithVersion(keyKey)
+				if gotRoute != "openai/m" || gotKey != wantKey {
+					t.Fatalf("concurrent outcomes lost successful placement: route=%v key=%v", gotRoute, gotKey)
+				}
+				if newRouteVersion == routeVersion || newKeyVersion == keyVersion {
+					t.Fatalf("successful request failed to refresh its observed generation: route %d->%d, key %d->%d",
+						routeVersion, newRouteVersion, keyVersion, newKeyVersion)
+				}
+			})
+		}
+	}
+}
+
+// A plugin may replace the request object, so checking only the caller's original
+// pointer after a failed attempt cannot recover the placement that the hook added.
+type sessionStatePreLLMPlugin struct {
+	fakeRoutingPlugin
+	provider     schemas.ModelProvider
+	replace      bool
+	shortCircuit bool
+	mu           sync.Mutex
+	seen         []schemas.ModelProvider
+}
+
+func (p *sessionStatePreLLMPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	provider, _, _ := req.GetRequestFields()
+	p.mu.Lock()
+	p.seen = append(p.seen, provider)
+	p.mu.Unlock()
+	if provider != p.provider {
+		return req, nil, nil
+	}
+	if p.replace {
+		copy := *req
+		req = &copy
+		if req.ResponsesRequest != nil {
+			response := *req.ResponsesRequest
+			req.ResponsesRequest = &response
+		}
+		if req.ChatRequest != nil {
+			chat := *req.ChatRequest
+			req.ChatRequest = &chat
+		}
+	}
+	if req.ResponsesRequest != nil {
+		params := schemas.ResponsesParameters{}
+		if req.ResponsesRequest.Params != nil {
+			params = *req.ResponsesRequest.Params
+		}
+		params.PreviousResponseID = schemas.Ptr("stored-response")
+		req.ResponsesRequest.Params = &params
+	}
+	if req.ChatRequest != nil {
+		req.ChatRequest.Input = append(slices.Clone(req.ChatRequest.Input), schemas.ChatMessage{
+			Role:                 schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{{Signature: schemas.Ptr("stored-signature")}}},
+		})
+	}
+	if p.shortCircuit {
+		return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(http.StatusServiceUnavailable), Error: &schemas.ErrorField{Message: "plugin refused the stored continuation"},
+		}}, nil
+	}
+	return req, nil, nil
+}
+
+func TestSessionStatefulPreLLMHookKeepsLastUsableStream(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%v", replace), func(t *testing.T) {
+			primary, fallback := newTTFTUpstream(), newTTFTUpstream()
+			client := newTTFTTestClient(t, primary.slowOpenAIHandler(100*time.Millisecond), fallback.slowAnthropicHandler(0))
+			plugin := &sessionStatePreLLMPlugin{fakeRoutingPlugin: fakeRoutingPlugin{name: "add-stored-state"}, provider: schemas.OpenAI, replace: replace}
+			if err := client.ReloadPlugin(plugin, []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := ttftContext(20 * time.Millisecond)
+			defer ctx.Cancel()
+			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, ttftChatRequest(anthropicFallback))
+			if bifrostErr != nil {
+				t.Fatalf("hook-added state lost its only usable attempt: %s", bifrostErr.GetErrorString())
+			}
+			if content, errs := drainChatStream(stream); content != "hello" || len(errs) != 0 {
+				t.Fatalf("stream content=%q errors=%v, want complete primary response", content, errs)
+			}
+			if primary.hits.Load() != 1 || fallback.hits.Load() != 0 {
+				t.Fatalf("primary/fallback calls = %d/%d, want 1/0", primary.hits.Load(), fallback.hits.Load())
+			}
+		})
+	}
+}
+
+func TestSessionStatefulPreLLMHookStopsFallbacks(t *testing.T) {
+	for _, target := range []schemas.ModelProvider{provA, provB} {
+		for _, replace := range []bool{false, true} {
+			for _, shortCircuit := range []bool{false, true} {
+				for _, stream := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/replacement=%v/short-circuit=%v/stream=%v", target, replace, shortCircuit, stream), func(t *testing.T) {
+						u := newScenarioUpstream(t)
+						u.answer("sk-a", http.StatusTooManyRequests)
+						u.answer("sk-b", http.StatusTooManyRequests)
+						u.answer("sk-c", http.StatusTooManyRequests)
+						account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+							provA: {scenarioKey("a", 1)}, provB: {scenarioKey("b", 1)}, provC: {scenarioKey("c", 1)},
+						})
+						for _, provider := range []schemas.ModelProvider{provA, provB, provC} {
+							setMaxRetries(account, provider, 0)
+						}
+						plugin := &sessionStatePreLLMPlugin{fakeRoutingPlugin: fakeRoutingPlugin{name: "add-stored-state"},
+							provider: target, replace: replace, shortCircuit: shortCircuit}
+						client := newStreamTestClient(t, account, plugin)
+						ctx := sessionCtx("hook")
+						defer ctx.Cancel()
+						req := &schemas.BifrostResponsesRequest{Provider: provA, Model: "m",
+							Fallbacks: []schemas.Fallback{{Provider: provB, Model: "m"}, {Provider: provC, Model: "m"}},
+							Input:     []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+						}
+						var bifrostErr *schemas.BifrostError
+						if stream {
+							_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+						} else {
+							_, bifrostErr = client.ResponsesRequest(ctx, req)
+						}
+						if bifrostErr == nil {
+							t.Fatal("expected the attempted provider or plugin failure")
+						}
+						wantA, wantB := 1, 0
+						wantSeen := []schemas.ModelProvider{provA}
+						if target == provB {
+							wantSeen = append(wantSeen, provB)
+							if !shortCircuit {
+								wantB = 1
+							}
+						} else if shortCircuit {
+							wantA = 0
+						}
+						requireHits(t, u, map[string]int{"sk-a": wantA, "sk-b": wantB, "sk-c": 0})
+						plugin.mu.Lock()
+						defer plugin.mu.Unlock()
+						if !slices.Equal(plugin.seen, wantSeen) {
+							t.Fatalf("hooks reached providers %v after state required %s, want %v", plugin.seen, target, wantSeen)
+						}
+					})
+				}
+			}
 		}
 	}
 }
