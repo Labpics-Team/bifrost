@@ -150,3 +150,28 @@ test("native Gemini placement counters read both supported API key carriers", as
   assert.ok(snapshot.credential_hits, "fixture exposes per-credential attempt counters");
   assert.deepEqual(snapshot.credential_hits[model], { a: 1, b: 1 });
 });
+
+test("raw Responses failures preserve wire bytes and distinguish real credentials", async (t) => {
+  const post = await startFixture(t);
+  const aModel = "upstream-origin-stream~raw-origin";
+  const failed = await post({ model: aModel, input: "Hello", stream: true }, "/v1/responses",
+    { Authorization: "Bearer placement-key-a" });
+  assert.equal(failed.status, 200);
+  assert.equal(failed.headers.get("content-type"), "text/event-stream");
+  assert.equal(await failed.text(), "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture-preamble\",\"status\":\"in_progress\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"fixture-preamble\",\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"synthetic failure before output\"}}}\n\n");
+  const bModel = aModel;
+  const healthy = await post({ model: bModel, input: "Continue", previous_response_id: "synthetic-unknown-response" },
+    "/v1/responses", { Authorization: "Bearer placement-key-b" });
+  assert.equal(healthy.status, 200);
+  assert.equal((await healthy.json()).status, "completed");
+  const countsURL = failed.url.replace(/\/v1\/responses$/, "/__hits");
+  const snapshot = (await (await fetch(countsURL)).json()).data[0];
+  assert.equal(snapshot.hits[aModel], 2);
+  assert.deepEqual(snapshot.credential_hits[aModel], { a: 1, b: 1 });
+  const unary = { model: "upstream-origin-unary~raw-origin", input: "Hello" };
+  const refused = await post(unary, "/v1/responses", { Authorization: "Bearer placement-key-a" });
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers.get("retry-after-ms"), "2500");
+  assert.equal((await refused.json()).error.code, "rate_limit_exceeded");
+  assert.equal((await post(unary, "/v1/responses", { Authorization: "Bearer placement-key-b" })).status, 200);
+});

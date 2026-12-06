@@ -304,6 +304,16 @@ const server = http.createServer((req, res) => {
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
 		if (path === "/v1/responses") {
+			// Raw passthrough preserves its request body; credential identity, not an alias, picks the synthetic origin.
+			if (name === "upstream-origin-unary" && credential === "a") {
+				const refused = behaviours["upstream-429-ms"]();
+				return send(refused.status, refused.headers, refused.body);
+			}
+			// A recognized native stream can fail after its preamble without producing state.
+			if (name === "upstream-origin-stream" && credential === "a" && parsed.stream === true) {
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture-preamble\",\"status\":\"in_progress\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"fixture-preamble\",\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"synthetic failure before output\"}}}\n\n");
+			}
 			// A Responses request whose model names an error behaviour gets that error; any other model gets the
 			// fixed reasoning response below.
 			const failing = Object.hasOwn(behaviours, name) ? behaviours[name]() : undefined;
