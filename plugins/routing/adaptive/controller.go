@@ -183,7 +183,7 @@ func (c *Controller) weightLocked(id routeID, now time.Time) float64 {
 
 // SelectKey receives core's already filtered pool. Caller/rule pins keep
 // native precedence; the affinity decorator limits session preferences to
-// eligible keys and yields reserved recovery checks to this hook.
+// eligible keys; optional recovery checks run when native affinity does not choose.
 func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, provider schemas.ModelProvider, model string) (schemas.Key, error) {
 	if len(keys) == 0 {
 		return schemas.Key{}, fmt.Errorf("no eligible keys for %s/%s", provider, model)
@@ -206,6 +206,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 				}
 			}
 		}
+		c.releaseUnusedProbeLocked(reserved)
 		ctx.ClearValue(probeContextKey{})
 	}
 	var due []routeID
