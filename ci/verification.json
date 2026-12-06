@@ -219,7 +219,8 @@
       "TestPreparePassthroughBody",
       "TestPassthroughObservationResponseMediaType",
       "TestPassthroughObservationAudioProtocol",
-      "TestPluginPipelineStreamingRace"
+      "TestPluginPipelineStreamingRace",
+      "TestSessionOriginOwnedStreamCommitsAtCallerHandoff"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
