@@ -6853,8 +6853,8 @@ func TestScenarioSessionFollowsThePinnedFallbackAndBack(t *testing.T) {
 }
 
 // A session bound to B and b1 after a rescue, with both pinned keys failing: every attempt stays on
-// its own pin, the turn returns the error of B, the provider the session put first, and the binding
-// it followed is dropped; with both healed the next turn follows the rule to A and a1 (plan row EK-07).
+// its own pin, the turn returns the error of B, the provider the session put first, and the known
+// placement survives. With both healed the next turn still uses B and b1 (plan row EK-07).
 func TestScenarioBothPinnedKeysFailUnderABoundSession(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -6874,17 +6874,18 @@ func TestScenarioBothPinnedKeysFailUnderABoundSession(t *testing.T) {
 		t.Fatalf("the failed turn returned the error of %q, want B's, the head of the chain the session reordered", info.Provider)
 	}
 	requireHits(t, u, map[string]int{"sk-b1": 3, "sk-a1": 3, "sk-a2": 0, "sk-a3": 0, "sk-b2": 0})
-	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "")
+	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-b/m")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provB, "m", "b1")
 
 	u.heal("sk-a1")
 	u.heal("sk-b1")
 	u.clearHits()
 	info, err = scenarioChatInfo(client, sessionCtx("s"), "", "m")
-	requireServed(t, info.Provider, err, provA)
-	if info.Key != "a1" {
-		t.Fatalf("the turn after should follow the rule to a1, routing info %+v", info)
+	requireServed(t, info.Provider, err, provB)
+	if info.IsFallback || info.Key != "b1" {
+		t.Fatalf("the turn after should follow the retained placement B/b1, routing info %+v", info)
 	}
-	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-b1": 0})
+	requireHits(t, u, map[string]int{"sk-a1": 0, "sk-b1": 1})
 }
 
 // keyPinClient is a client over A{a1,a2,a3} at equal weights with a router whose target is A, pinned
@@ -7498,8 +7499,8 @@ func TestScenarioDirectKeyBeatsTheRulesPin(t *testing.T) {
 
 // The rule's fallback pinned to a disabled key: a1 answers 500 and is retried on itself, B's attempt
 // fails key selection without reaching the upstream, no further fallback exists, and the request
-// returns A's error, the primary's. The session had followed its binding to A, so the binding is
-// dropped (plan row EK-16).
+// returns A's error, the primary's. No attempt served, so the known route and key remain available
+// for the next turn after A recovers (plan row EK-16).
 func TestScenarioPinnedFallbackKeyDisabled(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -7528,10 +7529,20 @@ func TestScenarioPinnedFallbackKeyDisabled(t *testing.T) {
 			t.Fatalf("the trail should show B's attempt on its pinned key failing (%q):\n%s", want, logs)
 		}
 	}
-	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "")
-	if !strings.Contains(logs, "The provider this session followed for m failed") {
-		t.Fatalf("the trail should report dropping the followed binding:\n%s", logs)
+	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "a1")
+	if !strings.Contains(logs, "Session keeps its known provider and key after an unsuccessful request") {
+		t.Fatalf("the trail should report retaining the known placement:\n%s", logs)
 	}
+
+	u.heal("sk-a1")
+	u.clearHits()
+	info, err = scenarioChatInfo(client, sessionCtx("s"), "", "m")
+	requireServed(t, info.Provider, err, provA)
+	if info.IsFallback || info.Key != "a1" {
+		t.Fatalf("the healed turn should stay on A/a1, routing info %+v", info)
+	}
+	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-a2": 0, "sk-a3": 0, "sk-b1": 0, "sk-b2": 0})
 }
 
 // streamTurn sends one streamed chat turn and drains it, returning what the stream carried and the
@@ -7735,15 +7746,20 @@ func TestScenarioCallerPinOnTheFallbacksKeyUnderABoundSession(t *testing.T) {
 }
 
 // A session that followed its route binding to A, then sends the caller's key, which A refuses: each
-// turn tries the key on A once, B serves on b1 without the caller's key, the binding the first turn
-// followed is dropped, nothing is bound, and the second turn starts on A again (plan row DK-09).
-func TestScenarioDirectKeyRescuedByTheFallbackDropsTheBinding(t *testing.T) {
+// turn tries the key on A once and B serves on b1 without the caller's key. This cannot change where
+// the caller's key belongs, so A's route and configured key remain while B binds b1. The next ordinary
+// turn returns to A's established configured key (plan row DK-09).
+func TestScenarioDirectKeyRescuedByTheFallbackKeepsTheBinding(t *testing.T) {
 	uA, uB := newScenarioUpstream(t), newScenarioUpstream(t)
 	kv := newMockKVStore()
 	client := scenarioClient(t, directKeyAccount(uA, uB), &scenarioRouter{route: chainOf(provA, provB)}, kv)
 	served, err := scenarioChat(client, sessionCtx("s"), "", "m")
 	requireServed(t, served, err, provA)
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+	aKey, found := sessionState(kv, "s", SessionStateKindKey, provA, "m")
+	if !found || aKey == "" {
+		t.Fatal("the initial served turn bound no configured key on A")
+	}
 
 	uA.answer("sk-caller", http.StatusUnauthorized)
 	for turn := 1; turn <= 2; turn++ {
@@ -7757,11 +7773,23 @@ func TestScenarioDirectKeyRescuedByTheFallbackDropsTheBinding(t *testing.T) {
 		}
 		requireHits(t, uA, map[string]int{"sk-caller": 1, "sk-a1": 0, "sk-a2": 0})
 		requireHits(t, uB, map[string]int{"sk-caller": 0, "sk-b1": 1})
-		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "")
+		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", aKey)
+		requireSessionState(t, kv, "s", SessionStateKindKey, provB, "m", "b1")
 		if !strings.Contains(routingLogs(ctx), "without the caller's own key") {
 			t.Fatalf("turn %d should say the fallback served without the caller's key:\n%s", turn, routingLogs(ctx))
 		}
 	}
+
+	uA.clearHits()
+	uB.clearHits()
+	info, err := scenarioChatInfo(client, sessionCtx("s"), "", "m")
+	requireServed(t, info.Provider, err, provA)
+	if info.IsFallback || info.Key != aKey {
+		t.Fatalf("the ordinary turn should reuse A's retained configured key %s, routing info %+v", aKey, info)
+	}
+	requireHits(t, uA, map[string]int{"sk-caller": 0, "sk-" + aKey: 1})
+	requireHits(t, uB, map[string]int{"sk-caller": 0, "sk-b1": 0})
 }
 
 // Key-level routing scenarios from the routing test plan: pinned keys (a rule's pin, the caller's
@@ -8451,8 +8479,8 @@ func TestScenarioOneKeyPoolKeepsTheSessionKeyWhenItSaysNothing(t *testing.T) {
 }
 
 // A fallback picks its key without the session, so the key binding the session already held on the
-// fallback's provider is replaced by the key that served there, and the binding the request followed
-// on the failed primary is dropped (plan row KS-15).
+// fallback's provider is replaced by the key that served there. The failed primary's known key
+// remains: success on another provider does not replace that key's placement (plan row KS-15).
 func TestScenarioFallbackReplacesTheSessionsKeyOnItsProvider(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -8471,12 +8499,12 @@ func TestScenarioFallbackReplacesTheSessionsKeyOnItsProvider(t *testing.T) {
 	requireHits(t, u, map[string]int{"sk-a1": 3, "sk-a2": 0, "sk-b1": 1, "sk-b2": 0})
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-b/m")
 	requireSessionState(t, kv, "s", SessionStateKindKey, provB, "m", "b1")
-	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "a1")
 }
 
 // Both levels of stickiness through a failover and back: the session follows the fallback that
-// served, keeps the key it served on, and returns to the first provider on a fresh key when the
-// fallback fails in turn (plan row KS-16).
+// served, keeps each provider's known key through a failure, and replaces only the serving provider's
+// key when a fallback succeeds on a fresh pick (plan row KS-16).
 func TestScenarioStickinessThroughAFailoverAndBack(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -8507,7 +8535,7 @@ func TestScenarioStickinessThroughAFailoverAndBack(t *testing.T) {
 	requireServed(t, served, err, provB)
 	requireHits(t, u, map[string]int{"sk-a2": 3, "sk-a1": 0, "sk-a3": 0})
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-b/m")
-	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "a2")
 	bKey, _ := sessionState(kv, "s", SessionStateKindKey, provB, "m")
 	if bKey == "" || u.count("sk-"+bKey) != 1 {
 		t.Fatalf("B's key binding %q should be the key that served", bKey)
@@ -8536,6 +8564,11 @@ func TestScenarioStickinessThroughAFailoverAndBack(t *testing.T) {
 	if aKey == "" || u.count("sk-"+aKey) != 1 {
 		t.Fatalf("A's key binding %q should be the key that served", aKey)
 	}
+	requireSessionState(t, kv, "s", SessionStateKindKey, provB, "m", bKey)
+
+	served, err = turn()
+	requireServed(t, served, err, provA)
+	requireHits(t, u, map[string]int{"sk-" + aKey: 1, "sk-b1": 0, "sk-b2": 0})
 }
 
 // A rule target pinned to a key whose fallback is unpinned: the fallback serves on a key it picks

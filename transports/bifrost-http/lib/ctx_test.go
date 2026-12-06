@@ -1899,11 +1899,12 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 // prefix, the request's own fallbacks ("provider/model"), and its headers (x-bf-vk,
 // x-bf-session-id, x-bf-api-key-id, ...).
 type gwCall struct {
-	model     string
-	fallbacks []string
-	headers   map[string]string
-	stream    bool
-	responses bool // a /v1/responses request rather than a chat completion
+	model              string
+	fallbacks          []string
+	headers            map[string]string
+	stream             bool
+	responses          bool // a /v1/responses request rather than a chat completion
+	previousResponseID *string
 }
 
 // gwResult is what came back: the routing info of the attempt that answered (the one that served or,
@@ -1944,6 +1945,9 @@ func (g *gateway) send(call gwCall) gwResult {
 			Model:     model,
 			Fallbacks: fallbacks,
 			Input:     []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		}
+		if call.previousResponseID != nil {
+			responsesReq.Params = &schemas.ResponsesParameters{PreviousResponseID: call.previousResponseID}
 		}
 		resp, err := g.client.ResponsesRequest(ctx, responsesReq)
 		if err != nil {
@@ -2756,7 +2760,7 @@ func TestGatewayWeightChangeShiftsTheSplit(t *testing.T) {
 
 // A bound provider that later fails moves the session: vk1 weights A=1, B=0, and A has two keys.
 // Turn 1 binds A and one of its keys. With every A key on 500, turn 2 retries the bound key three
-// times, is served by B, moves the route binding to B and drops A's key binding. Turn 3 stays on B,
+// times, is served by B, moves the route binding to B and retains A's known key. Turn 3 stays on B,
 // and so does turn 4 after A recovers: a recovered provider does not win the session back (plan
 // row PS-03).
 func TestGatewayBoundProviderFailsAndTheSessionMoves(t *testing.T) {
@@ -2782,10 +2786,8 @@ func TestGatewayBoundProviderFailsAndTheSessionMoves(t *testing.T) {
 		t.Fatalf("turn 2 should retry the bound %s three times and no other A key, a1=%d a2=%d", aKey, u.count("sk-a1"), u.count("sk-a2"))
 	}
 	g.requireBinding(r, "route", "", "m", "gw-b/m")
-	g.requireBinding(r, "key", gwA, "m", "")
-	if !strings.Contains(r.trail(), "The key this session followed for gw-a/m failed") {
-		t.Fatalf("turn 2 should report dropping A's key binding:\n%s", r.trail())
-	}
+	g.requireBinding(r, "key", gwA, "m", aKey)
+	g.requireBinding(r, "key", gwB, "m", r.info.Key)
 
 	for turn := 3; turn <= 4; turn++ {
 		if turn == 4 {
@@ -2800,6 +2802,7 @@ func TestGatewayBoundProviderFailsAndTheSessionMoves(t *testing.T) {
 		}
 		requireGWHits(t, u, map[string]int{"sk-a1": 0, "sk-a2": 0})
 		g.requireBinding(r, "route", "", "m", "gw-b/m")
+		g.requireBinding(r, "key", gwA, "m", aKey)
 	}
 }
 
@@ -2945,13 +2948,12 @@ func TestGatewayKeyIDsShrunkToOneKeyDropsTheSessionsKey(t *testing.T) {
 	requireGWHits(t, u, map[string]int{"sk-a1": 2, "sk-a2": 0})
 }
 
-// A governance refusal drops the binding the refused turn followed. vk1 weights A=1, B=0 and allows
+// A governance refusal retains the session's known route and key. vk1 weights A=1, B=0 and allows
 // two requests: turn 1 binds the session to A; with the weights then moved to A=0, B=1, turn 2
-// still follows the binding to A against routing's proposal of B. The third turn finds vk1's request
-// limit used up, is refused with 429, and since it followed the binding to A and failed, the binding
-// is dropped. Once the limit is raised, turn 4 follows routing to B and binds it, rather than going
-// back to A (plan row PS-19).
-func TestGatewayGovernanceRefusalDropsTheBinding(t *testing.T) {
+// still follows A against routing's proposal of B. The third turn exhausts the request limit and
+// receives 429 without reaching either provider. Raising the limit lets a stored-response continuation
+// return to A on the same key; the refusal did not make its state portable (plan row PS-19).
+func TestGatewayGovernanceRefusalKeepsTheBinding(t *testing.T) {
 	u := newGWUpstream(t)
 	limit := func(requests int64) configstoreTables.TableRateLimit {
 		return configstoreTables.TableRateLimit{ID: "rl-vk1", RequestMaxLimit: schemas.Ptr(requests), RequestResetDuration: schemas.Ptr("1h"), RequestLastReset: time.Now()}
@@ -2966,14 +2968,18 @@ func TestGatewayGovernanceRefusalDropsTheBinding(t *testing.T) {
 	})
 	store := g.governance.GetGovernanceStore()
 
-	r := g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s")})
+	r := g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s"), responses: true})
 	requireServedBy(t, r, gwA)
 	g.requireBinding(r, "route", "", "m", "gw-a/m")
+	aKey := g.binding(r, "key", gwA, "m")
+	if aKey == "" {
+		t.Fatal("turn 1 bound no key on A")
+	}
 
 	edited := vk
 	edited.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{gwVKProvider(gwA, schemas.Ptr(0.0)), gwVKProvider(gwB, schemas.Ptr(1.0))}
 	store.UpdateVirtualKeyInMemory(t.Context(), &edited, nil, nil, nil)
-	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s")})
+	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s"), responses: true})
 	requireServedBy(t, r, gwA)
 	if !strings.Contains(r.trail(), "Session stays on gw-a/m for m; routing proposed gw-b/m") {
 		t.Fatalf("turn 2 should follow the binding to A against routing's B:\n%s", r.trail())
@@ -2991,22 +2997,29 @@ func TestGatewayGovernanceRefusalDropsTheBinding(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	u.clearHits()
-	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s")})
+	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s"), responses: true})
 	requireFailedWith(t, r, http.StatusTooManyRequests)
 	requireGWHits(t, u, map[string]int{"sk-a1": 0, "sk-a2": 0, "sk-b1": 0, "sk-b2": 0})
-	g.requireBinding(r, "route", "", "m", "")
-	if !strings.Contains(r.trail(), "The provider this session followed for m failed") {
-		t.Fatalf("the refused turn should report dropping the binding it followed:\n%s", r.trail())
+	g.requireBinding(r, "route", "", "m", "gw-a/m")
+	g.requireBinding(r, "key", gwA, "m", aKey)
+	if !strings.Contains(r.trail(), "Session keeps its known provider and key after an unsuccessful request") {
+		t.Fatalf("the refused turn should report retaining the known placement:\n%s", r.trail())
 	}
 
 	raised := limit(100)
 	store.UpsertRateLimitConfig(t.Context(), raised.ID, &raised, false)
-	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s")})
-	requireServedBy(t, r, gwB)
-	if r.info.IsFallback {
-		t.Fatalf("turn 4 should be routing's own pick of B, routing info %+v", r.info)
+	u.clearHits()
+	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s"), responses: true, previousResponseID: schemas.Ptr("resp_1")})
+	requireServedBy(t, r, gwA)
+	if r.info.IsFallback || r.info.Key != aKey {
+		t.Fatalf("turn 4 should continue on A's retained key %s, routing info %+v", aKey, r.info)
 	}
-	g.requireBinding(r, "route", "", "m", "gw-b/m")
+	requireGWHits(t, u, map[string]int{"sk-" + aKey: 1, "sk-b1": 0, "sk-b2": 0})
+	g.requireBinding(r, "route", "", "m", "gw-a/m")
+	g.requireBinding(r, "key", gwA, "m", aKey)
+	if !strings.Contains(r.trail(), "Session stays on gw-a/m for m; routing proposed gw-b/m") {
+		t.Fatalf("the continuation should keep its origin despite routing's proposal of B:\n%s", r.trail())
+	}
 }
 
 // A model allowed on one provider config only: vk1 weights A and B equally, but lets A serve m and B
