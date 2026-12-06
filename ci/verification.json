@@ -249,7 +249,9 @@
       "TestStreamPassthrough_StampsChunkIndexes",
       "TestStreamPassthrough_ObservationDemand",
       "TestStreamPassthrough_ResponseMediaType",
-      "TestStreamPassthrough_RawOutputContract"
+      "TestStreamPassthrough_RawOutputContract",
+      "TestProcessAndSendTerminalPayloadOwnership",
+      "TestProcessAndSendTerminalPayloadConcurrentConsumer"
     ],
     "github.com/maximhq/bifrost/core/schemas": [
       "TestScopedCancelPropagatesToStandardChild",
