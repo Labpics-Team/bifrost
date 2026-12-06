@@ -931,3 +931,47 @@ func TestVertexInteractionsContinuationKeysConfirmCredential(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkVertexInteractionsContinuationProof isolates the added local proof
+// eligibility work from the existing lookup loop; neither path makes a network read.
+func BenchmarkVertexInteractionsContinuationProof(b *testing.B) {
+	provider := &VertexProvider{}
+	keys := []schemas.Key{{ID: "key", VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID: *schemas.NewSecretVar("project"),
+		Region:    *schemas.NewSecretVar("us-central1"),
+	}}}
+	for _, tc := range []struct {
+		name, body string
+		extra      map[string]interface{}
+	}{
+		{name: "typed"},
+		{name: "typed seed", extra: map[string]interface{}{"seed": 7}},
+		{name: "raw small", body: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"stored"}`},
+		{name: "raw 64KiB", body: `{"model":"gemini-3.8-flash","input":"` + strings.Repeat("x", 64<<10) + `","previous_interaction_id":"stored"}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.RequireRequestContinuation("stored")
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, tc.body != "")
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			request := &schemas.BifrostResponsesRequest{
+				Model:          "gemini-3.8-flash",
+				Params:         &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("stored"), ExtraParams: tc.extra},
+				RawRequestBody: []byte(tc.body),
+			}
+			b.Run("before", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _, _ = provider.continuationKeys(ctx, request, keys, true)
+				}
+			})
+			b.Run("after", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _, _ = provider.ResolveContinuationKeys(ctx, request, keys)
+				}
+			})
+		})
+	}
+}

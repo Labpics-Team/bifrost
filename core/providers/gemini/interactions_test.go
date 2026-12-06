@@ -5348,3 +5348,34 @@ func TestToGeminiResponsesRequestLeavesContextAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, geminiClientToolSearchFrom(ctx))
 }
+
+// TestGeminiInteractionsCachedContent keeps the native cache reference through
+// typed conversion even when arbitrary extra-parameter forwarding is disabled.
+func TestGeminiInteractionsCachedContent(t *testing.T) {
+	for _, value := range []string{"cachedContents/stored", ""} {
+		t.Run("cache="+value, func(t *testing.T) {
+			var native GeminiInteractionsRequest
+			require.NoError(t, sonic.Unmarshal([]byte(`{"model":"gemini/gemini-3.8-flash","input":"continue","cached_content":"`+value+`"}`), &native))
+			if value != "" {
+				require.ErrorContains(t, native.ValidateTranslatable(), "cached_content")
+			} else {
+				require.NoError(t, native.ValidateTranslatable())
+			}
+			request, err := native.ToBifrostResponsesRequest()
+			require.NoError(t, err)
+			require.Equal(t, value, request.Params.ExtraParams["cached_content"])
+			for _, passthrough := range []bool{false, true} {
+				t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+					body, bifrostErr := buildGeminiInteractionsBody(ctx, request, false)
+					require.Nil(t, bifrostErr)
+					var fields map[string]interface{}
+					require.NoError(t, sonic.Unmarshal(body, &fields))
+					require.Equal(t, value, fields["cached_content"])
+					require.Equal(t, value, request.Params.ExtraParams["cached_content"], "conversion must not mutate the caller")
+				})
+			}
+		})
+	}
+}

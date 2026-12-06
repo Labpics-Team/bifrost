@@ -3,6 +3,8 @@ package gemini
 import (
 	"bytes"
 
+	"github.com/bytedance/sonic"
+
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -77,7 +79,8 @@ func partsRequireAffinity(parts []*Part, depth int) bool {
 func (r *GeminiInteractionsRequest) RequestAffinity() schemas.RequestAffinity {
 	if r == nil || len(r.ExtraParams) > 0 ||
 		r.EnvironmentID != nil && *r.EnvironmentID != "" ||
-		r.ContinuationToken != nil && *r.ContinuationToken != "" {
+		r.ContinuationToken != nil && *r.ContinuationToken != "" ||
+		r.CachedContent != nil && *r.CachedContent != "" {
 		return schemas.RequestAffinityRequired
 	}
 	if environment := bytes.TrimSpace(r.Environment); len(environment) > 0 && !bytes.Equal(environment, []byte("null")) {
@@ -117,6 +120,60 @@ func interactionItemsRequireAffinity(items []GeminiInteractionsItem, depth int) 
 		}
 	}
 	return false
+}
+
+// A placement read cannot account for native fields the gateway does not know.
+// Reuse the native wire types, including the input union, with strict decoding
+// only here; ordinary raw forwarding remains byte-preserving and permissive.
+var interactionsPlacementJSON = sonic.Config{DisallowUnknownFields: true, CaseSensitive: true}.Froze()
+
+type interactionsPlacementInput GeminiInteractionsInput
+
+func (input *interactionsPlacementInput) UnmarshalJSON(body []byte) error {
+	return (*GeminiInteractionsInput)(input).unmarshalJSON(body, interactionsPlacementJSON)
+}
+
+// InteractionsContinuationMatches checks the body selected by the shared
+// Interactions builder before a provider uses a read as placement evidence.
+// Core has already checked typed state and hook history. Hooks may change raw
+// bytes without updating that typed routing projection.
+func InteractionsContinuationMatches(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
+	if request == nil || request.Params == nil || request.Params.PreviousResponseID == nil ||
+		!ctx.RequestAllowsContinuationPlacement(*request.Params.PreviousResponseID) ||
+		providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return false
+	}
+	body, raw := providerUtils.CheckAndGetRawRequestBody(ctx, request)
+	var native *GeminiInteractionsRequest
+	if raw {
+		// The strict input overrides only decoding, not the native schema.
+		var parsed struct {
+			GeminiInteractionsRequest
+			Input *interactionsPlacementInput `json:"input,omitempty"`
+		}
+		if err := interactionsPlacementJSON.Unmarshal(body, &parsed); err != nil {
+			return false
+		}
+		native = &parsed.GeminiInteractionsRequest
+		native.Input = (*GeminiInteractionsInput)(parsed.Input)
+	} else {
+		if len(request.Params.ExtraParams) == 0 {
+			return true
+		}
+		// Conversion consumes known parameters such as seed. Any remaining
+		// forwarded overlay can replace input, tools or the parent itself.
+		var err error
+		native, err = toGeminiInteractionsRequest(request, geminiInteractionsAgent(ctx, request))
+		if err != nil {
+			return false
+		}
+		if ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) != true {
+			native.ExtraParams = nil
+		}
+	}
+	return native.RequestAffinity() == schemas.RequestAffinityContinuation &&
+		native.PreviousInteractionID != nil &&
+		*native.PreviousInteractionID == *request.Params.PreviousResponseID
 }
 
 // RequestAffinity includes every reference image and frame, not only the first

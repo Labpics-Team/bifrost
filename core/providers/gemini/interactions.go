@@ -226,6 +226,7 @@ type GeminiInteractionsRequest struct {
 	GenerationConfig      *GeminiInteractionsGenerationConfig `json:"generation_config,omitempty"`
 	ResponseFormat        json.RawMessage                     `json:"response_format,omitempty"`
 	PreviousInteractionID *string                             `json:"previous_interaction_id,omitempty"`
+	CachedContent         *string                             `json:"cached_content,omitempty"`
 	Stream                *bool                               `json:"stream,omitempty"`
 	Store                 *bool                               `json:"store,omitempty"`
 	Background            *bool                               `json:"background,omitempty"`
@@ -280,6 +281,9 @@ func (r *GeminiInteractionsRequest) nativeOnlyFields() []string {
 	if r.ContinuationToken != nil && *r.ContinuationToken != "" {
 		fields = append(fields, "continuation_token")
 	}
+	if r.CachedContent != nil && *r.CachedContent != "" {
+		fields = append(fields, "cached_content")
+	}
 	// An audio or image output format has no Responses form, so another provider would answer in
 	// text only and drop it.
 	if len(r.ResponseFormat) > 0 && !bytes.Equal(r.ResponseFormat, []byte("null")) && !geminiInteractionsResponseFormatTextOnly(r.ResponseFormat) {
@@ -308,6 +312,10 @@ func (in GeminiInteractionsInput) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON reads a string, a single object, or an array.
 func (in *GeminiInteractionsInput) UnmarshalJSON(data []byte) error {
+	return in.unmarshalJSON(data, sonic.ConfigDefault)
+}
+
+func (in *GeminiInteractionsInput) unmarshalJSON(data []byte, decoder sonic.API) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
@@ -316,21 +324,21 @@ func (in *GeminiInteractionsInput) UnmarshalJSON(data []byte) error {
 	switch trimmed[0] {
 	case '"':
 		var s string
-		if err := sonic.Unmarshal(trimmed, &s); err != nil {
+		if err := decoder.Unmarshal(trimmed, &s); err != nil {
 			return err
 		}
 		*in = GeminiInteractionsInput{Text: &s}
 		return nil
 	case '{':
 		var item GeminiInteractionsItem
-		if err := sonic.Unmarshal(trimmed, &item); err != nil {
+		if err := decoder.Unmarshal(trimmed, &item); err != nil {
 			return err
 		}
 		*in = GeminiInteractionsInput{Items: []GeminiInteractionsItem{item}}
 		return nil
 	case '[':
 		var items []GeminiInteractionsItem
-		if err := sonic.Unmarshal(trimmed, &items); err != nil {
+		if err := decoder.Unmarshal(trimmed, &items); err != nil {
 			return err
 		}
 		*in = GeminiInteractionsInput{Items: items}
@@ -661,6 +669,11 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 		case "stop", "stop_sequences":
 			if seqs, ok := schemas.SafeExtractStringSlice(v); ok {
 				config.StopSequences = seqs
+				continue
+			}
+		case "cached_content":
+			if cache, ok := schemas.SafeExtractString(v); ok {
+				out.CachedContent = &cache
 				continue
 			}
 		case "continuation_token":
@@ -1315,7 +1328,7 @@ func responsesMessageText(content *schemas.ResponsesMessageContent) string {
 
 // ToBifrostResponsesRequest converts an Interactions body into a Responses request. A
 // provider/model prefix on model (or agent) picks the provider; with none, the provider is left
-// empty for the route to fill. Agent-only fields have no Responses form: they are kept in
+// empty for the route to fill. Native-only fields have no Responses form: they are kept in
 // ExtraParams so the Gemini and Vertex egress can send them back, and refused by
 // ValidateTranslatable before any other provider is tried.
 func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.BifrostResponsesRequest, error) {
@@ -1425,6 +1438,9 @@ func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.Bifros
 	if r.ContinuationToken != nil {
 		params.ExtraParams["continuation_token"] = *r.ContinuationToken
 	}
+	if r.CachedContent != nil {
+		params.ExtraParams["cached_content"] = *r.CachedContent
+	}
 	if len(r.Labels) > 0 {
 		labels := make(map[string]any, len(r.Labels))
 		for k, v := range r.Labels {
@@ -1442,7 +1458,7 @@ func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.Bifros
 	return out, nil
 }
 
-// ValidateTranslatable refuses a request that carries agent-only fields when it is about to be
+// ValidateTranslatable refuses a request that carries native-only fields when it is about to be
 // translated for a provider other than Gemini or Vertex: those fields have no Responses form and
 // would otherwise be dropped without the caller knowing.
 func (r *GeminiInteractionsRequest) ValidateTranslatable() error {

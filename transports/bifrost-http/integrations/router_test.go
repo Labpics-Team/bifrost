@@ -2443,6 +2443,7 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 		{name: "Gemini stored search", required: true, body: `{"contents":[{"parts":[{"text":"find"}]}],"tools":[{"fileSearch":{"fileSearchStoreNames":["fileSearchStores/private"]}}]}`},
 		{name: "Gemini speech stored search", required: true, requestType: schemas.SpeechRequest, body: `{"contents":[{"parts":[{"text":"speak"}]}],"tools":[{"file_search":{"file_search_store_names":["fileSearchStores/private"]}}],"generationConfig":{"responseModalities":["AUDIO"]}}`},
 		{name: "Interactions plain", interactions: true, affinity: schemas.RequestAffinityPortable, body: `{"model":"gemini/gemini-2.5-flash","input":"hello"}`},
+		{name: "Interactions cached content", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","cached_content":"cachedContents/stored"}`},
 		{name: "Interactions continuation", interactions: true, required: true, affinity: schemas.RequestAffinityContinuation, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","previous_interaction_id":"stored"}`},
 		{name: "Interactions environment", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","environment":"env-stored"}`},
 		{name: "Interactions continuation with environment", interactions: true, required: true, affinity: schemas.RequestAffinityRequired, body: `{"model":"gemini/gemini-2.5-flash","input":"hello","previous_interaction_id":"stored","environment_id":"env-stored"}`},
@@ -2508,6 +2509,10 @@ func TestNativeRequestPlacementSurvivesNormalization(t *testing.T) {
 					require.Equal(t, tc.affinity, plugin.affinity)
 				}
 				require.Equal(t, tc.required, plugin.required, "conversion changed whether the request can move to another credential")
+				if tc.name == "Interactions cached content" {
+					require.Equal(t, "cachedContents/stored", plugin.request.ResponsesRequest.Params.ExtraParams["cached_content"])
+					require.Contains(t, string(plugin.request.ResponsesRequest.RawRequestBody), `"cached_content":"cachedContents/stored"`)
+				}
 				if tc.requestType != "" {
 					wantType := tc.requestType
 					if stream {

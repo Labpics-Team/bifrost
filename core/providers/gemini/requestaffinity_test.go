@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -45,6 +46,9 @@ func TestNativeRequestAffinity(t *testing.T) {
 		{"count envelope", "count", `{"generateContentRequest":{"contents":[{"parts":[{"fileData":{"fileUri":"gs://bucket/file"}}]}]}}`, schemas.RequestAffinityRequired},
 		{"count flat", "count", `{"contents":[{"parts":[{"text":"hi"}]}]}`, schemas.RequestAffinityPortable},
 		{"plain interaction", "interaction", `{"model":"gemini","input":"hi"}`, schemas.RequestAffinityPortable},
+		{"interaction cached content", "interaction", `{"model":"gemini","input":"hi","cached_content":"cachedContents/stored"}`, schemas.RequestAffinityRequired},
+		{"interaction cached continuation", "interaction", `{"model":"gemini","input":"hi","previous_interaction_id":"stored","cached_content":"cachedContents/stored"}`, schemas.RequestAffinityRequired},
+		{"interaction empty cached content", "interaction", `{"model":"gemini","input":"hi","cached_content":""}`, schemas.RequestAffinityPortable},
 		{"readable interaction", "interaction", `{"model":"gemini","input":"hi","previous_interaction_id":"stored"}`, schemas.RequestAffinityContinuation},
 		{"interaction environment", "interaction", `{"model":"gemini","input":"hi","previous_interaction_id":"stored","environment":"env-stored"}`, schemas.RequestAffinityRequired},
 		{"interaction environment id", "interaction", `{"model":"gemini","input":"hi","environment_id":"env-stored"}`, schemas.RequestAffinityRequired},
@@ -97,6 +101,58 @@ func BenchmarkNativeRequestAffinity(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				tc.request.RequestAffinity()
+			}
+		})
+	}
+}
+
+// TestInteractionsContinuationMatches covers the native input union and the
+// forwarding switches that decide which representation a placement read covers.
+func TestInteractionsContinuationMatches(t *testing.T) {
+	for _, tc := range []struct {
+		name, body                            string
+		typed, otherHistory, required, reader bool
+		want                                  bool
+	}{
+		{name: "string", body: `{"input":"continue","previous_interaction_id":"stored"}`, want: true},
+		{name: "object", body: `{"input":{"type":"text","text":"continue"},"previous_interaction_id":"stored"}`, want: true},
+		{name: "nested array", body: `{"input":[{"type":"user_input","content":[{"type":"text","text":"continue"}]}],"previous_interaction_id":"stored"}`, want: true},
+		{name: "ordinary tool data", body: `{"input":[{"type":"function_call","name":"read","id":"call","arguments":{"cached_content":"a literal","future_state":{"id":"a literal"}}}],"previous_interaction_id":"stored"}`, want: true},
+		{name: "unknown nested field", body: `{"input":[{"type":"user_input","content":[{"type":"text","text":"continue","future_state":"opaque"}]}],"previous_interaction_id":"stored"}`},
+		{name: "unknown object field", body: `{"input":{"type":"text","text":"continue","future_state":"opaque"},"previous_interaction_id":"stored"}`},
+		{name: "case variant", body: `{"input":"continue","previous_interaction_id":"stored","Previous_Interaction_ID":"other"}`},
+		{name: "malformed body", body: `{"previous_interaction_id":`},
+		{name: "empty raw body"},
+		{name: "inactive raw body", body: `{"previous_interaction_id":"other"}`, typed: true, want: true},
+		{name: "other recorded parent", body: `{"input":"continue","previous_interaction_id":"stored"}`, otherHistory: true},
+		{name: "required history", body: `{"input":"continue","previous_interaction_id":"stored"}`, required: true},
+		{name: "unread body reader", body: `{"input":"continue","previous_interaction_id":"stored"}`, reader: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, !tc.typed)
+			if tc.otherHistory {
+				ctx.RequireRequestContinuation("other")
+			}
+			if tc.required {
+				ctx.RequireRequestAffinity()
+			}
+			reader := strings.NewReader(tc.body)
+			if tc.reader {
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, reader)
+			}
+			request := &schemas.BifrostResponsesRequest{
+				Model:          "gemini-3.8-flash",
+				Params:         &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("stored")},
+				RawRequestBody: []byte(tc.body),
+			}
+			if got := InteractionsContinuationMatches(ctx, request); got != tc.want {
+				t.Fatalf("placement covers dispatched body = %t, want %t", got, tc.want)
+			}
+			if reader.Len() != len(tc.body) || string(request.RawRequestBody) != tc.body {
+				t.Fatal("placement inspection changed the forwarded body")
 			}
 		})
 	}

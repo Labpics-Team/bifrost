@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -5408,6 +5411,284 @@ func TestSessionOriginOwnedStreamCommitsAtCallerHandoff(t *testing.T) {
 						t.Errorf("context lifecycle: request=%v caller=%v client=%v", requestCtx.Err(), ctx.Err(), client.ctx.Err())
 					}
 				})
+			})
+		}
+	}
+}
+
+// A placement read must cover the native body after hooks. The typed projection
+// alone cannot authorize another key to receive a changed parent or opaque state.
+func TestSessionVertexNativeContinuationPlacement(t *testing.T) {
+	const model = "gemini-3.8-flash"
+	const originalBody = `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin"}`
+	for _, tc := range []struct {
+		name, body, rewrite string
+		extra               map[string]any
+		passthrough         bool
+		wantParent          string
+		wantSignature       bool
+		noReference         bool
+		disabled            bool
+		wantKey             string
+		wantReads           int
+		wantStatus          int
+	}{
+		{name: "typed continuation", wantKey: "b", wantReads: 2},
+		{name: "typed parent overlay", extra: map[string]any{"previous_interaction_id": "v1_changed"}, passthrough: true, wantParent: "v1_changed", wantKey: "a"},
+		{name: "typed opaque input overlay", extra: map[string]any{"input": json.RawMessage(`[{"type":"thought","signature":"opaque","summary":[]}]`)}, passthrough: true, wantSignature: true, wantKey: "a"},
+		{name: "typed overlay not forwarded", extra: map[string]any{"previous_interaction_id": "v1_changed"}, wantKey: "b", wantReads: 2},
+		{name: "typed native generation parameter", extra: map[string]any{"seed": 12}, passthrough: true, wantKey: "b", wantReads: 2},
+		{name: "matching native continuation", body: originalBody, wantKey: "b", wantReads: 2},
+		{name: "native cached content added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","cached_content":"cachedContents/cache-a"}`, wantKey: "a"},
+		{name: "native cached content without parent", body: `{"model":"gemini-3.8-flash","input":"continue","cached_content":"cachedContents/cache-a"}`, noReference: true, wantKey: "a"},
+		{name: "native unmodeled top level state added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","future_state":"opaque"}`, wantKey: "a"},
+		{name: "native unmodeled item state added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":[{"type":"text","text":"continue","future_state":"opaque"}],"previous_interaction_id":"v1_origin"}`, wantKey: "a"},
+		{name: "native unmodeled tool state added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","tools":[{"type":"function","name":"read","future_state":"opaque"}],"previous_interaction_id":"v1_origin"}`, wantKey: "a"},
+		{name: "native parent changed by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_changed"}`, wantKey: "a"},
+		{name: "native parent removed by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue"}`, wantKey: "a"},
+		{name: "native opaque token added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","continuation_token":"opaque"}`, wantKey: "a"},
+		{name: "native environment added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","environment_id":"environment"}`, wantKey: "a"},
+		{name: "native signed history added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":[{"type":"thought","signature":"opaque","summary":[]}],"previous_interaction_id":"v1_origin"}`, wantKey: "a"},
+		{name: "native unknown item added by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":[{"type":"future_state","id":"opaque"}],"previous_interaction_id":"v1_origin"}`, wantKey: "a"},
+		{name: "unavailable native parent changed by hook", body: originalBody, rewrite: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_changed"}`, disabled: true, wantStatus: http.StatusConflict},
+		{name: "original native opaque state removed by hook", body: `{"model":"gemini-3.8-flash","input":"continue","previous_interaction_id":"v1_origin","continuation_token":"opaque"}`, rewrite: originalBody, disabled: true, wantStatus: http.StatusConflict},
+	} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, streaming), func(t *testing.T) {
+				type sentRequest struct{ key, path, body string }
+				var mu sync.Mutex
+				var reads, creates []sentRequest
+				var invalid []string
+				upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/token" {
+						_ = r.ParseForm()
+						_, _ = fmt.Fprintf(w, `{"access_token":"key-%s","token_type":"Bearer","expires_in":3600}`, r.Form.Get("client_id"))
+						return
+					}
+					body, err := io.ReadAll(r.Body)
+					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer key-")
+					sent := sentRequest{key: key, path: r.URL.Path, body: string(body)}
+					mu.Lock()
+					if err != nil {
+						invalid = append(invalid, err.Error())
+					}
+					switch r.Method {
+					case http.MethodGet:
+						reads = append(reads, sent)
+					case http.MethodPost:
+						creates = append(creates, sent)
+					default:
+						invalid = append(invalid, "unexpected method "+r.Method)
+					}
+					attempts := 0
+					for _, create := range creates {
+						if create.key == key {
+							attempts++
+						}
+					}
+					mu.Unlock()
+					if r.Method == http.MethodGet {
+						if key != "b" || !strings.HasSuffix(r.URL.Path, "/interactions/v1_origin") {
+							w.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(w, `{"error":{"code":404,"message":"not found","status":"NOT_FOUND"}}`)
+							return
+						}
+						_, _ = io.WriteString(w, `{"id":"v1_origin","status":"completed","model":"`+model+`","steps":[]}`)
+						return
+					}
+					if attempts == 1 {
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = io.WriteString(w, `{"error":{"code":429,"message":"synthetic rate limit","status":"RESOURCE_EXHAUSTED"}}`)
+						return
+					}
+					response := `{"id":"v1_next","object":"interaction","status":"completed","model":"` + model + `","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}]}`
+					if streaming {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprintf(w, "data: {\"event_type\":\"interaction.completed\",\"interaction\":%s}\n\n", response)
+						return
+					}
+					_, _ = io.WriteString(w, response)
+				}))
+				defer upstream.Close()
+
+				// Both native generation and OAuth use the provider's ordinary
+				// proxy contract; no test-only provider or auth implementation.
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodConnect {
+						http.Error(w, "expected CONNECT", http.StatusBadGateway)
+						return
+					}
+					target, err := net.Dial("tcp", upstream.Listener.Addr().String())
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadGateway)
+						return
+					}
+					defer target.Close()
+					downstream, buffered, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						return
+					}
+					defer downstream.Close()
+					_, _ = io.WriteString(downstream, "HTTP/1.1 200 Connection established\r\n\r\n")
+					copied := make(chan struct{})
+					go func() {
+						_, _ = io.Copy(target, buffered)
+						_ = target.Close()
+						close(copied)
+					}()
+					_, _ = io.Copy(downstream, target)
+					_ = downstream.Close()
+					<-copied
+				}))
+				defer proxy.Close()
+
+				account := NewMockAccount()
+				account.AddProvider(schemas.Vertex, 1, 10)
+				config := account.configs[schemas.Vertex]
+				config.NetworkConfig.InsecureSkipVerify = true
+				config.NetworkConfig.AllowPrivateNetwork = true
+				config.NetworkConfig.MaxRetries = 1
+				config.NetworkConfig.RetryBackoffInitial = time.Millisecond
+				config.NetworkConfig.RetryBackoffMax = time.Millisecond
+				config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)}
+				var keys []schemas.Key
+				for _, id := range []string{"a", "b"} {
+					keys = append(keys, schemas.Key{ID: id, Name: id, Weight: 1, Models: schemas.WhiteList{"*"}, Enabled: schemas.Ptr(id != "a" || !tc.disabled),
+						VertexKeyConfig: &schemas.VertexKeyConfig{
+							ProjectID: *schemas.NewSecretVar("project-" + id), Region: *schemas.NewSecretVar("global"),
+							AuthCredentials: *schemas.NewSecretVar(`{"type":"authorized_user","client_id":"` + id + `","client_secret":"synthetic","refresh_token":"synthetic"}`),
+						}})
+				}
+				account.SetKeysForProvider(schemas.Vertex, keys)
+				kv := newMockKVStore()
+				client := scenarioClient(t, account, nil, kv)
+				client.keySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+					return keys[0], nil
+				}
+				ctx := sessionCtx("vertex-native-placement")
+				defer ctx.Cancel()
+				bindingKey := SessionStateKey(ctx, SessionStateKindKey, string(schemas.Vertex), model)
+				_ = kv.SetWithTTL(bindingKey, "a", time.Hour)
+				request := &schemas.BifrostResponsesRequest{
+					Provider: schemas.Vertex, Model: model,
+					Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("v1_origin")},
+					Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+				}
+				if tc.noReference {
+					request.Params.PreviousResponseID = nil
+				}
+				request.Params.ExtraParams = tc.extra
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, tc.passthrough)
+				if tc.body != "" {
+					var native gemini.GeminiInteractionsRequest
+					if err := schemas.Unmarshal([]byte(tc.body), &native); err != nil {
+						t.Fatal(err)
+					}
+					ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
+					ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, native.RequestAffinity())
+					request.RawRequestBody = []byte(tc.body)
+				}
+				var hookCalls atomic.Int32
+				if tc.rewrite != "" {
+					plugin := &sessionContinuationHook{name: "rewrite-native-continuation"}
+					plugin.pre = func(_ *schemas.BifrostContext, request *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+						hookCalls.Add(1)
+						request.ResponsesRequest.RawRequestBody = []byte(tc.rewrite)
+						return request, nil, nil
+					}
+					if err := client.ReloadPlugin(plugin, []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var bifrostErr *schemas.BifrostError
+				if streaming {
+					var chunks chan *schemas.BifrostStreamChunk
+					chunks, bifrostErr = client.ResponsesStreamRequest(ctx, request)
+					if bifrostErr == nil {
+						for chunk := range chunks {
+							if chunk.BifrostError != nil {
+								bifrostErr = chunk.BifrostError
+							}
+						}
+					}
+				} else {
+					_, bifrostErr = client.ResponsesRequest(ctx, request)
+				}
+				if tc.wantStatus == 0 {
+					if bifrostErr != nil {
+						t.Errorf("native continuation failed: %s", bifrostErr.GetErrorString())
+					}
+				} else if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.wantStatus ||
+					bifrostErr.Type == nil || *bifrostErr.Type != "session_affinity_unavailable" {
+					t.Errorf("want placement refusal %d, got %+v", tc.wantStatus, bifrostErr)
+				}
+				if tc.rewrite != "" && hookCalls.Load() != 1 {
+					t.Errorf("hook calls = %d, want 1", hookCalls.Load())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if len(invalid) != 0 {
+					t.Errorf("invalid upstream requests: %v", invalid)
+				}
+				if len(reads) != tc.wantReads {
+					t.Errorf("placement reads = %+v, want %d", reads, tc.wantReads)
+				}
+				wantCreates := 2
+				if tc.wantStatus != 0 {
+					wantCreates = 0
+				}
+				if len(creates) != wantCreates {
+					t.Errorf("generation attempts = %+v, want %d", creates, wantCreates)
+				}
+				for i, sent := range creates {
+					if sent.key != tc.wantKey || sent.path != "/v1beta1/projects/project-"+tc.wantKey+"/locations/global/interactions" {
+						t.Errorf("generation %d reached key %q at %q, want %q", i, sent.key, sent.path, tc.wantKey)
+					}
+					if tc.body == "" {
+						var native struct {
+							Previous string          `json:"previous_interaction_id"`
+							Input    json.RawMessage `json:"input"`
+						}
+						if err := json.Unmarshal([]byte(sent.body), &native); err != nil {
+							t.Errorf("generation %d has invalid native body: %v", i, err)
+						}
+						wantParent := tc.wantParent
+						if wantParent == "" {
+							wantParent = "v1_origin"
+						}
+						if native.Previous != wantParent {
+							t.Errorf("generation %d sent parent %q, want %q", i, native.Previous, wantParent)
+						}
+						if tc.wantSignature && !strings.Contains(string(native.Input), `"signature":"opaque"`) {
+							t.Errorf("generation %d lost the fixture's opaque overlay: %s", i, native.Input)
+						}
+					}
+					if tc.body != "" {
+						wantBody := tc.body
+						if tc.rewrite != "" {
+							wantBody = tc.rewrite
+						}
+						if streaming {
+							wantBody = strings.TrimSuffix(wantBody, "}") + `,"stream":true}`
+						}
+						if sent.body != wantBody {
+							t.Errorf("generation %d changed native bytes:\ngot  %s\nwant %s", i, sent.body, wantBody)
+						}
+					}
+					if i > 0 && sent.body != creates[0].body {
+						t.Errorf("retry changed body bytes: %q != %q", sent.body, creates[0].body)
+					}
+				}
+				wantBinding := tc.wantKey
+				if tc.wantStatus != 0 {
+					wantBinding = "a"
+				}
+				if bound, _ := SessionStateString(kv, bindingKey); bound != wantBinding {
+					t.Errorf("binding = %q, want %q", bound, wantBinding)
+				}
 			})
 		}
 	}

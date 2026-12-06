@@ -141,6 +141,9 @@ func (provider *VertexProvider) ContinuationKeys(ctx *schemas.BifrostContext, re
 // the previous interaction successfully. Only the credential used for that read
 // has established access; a shared location does not establish access for others.
 func (provider *VertexProvider) ResolveContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError) {
+	if len(keys) == 0 || !gemini.InteractionsContinuationMatches(ctx, request) {
+		return keys, false, nil
+	}
 	return provider.continuationKeys(ctx, request, keys, true)
 }
 

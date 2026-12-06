@@ -12307,7 +12307,9 @@ type continuationKeyPlacer interface {
 }
 
 // A provider reports true only after reading the requested stored turn in the
-// returned pool. Implementing the interface alone is not a placement proof.
+// returned pool and confirming that its dispatched body carries that reference
+// without other native state. A typed projection alone does not establish this
+// for raw forwarding. Implementing the interface alone is not a placement proof.
 type continuationPlacementResolver interface {
 	ResolveContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, bool, *schemas.BifrostError)
 }
