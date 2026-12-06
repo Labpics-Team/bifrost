@@ -377307,6 +377307,152 @@
           }
         }
       ]
+    },
+    {
+      "name": "428. OpenAI native encrypted reasoning recovery preserves compaction (reasoning-recovery-fixture) [SERIAL]",
+      "description": "Offline provider fixture. The original request receives a structured encrypted-content refusal; the retried request succeeds only when the opaque context window and visible summary survive. The streaming variant uses a nested code-only response.failed event. Counters prove exactly one original and one repaired request for each mode.",
+      "item": [
+        {
+          "name": "428.1 reasoning-recovery-fixture reset",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8791/__reset"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('fixture counters reset', function () { pm.expect(pm.response.json().data[0].reset).to.equal(true); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "428.2 openai/gpt-5-pro reasoning-recovery-fixture unary",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5-pro\",\"instructions\":\"reasoning-recovery-fixture\",\"max_output_tokens\":16,\"input\":[{\"type\":\"compaction\",\"id\":\"cmp_fixture_window\",\"encrypted_content\":\"fixture-window\"},{\"role\":\"user\",\"content\":\"run the tests\"},{\"type\":\"reasoning\",\"id\":\"rs_fixture_foreign\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"fixture summary\"}],\"encrypted_content\":\"fixture-foreign-token\"}]}"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native recovery returned completed response', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); pm.expect(pm.response.json().status).to.equal('completed'); });",
+                  "pm.test('native recovery returned useful output', function () { pm.expect(pm.response.json().output.some(function (item) { return item.type === 'message' && item.content.some(function (part) { return part.text === 'hello'; }); })).to.equal(true); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "428.3 openai/gpt-5-pro reasoning-recovery-fixture SSE",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5-pro\",\"instructions\":\"reasoning-recovery-fixture\",\"max_output_tokens\":16,\"input\":[{\"type\":\"compaction\",\"id\":\"cmp_fixture_window\",\"encrypted_content\":\"fixture-window\"},{\"role\":\"user\",\"content\":\"run the tests\"},{\"type\":\"reasoning\",\"id\":\"rs_fixture_foreign\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"fixture summary\"}],\"encrypted_content\":\"fixture-foreign-token\"}],\"stream\":true}"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native SSE recovery completed with useful output', function () { var body = pm.response.text(); pm.expect(pm.response.code, body).to.equal(200); pm.expect(body).to.include('response.output_text.delta'); pm.expect(body).to.include('response.completed'); pm.expect(body).to.not.include('response.failed'); pm.expect(body).to.include('hello'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "428.4 reasoning-recovery-fixture one attempt plus one recovery",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8791/__hits"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var hits = pm.response.json().data[0].hits;",
+                  "['unary', 'stream'].forEach(function (mode) { pm.test(mode + ' exact refusal and recovery counts', function () { pm.expect(hits['reasoning-recovery-' + mode + '-refused']).to.equal(1); pm.expect(hits['reasoning-recovery-' + mode + '-accepted']).to.equal(1); }); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

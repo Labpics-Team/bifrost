@@ -9,6 +9,7 @@
       "TestSQLiteFilterIndexesPreserveResultsAndCoverQueries"
     ],
     "github.com/maximhq/bifrost/core/providers/openai": [
+      "TestResponsesStreamError_CarriesGatewayStatus",
       "TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID",
       "TestToOpenAIResponsesRequest_NamedOutputCallIDVariants",
       "TestToOpenAIResponsesRequest_StripsGeminiResidueFromResponsesInput",

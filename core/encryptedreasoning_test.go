@@ -3702,7 +3702,13 @@ func TestNativeReasoningRecoveryPreservesCompaction(t *testing.T) {
 						t.Errorf("unexpected upstream route or credential: %s %s", r.Method, r.URL.Path)
 					}
 					if tc.refusal != "" && attempt == 1 {
-						writeJSON(w, http.StatusBadRequest, tc.refusal)
+						if mode == "stream" && tc.refusal == codeOnly {
+							// OpenAI Responses can report a semantic 400 after HTTP 200.
+							// A nested error code may be the only machine-readable signal.
+							sseHandler(`{"type":"response.failed","response":{"id":"resp_failed","object":"response","status":"failed","error":{"code":"invalid_encrypted_content","message":"Provider returned error"}}}`)(w, r)
+						} else {
+							writeJSON(w, http.StatusBadRequest, tc.refusal)
+						}
 						return
 					}
 					switch mode {
