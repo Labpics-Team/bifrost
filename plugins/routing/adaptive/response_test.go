@@ -2,6 +2,7 @@ package adaptive
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -337,6 +338,39 @@ func TestAdaptiveOutputEncryptedReasoningMatchesNative(t *testing.T) {
 		native := []byte(`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"` + encrypted + `"}}`)
 		if got, want := typed.HasStreamOutput(), openai.HasOpenAIPassthroughOutput(native); got != want || got != (encrypted != "") {
 			t.Fatalf("encrypted reasoning=%q typed output=%v native output=%v", encrypted, got, want)
+		}
+	}
+}
+
+func TestAdaptiveOutputAnthropicSignatureMatchesNative(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+	}{
+		{"delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIGNATURE"}}`},
+		{"part", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"SIGNATURE"}}`},
+	} {
+		for _, signature := range []string{"", "opaque-signature"} {
+			t.Run(tc.name+"/"+signature, func(t *testing.T) {
+				native := []byte(strings.ReplaceAll(tc.event, "SIGNATURE", signature))
+				var event anthropic.AnthropicStreamEvent
+				if err := json.Unmarshal(native, &event); err != nil {
+					t.Fatal(err)
+				}
+				state := anthropic.AcquireAnthropicResponsesStreamState()
+				defer anthropic.ReleaseAnthropicResponsesStreamState(state)
+				responses, err, end := event.ToBifrostResponsesStream(context.Background(), 0, state)
+				if err != nil || end {
+					t.Fatalf("signature conversion failed: err=%+v end=%v", err, end)
+				}
+				got := false
+				for _, response := range responses {
+					got = got || (&schemas.BifrostResponse{ResponsesStreamResponse: response}).HasStreamOutput()
+				}
+				want := signature != ""
+				if raw := anthropic.HasAnthropicPassthroughOutput(native); got != want || raw != want {
+					t.Fatalf("signature=%q typed output=%v native output=%v, want %v", signature, got, raw, want)
+				}
+			})
 		}
 	}
 }

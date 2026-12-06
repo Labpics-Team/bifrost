@@ -14,6 +14,7 @@ func (result *BifrostResponse) HasStreamOutput() bool {
 	if r := result.ResponsesStreamResponse; r != nil {
 		if streamOutputHasText(r.Delta) || streamOutputHasText(r.Text) || streamOutputHasText(r.Refusal) || streamOutputHasText(r.Arguments) ||
 			streamOutputHasText(r.Input) || streamOutputHasText(r.Command) || streamOutputHasText(r.Diff) || streamOutputHasText(r.PartialImageB64) ||
+			streamOutputHasText(r.Signature) ||
 			len(r.SearchResults) > 0 || len(r.Videos) > 0 || len(r.Citations) > 0 {
 			return true
 		}
@@ -87,7 +88,7 @@ func (result *BifrostResponse) HasStreamOutput() bool {
 func streamOutputHasText(value *string) bool { return value != nil && *value != "" }
 
 func responsePartHasStreamOutput(part ResponsesMessageContentBlock) bool {
-	return streamOutputHasText(part.Text) || streamOutputHasText(part.EncryptedContent) ||
+	return streamOutputHasText(part.Text) || streamOutputHasText(part.EncryptedContent) || streamOutputHasText(part.Signature) ||
 		part.Audio != nil && part.Audio.Data != "" ||
 		part.ResponsesInputMessageContentBlockImage != nil && streamOutputHasText(part.ImageURL) ||
 		part.ResponsesOutputMessageContentRefusal != nil && part.Refusal != "" ||
