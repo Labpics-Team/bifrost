@@ -13,14 +13,18 @@ import (
 // A same-key compatibility repair may strip a rejected token. That does not
 // grant permission to move the original stateful request to another origin.
 func requestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
-	if ctx.RequestRequiresAffinity() {
+	if ctx == nil {
+		return RequestRequiresAffinity(nil, req)
+	}
+	if ctx.RequestAffinity() == schemas.RequestAffinityRequired {
 		return true
 	}
-	required := RequestRequiresAffinity(ctx, req)
-	if required {
+	if reference := requestContinuationReference(ctx, req); reference != "" {
+		ctx.RequireRequestContinuation(reference)
+	} else if RequestRequiresAffinity(ctx, req) {
 		ctx.RequireRequestAffinity()
 	}
-	return required
+	return ctx.RequestRequiresAffinity()
 }
 
 // A reused or derived context begins a new logical request before any routing
@@ -46,7 +50,7 @@ func RequestRequiresAffinity(ctx *schemas.BifrostContext, req *schemas.BifrostRe
 	if rawRequestAffinity(ctx) != schemas.RequestAffinityPortable {
 		return true
 	}
-	return typedRequestRequiresAffinity(req)
+	return typedRequestRequiresAffinity(req, nil)
 }
 
 // Raw forwarding and the typed projection are independent sources of state.
@@ -65,7 +69,35 @@ func rawRequestAffinity(ctx *schemas.BifrostContext) schemas.RequestAffinity {
 	return affinity
 }
 
-func typedRequestRequiresAffinity(req *schemas.BifrostRequest) bool {
+// The provider's placement contract covers one previous response, not other
+// state carried beside it or introduced earlier in the hook chain.
+func requestHasOnlyContinuationReference(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	reference := requestContinuationReference(ctx, req)
+	return reference != "" && ctx.RequestAllowsContinuationPlacement(reference)
+}
+
+// requestContinuationReference classifies only the current payload. Retaining
+// it is separate so the public classifier remains pure and hooks cannot erase
+// constraints that an earlier payload established.
+func requestContinuationReference(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) string {
+	if req == nil || req.ResponsesRequest == nil || req.ResponsesRequest.Params == nil ||
+		!affinityReference(req.ResponsesRequest.Params.PreviousResponseID) {
+		return ""
+	}
+	switch rawRequestAffinity(ctx) {
+	case schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation:
+	default:
+		return ""
+	}
+	if typedRequestRequiresAffinity(req, req.ResponsesRequest) {
+		return ""
+	}
+	return *req.ResponsesRequest.Params.PreviousResponseID
+}
+
+// continuation, when set, accounts only for that request's previous response.
+// All other typed fields remain independent placement constraints.
+func typedRequestRequiresAffinity(req *schemas.BifrostRequest, continuation *schemas.BifrostResponsesRequest) bool {
 	if isKeyScopedLookupRequest(req) || isBatchRequestType(req.RequestType) ||
 		isContainerRequestType(req.RequestType) || isCachedContentRequestType(req.RequestType) ||
 		isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest ||
@@ -120,7 +152,7 @@ func typedRequestRequiresAffinity(req *schemas.BifrostRequest) bool {
 			continue
 		}
 		if p := r.Params; p != nil {
-			if affinityReference(p.PreviousResponseID) || p.Conversation != nil || affinityExtraParams(p.ExtraParams) {
+			if r != continuation && affinityReference(p.PreviousResponseID) || p.Conversation != nil || affinityExtraParams(p.ExtraParams) {
 				return true
 			}
 			for _, tool := range p.Tools {

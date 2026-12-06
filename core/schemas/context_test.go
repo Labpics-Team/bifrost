@@ -1036,3 +1036,106 @@ func TestRequestAffinityRequirementScope(t *testing.T) {
 		t.Fatal("new logical request inherited a later parent requirement")
 	}
 }
+
+func TestRequestContinuationAffinity(t *testing.T) {
+	t.Run("one unchanged reference can be placed", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		defer ctx.Cancel()
+		ctx.ResetRequestAffinity()
+		ctx.RequireRequestContinuation("response-a")
+		ctx.RequireRequestContinuation("response-a")
+		if ctx.RequestAffinity() != RequestAffinityContinuation || !ctx.RequestRequiresAffinity() ||
+			!ctx.RequestAllowsContinuationPlacement("response-a") || ctx.RequestAllowsContinuationPlacement("response-b") {
+			t.Fatal("the recorded continuation does not distinguish its exact reference")
+		}
+	})
+
+	for _, references := range [][2]string{{"response-a", "response-b"}, {"response-b", "response-a"}} {
+		t.Run("different references "+references[0], func(t *testing.T) {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			defer ctx.Cancel()
+			for _, reference := range references {
+				ctx.RequireRequestContinuation(reference)
+			}
+			ctx.RequireRequestContinuation(references[0])
+			if ctx.RequestAffinity() != RequestAffinityRequired ||
+				ctx.RequestAllowsContinuationPlacement("response-a") || ctx.RequestAllowsContinuationPlacement("response-b") {
+				t.Fatal("restoring an earlier reference weakened the accumulated placement requirement")
+			}
+		})
+	}
+
+	t.Run("other state cannot become a continuation", func(t *testing.T) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		defer ctx.Cancel()
+		ctx.RequireRequestContinuation("response-a")
+		ctx.RequireRequestAffinity()
+		ctx.RequireRequestContinuation("response-a")
+		if ctx.RequestAffinity() != RequestAffinityRequired || ctx.RequestAllowsContinuationPlacement("response-a") {
+			t.Fatal("a continuation lookup was allowed to cover other provider state")
+		}
+		ctx.ResetRequestAffinity()
+		ctx.RequireRequestContinuation("")
+		if ctx.RequestAffinity() != RequestAffinityRequired {
+			t.Fatal("an empty reference established a resolvable placement")
+		}
+	})
+
+	t.Run("a new child request masks inherited state", func(t *testing.T) {
+		parent := NewBifrostContext(context.Background(), NoDeadline)
+		defer parent.Cancel()
+		parent.RequireRequestContinuation("response-a")
+		child := NewBifrostContext(parent, NoDeadline)
+		defer child.Cancel()
+		child.ResetRequestAffinity()
+		parent.RequireRequestContinuation("response-b")
+		if child.RequestRequiresAffinity() || parent.RequestAffinity() != RequestAffinityRequired {
+			t.Fatal("a new request inherited a later parent constraint")
+		}
+		child.RequireRequestContinuation("response-c")
+		if !child.RequestAllowsContinuationPlacement("response-c") || parent.RequestAllowsContinuationPlacement("response-c") {
+			t.Fatal("child continuation writes changed its parent's requirement")
+		}
+	})
+
+	for _, opaque := range []bool{false, true} {
+		name := "concurrent references"
+		if opaque {
+			name = "concurrent opaque state"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			defer ctx.Cancel()
+			ctx.ResetRequestAffinity()
+			ctx.BlockRestrictedWrites()
+			defer ctx.UnblockRestrictedWrites()
+			pluginName := "continuation-observer"
+			scope := ctx.WithPluginScope(&pluginName)
+			defer scope.ReleasePluginScope()
+			var writers sync.WaitGroup
+			start := make(chan struct{})
+			for i := range 3 {
+				writers.Add(1)
+				go func() {
+					defer writers.Done()
+					<-start
+					for range 32 {
+						if opaque && i == 2 {
+							scope.RequireRequestAffinity()
+						} else if i == 0 {
+							ctx.RequireRequestContinuation("response-a")
+						} else {
+							scope.RequireRequestContinuation("response-b")
+						}
+					}
+				}()
+			}
+			close(start)
+			writers.Wait()
+			if ctx.RequestAffinity() != RequestAffinityRequired ||
+				ctx.RequestAllowsContinuationPlacement("response-a") || ctx.RequestAllowsContinuationPlacement("response-b") {
+				t.Fatal("concurrent scoped writes lost a placement constraint")
+			}
+		})
+	}
+}

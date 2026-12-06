@@ -309,10 +309,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	requiresAffinity := false
 	if supportsRequest(ctx) {
 		prepareWorkload(ctx, req)
-		if bifrost.RequestRequiresAffinity(ctx, req) {
-			ctx.RequireRequestAffinity()
-		}
-		requiresAffinity = ctx.RequestRequiresAffinity()
+		requiresAffinity = ctx.RequestRequiresAffinity() || bifrost.RequestRequiresAffinity(ctx, req)
 		if requiresAffinity && provider != "" {
 			return nil // A named origin must not move to an inferred alternative.
 		}

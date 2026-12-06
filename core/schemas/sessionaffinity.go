@@ -78,32 +78,90 @@ type SessionAffinity interface {
 	Observe(ctx *BifrostContext, requested Route, outcome RouteOutcome)
 }
 
-// A request keeps its placement requirement even when a hook or same-key repair
-// removes the state that established it. Core and routing share this one value.
+// A request keeps the placement constraints observed at each hook boundary.
+// One unchanged continuation can be resolved by a provider lookup; other state
+// or a different continuation keeps the original placement.
 type requestAffinityContextKey struct{}
+
+type requestAffinityRequirement struct {
+	previousResponseID string
+}
+
+// Requirements are immutable after construction. The empty reference denotes
+// state that cannot be placed by a previous-response lookup.
+var requiredRequestAffinity = &requestAffinityRequirement{}
+
+// RequestAffinity reports the accumulated constraint of this logical request.
+// Native-body classification and the current typed request are recorded by core.
+func (ctx *BifrostContext) RequestAffinity() RequestAffinity {
+	if ctx == nil {
+		return RequestAffinityPortable
+	}
+	requirement, _ := ctx.Value(requestAffinityContextKey{}).(*requestAffinityRequirement)
+	if requirement == nil {
+		return RequestAffinityPortable
+	}
+	if requirement.previousResponseID != "" {
+		return RequestAffinityContinuation
+	}
+	return RequestAffinityRequired
+}
 
 // RequestRequiresAffinity reports whether this logical request has carried
 // stored or signed provider state. It is independent of session participation.
 func (ctx *BifrostContext) RequestRequiresAffinity() bool {
-	if ctx == nil {
-		return false
-	}
-	required, _ := ctx.Value(requestAffinityContextKey{}).(bool)
-	return required
+	return ctx.RequestAffinity() != RequestAffinityPortable
 }
 
-// RequireRequestAffinity retains the requirement through every attempt and hook.
-// The typed key also permits routing plugins to record it during restricted writes.
-func (ctx *BifrostContext) RequireRequestAffinity() {
-	if ctx != nil && !ctx.RequestRequiresAffinity() {
-		ctx.SetValue(requestAffinityContextKey{}, true)
+// RequestAllowsContinuationPlacement reports whether a lookup for this exact
+// reference can cover the accumulated constraint. Core also classifies the
+// current payload; the absence of a recorded constraint alone proves nothing.
+func (ctx *BifrostContext) RequestAllowsContinuationPlacement(previousResponseID string) bool {
+	if previousResponseID == "" {
+		return false
 	}
+	if ctx == nil {
+		return true
+	}
+	requirement, _ := ctx.Value(requestAffinityContextKey{}).(*requestAffinityRequirement)
+	return requirement == nil || requirement.previousResponseID == previousResponseID
+}
+
+// RequireRequestAffinity retains state that a continuation lookup cannot place.
+// The typed key permits core to record it while plugin writes are restricted.
+func (ctx *BifrostContext) RequireRequestAffinity() {
+	if ctx != nil {
+		ctx.SetValue(requestAffinityContextKey{}, requiredRequestAffinity)
+	}
+}
+
+// RequireRequestContinuation retains one reference without weakening prior
+// state. Different references or any other state require the original placement.
+// The existing context update is atomic across concurrent and scoped writers.
+func (ctx *BifrostContext) RequireRequestContinuation(previousResponseID string) {
+	if ctx == nil {
+		return
+	}
+	if previousResponseID == "" {
+		ctx.RequireRequestAffinity()
+		return
+	}
+	ctx.updateValue(requestAffinityContextKey{}, func(current any) any {
+		requirement, _ := current.(*requestAffinityRequirement)
+		if requirement == nil {
+			return &requestAffinityRequirement{previousResponseID: previousResponseID}
+		}
+		if requirement.previousResponseID == previousResponseID {
+			return requirement
+		}
+		return requiredRequestAffinity
+	})
 }
 
 // ResetRequestAffinity starts a new logical request. It also masks a requirement
 // inherited by a fresh child context without changing the parent's requirement.
 func (ctx *BifrostContext) ResetRequestAffinity() {
 	if ctx != nil {
-		ctx.SetValue(requestAffinityContextKey{}, false)
+		ctx.ClearValue(requestAffinityContextKey{})
 	}
 }

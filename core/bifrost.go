@@ -10510,6 +10510,9 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 	}
 	var shortCircuit *schemas.LLMPluginShortCircuit
 	var err error
+	if len(p.llmPlugins) > 0 {
+		requestRequiresAffinity(ctx, req)
+	}
 	ctx.BlockRestrictedWrites()
 	defer ctx.UnblockRestrictedWrites()
 	for i, plugin := range p.llmPlugins {
@@ -10530,6 +10533,7 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 
 		pluginCtx := ctx.WithPluginScope(&pluginName)
 		req, shortCircuit, err = plugin.PreLLMHook(pluginCtx, req)
+		requestRequiresAffinity(ctx, req)
 		pluginCtx.ReleasePluginScope()
 
 		// End span with appropriate status
@@ -10571,6 +10575,9 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 	if skipPluginPipeline, ok := ctx.Value(schemas.BifrostContextKeySkipPluginPipeline).(bool); ok && skipPluginPipeline {
 		return
 	}
+	if len(p.llmPlugins) > 0 {
+		requestRequiresAffinity(ctx, req)
+	}
 	ctx.BlockRestrictedWrites()
 	for _, plugin := range p.llmPlugins {
 		pluginName := plugin.GetName()
@@ -10585,6 +10592,7 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 
 		pluginCtx := ctx.WithPluginScope(&pluginName)
 		err := plugin.PreRequestHook(pluginCtx, req)
+		requestRequiresAffinity(ctx, req)
 		pluginCtx.ReleasePluginScope()
 
 		if err != nil {
@@ -12273,27 +12281,6 @@ func resolveContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provi
 	}
 	keys, err := narrowContinuationKeys(ctx, provider, req, keys)
 	return keys, false, err
-}
-
-// The provider's placement contract covers the previous response, not unrelated
-// opaque history or resource references carried beside it.
-func requestHasOnlyContinuationReference(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
-	if req == nil || req.ResponsesRequest == nil || req.ResponsesRequest.Params == nil {
-		return false
-	}
-	r := *req.ResponsesRequest
-	p := *r.Params
-	if !affinityReference(p.PreviousResponseID) {
-		return false
-	}
-	switch rawRequestAffinity(ctx) {
-	case schemas.RequestAffinityPortable, schemas.RequestAffinityContinuation:
-	default:
-		return false
-	}
-	p.PreviousResponseID = nil
-	r.Params = &p
-	return !typedRequestRequiresAffinity(&schemas.BifrostRequest{RequestType: req.RequestType, ResponsesRequest: &r})
 }
 
 // keySupportsRequest is the single native predicate for selectable credentials.

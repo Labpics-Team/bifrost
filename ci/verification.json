@@ -250,6 +250,7 @@
       "TestFasthttpContextChildDeadlineStaysIndependent",
       "TestGatewayAutoExecutionOwnershipIsNotWireData",
       "TestRequestAffinityRequirementScope",
+      "TestRequestContinuationAffinity",
       "TestPassthroughStreamObservationCopy"
     ],
     "github.com/maximhq/bifrost/plugins/governance": [

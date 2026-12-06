@@ -196,8 +196,10 @@ rotate their credentials or try another provider just because the current one
 refused them. A provider's explicit continuation-placement contract can identify
 compatible keys; ordinary naming, configured fallbacks and cache hints cannot.
 When affinity finds that the eligible routing chain or key pool cannot keep a
-known binding, core returns `409 session_affinity_unavailable` before contacting
-another placement. Earlier native admission errors, such as an empty key pool,
+known binding, core returns `409 session_affinity_unavailable` before sending the
+carried generation state to an unconfirmed placement. A provider's read-only
+placement lookup may first check admitted credentials. Earlier native admission
+errors, such as an empty key pool,
 keep their existing status. It does not
 use a forbidden key or strip history to obtain permission to move. A native
 same-key repair keeps the original placement requirement even if that repair

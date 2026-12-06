@@ -641,20 +641,25 @@ func TestSessionStatefulUnavailablePlacementRefusesBeforeDispatch(t *testing.T) 
 // The provider's confirmed placement is used both when admitting a continuation
 // and when retrying it. A narrowed pool without that confirmation proves neither.
 func TestSessionContinuationPlacement(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		bound        bool
-		disabled     bool
-		single       bool
-		opaque       bool
-		keep         string
-		placed       bool
-		wantStatus   int
-		wantKeys     []string
-		wantBinding  string
-		wantResolves int
-	}{
+	type testCase struct {
+		name           string
+		bound          bool
+		disabled       bool
+		single         bool
+		opaque         bool
+		keep           string
+		placed         bool
+		wantStatus     int
+		wantKeys       []string
+		wantBinding    string
+		wantResolves   int
+		phase, rewrite string
+		noReference    bool
+		raw            bool
+	}
+	cases := []testCase{
 		{name: "confirmed origin", bound: true, keep: "bc", placed: true, wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
+		{name: "raw confirmed origin", bound: true, raw: true, keep: "bc", placed: true, wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
 		{name: "confirmed origin replaces unavailable binding", bound: true, disabled: true, keep: "bc", placed: true, wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
 		{name: "single remaining key needs confirmation", bound: true, disabled: true, single: true, keep: "b", placed: true, wantKeys: []string{"b"}, wantBinding: "b", wantResolves: 1},
 		{name: "unconfirmed unavailable binding", bound: true, disabled: true, wantStatus: http.StatusConflict, wantBinding: "a", wantResolves: 1},
@@ -663,15 +668,46 @@ func TestSessionContinuationPlacement(t *testing.T) {
 		{name: "unconfirmed cold session holds its first key", wantStatus: http.StatusTooManyRequests, wantKeys: []string{"a", "a"}, wantResolves: 1},
 		{name: "unconfirmed narrowing cannot move a binding", bound: true, keep: "bc", wantStatus: http.StatusConflict, wantBinding: "a", wantResolves: 1},
 		{name: "unrelated opaque state is not placed", bound: true, opaque: true, placed: true, wantStatus: http.StatusTooManyRequests, wantKeys: []string{"a", "a"}, wantBinding: "a"},
-	} {
+	}
+	for _, phase := range []string{"pre_request", "pre_llm"} {
+		for _, tc := range []testCase{
+			{name: "removed opaque history", opaque: true, rewrite: "remove_opaque"},
+			{name: "changed continuation", rewrite: "change_reference"},
+			{name: "changed then restored continuation", rewrite: "restore_reference"},
+			{name: "added then removed opaque history", rewrite: "transient_opaque"},
+			{name: "nonblocking hook error retains opaque history", rewrite: "error_opaque"},
+			{name: "portable request carried opaque history", rewrite: "portable_opaque", noReference: true},
+			{name: "same continuation restored", rewrite: "restore_same", keep: "bc", wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
+			{name: "raw continuation loses typed identity", rewrite: "restore_same", raw: true},
+			{name: "first continuation added by hook", rewrite: "add_reference", noReference: true, keep: "bc", wantKeys: []string{"b", "c"}, wantBinding: "c", wantResolves: 1},
+		} {
+			tc.name = "hook history/" + phase + "/" + tc.name
+			tc.phase, tc.bound, tc.placed = phase, true, true
+			if tc.wantResolves == 0 {
+				tc.wantStatus, tc.wantKeys, tc.wantBinding = http.StatusTooManyRequests, []string{"a", "a"}, "a"
+			}
+			cases = append(cases, tc)
+		}
+	}
+	for _, tc := range cases {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
 				var mu sync.Mutex
-				var used []string
+				var used, references []string
+				var opaqueOnWire bool
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sent := make(map[string]json.RawMessage)
+					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					var sentReference string
+					_ = json.Unmarshal(sent["previous_response_id"], &sentReference)
 					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-")
 					mu.Lock()
 					used = append(used, key)
+					references = append(references, sentReference)
+					opaqueOnWire = opaqueOnWire || strings.Contains(string(sent["input"]), "opaque")
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
 					if key == "a" || key == "b" && !tc.single {
@@ -709,6 +745,61 @@ func TestSessionContinuationPlacement(t *testing.T) {
 					_ = kv.SetWithTTL(bindingKey, "a", time.Hour)
 				}
 				client := scenarioClient(t, account, nil, kv)
+
+				var hookCalls atomic.Int32
+				stages := 0
+				if tc.rewrite != "" {
+					stages = 1
+					if tc.rewrite == "restore_reference" || tc.rewrite == "transient_opaque" || tc.rewrite == "error_opaque" || tc.rewrite == "portable_opaque" || tc.rewrite == "restore_same" {
+						stages = 2
+					}
+				}
+				for stage := range stages {
+					mutate := func(request *schemas.BifrostRequest) error {
+						hookCalls.Add(1)
+						r := request.ResponsesRequest
+						switch tc.rewrite {
+						case "remove_opaque":
+							r.Input = r.Input[:1]
+						case "change_reference":
+							r.Params.PreviousResponseID = schemas.Ptr("resp_changed")
+						case "restore_reference":
+							ref := "resp_changed"
+							if stage == 1 {
+								ref = "resp_origin"
+							}
+							r.Params.PreviousResponseID = &ref
+						case "transient_opaque", "error_opaque", "portable_opaque":
+							if stage == 0 {
+								r.Input = append(r.Input, schemas.ResponsesMessage{ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}})
+							} else {
+								r.Input = r.Input[:1]
+							}
+						case "restore_same":
+							r.Params.PreviousResponseID = nil
+							if stage == 1 {
+								r.Params.PreviousResponseID = schemas.Ptr("resp_origin")
+							}
+						case "add_reference":
+							r.Params.PreviousResponseID = schemas.Ptr("resp_origin")
+						}
+						if tc.rewrite == "error_opaque" && stage == 0 {
+							return fmt.Errorf("synthetic nonblocking hook error after adding state")
+						}
+						return nil
+					}
+					plugin := &sessionContinuationHook{name: fmt.Sprintf("continuation-history-%d", stage)}
+					if tc.phase == "pre_request" {
+						plugin.before = func(_ *schemas.BifrostContext, request *schemas.BifrostRequest) error { return mutate(request) }
+					} else {
+						plugin.pre = func(_ *schemas.BifrostContext, request *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+							return request, nil, mutate(request)
+						}
+					}
+					if err := client.ReloadPlugin(plugin, []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				client.keySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
 					return keys[0], nil
 				}
@@ -727,6 +818,20 @@ func TestSessionContinuationPlacement(t *testing.T) {
 				go client.requestWorker(provider, config, pq, wg, "")
 				req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_origin")},
 					Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}}
+				if tc.noReference {
+					req.Params.PreviousResponseID = nil
+				}
+				if tc.raw {
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyAffinity, schemas.RequestAffinityContinuation)
+					var err error
+					req.RawRequestBody, err = json.Marshal(map[string]any{
+						"model": "m", "input": "continue", "previous_response_id": "resp_origin", "stream": stream,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				if tc.opaque {
 					req.Input = append(req.Input, schemas.ResponsesMessage{ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}})
 				}
@@ -755,7 +860,27 @@ func TestSessionContinuationPlacement(t *testing.T) {
 				if !slices.Equal(used, tc.wantKeys) {
 					t.Errorf("upstream keys = %v, want %v", used, tc.wantKeys)
 				}
+				if tc.rewrite != "" {
+					wantReference := "resp_origin"
+					if tc.rewrite == "change_reference" {
+						wantReference = "resp_changed"
+					}
+					if tc.rewrite == "portable_opaque" {
+						wantReference = ""
+					}
+					for _, reference := range references {
+						if reference != wantReference {
+							t.Errorf("native request reference = %q, want %q", reference, wantReference)
+						}
+					}
+					if opaqueOnWire {
+						t.Error("the fixture did not remove the opaque history before dispatch")
+					}
+				}
 				mu.Unlock()
+				if calls := hookCalls.Load(); calls != int32(stages) {
+					t.Errorf("hook calls = %d, want %d", calls, stages)
+				}
 				if got, _ := SessionStateString(kv, bindingKey); got != tc.wantBinding {
 					t.Errorf("binding = %q, want %q", got, tc.wantBinding)
 				}
@@ -766,6 +891,13 @@ func TestSessionContinuationPlacement(t *testing.T) {
 		}
 	}
 }
+
+type sessionContinuationHook struct {
+	sessionNestedRequestPlugin
+	name string
+}
+
+func (p *sessionContinuationHook) GetName() string { return p.name }
 
 type sessionPlacementProvider struct {
 	schemas.Provider
@@ -4940,11 +5072,15 @@ func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
 						defer ctx.Cancel()
 						ctx.SetValue(schemas.BifrostContextKeySessionID, "nested-request-scope")
 						ctx.SetValue(sessionNestedRequestValue{}, "outer")
-						innerContexts := make(chan *schemas.BifrostContext, 1)
+						type innerObservation struct {
+							ctx      *schemas.BifrostContext
+							required bool
+						}
+						innerContexts := make(chan innerObservation, 1)
 						type observation struct {
-							before, after bool
-							outer, inner  *schemas.BifrostContext
-							err           error
+							before, after, innerRequired bool
+							outer, inner                 *schemas.BifrostContext
+							err                          error
 						}
 						observed := make(chan observation, 1)
 						var once sync.Once
@@ -4953,10 +5089,7 @@ func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
 							_, model, _ := request.GetRequestFields()
 							if model == "scope-inner" {
 								hookCtx.SetValue(sessionNestedRequestValue{}, "inner")
-								innerContexts <- hookCtx.Root()
-								if hookCtx.RequestRequiresAffinity() {
-									return fmt.Errorf("portable inner request inherited the outer placement requirement")
-								}
+								innerContexts <- innerObservation{ctx: hookCtx.Root(), required: hookCtx.RequestRequiresAffinity()}
 								return nil
 							}
 							if model != "scope-outer" {
@@ -4981,7 +5114,8 @@ func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
 									}
 								}
 								select {
-								case record.inner = <-innerContexts:
+								case inner := <-innerContexts:
+									record.inner, record.innerRequired = inner.ctx, inner.required
 								default:
 									hookErr = fmt.Errorf("inner request did not reach its native hook")
 								}
@@ -5034,6 +5168,9 @@ func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
 						}
 						if record.before != stateful || record.after != stateful {
 							t.Errorf("outer placement requirement before/after inner request=%v/%v, want %v/%v", record.before, record.after, stateful, stateful)
+						}
+						if record.innerRequired {
+							t.Error("portable inner request inherited the outer placement requirement")
 						}
 						if record.outer != ctx || ctx.Err() != nil {
 							t.Errorf("ordinary explicit caller context changed or was cancelled: same=%v err=%v", record.outer == ctx, ctx.Err())
