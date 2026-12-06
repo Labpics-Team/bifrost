@@ -1099,9 +1099,9 @@ func TestRequestContinuationAffinity(t *testing.T) {
 	})
 
 	for _, opaque := range []bool{false, true} {
-		name := "concurrent references"
+		name, scopedReference := "concurrent references", "response-b"
 		if opaque {
-			name = "concurrent opaque state"
+			name, scopedReference = "concurrent opaque state", "response-a"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := NewBifrostContext(context.Background(), NoDeadline)
@@ -1125,7 +1125,7 @@ func TestRequestContinuationAffinity(t *testing.T) {
 						} else if i == 0 {
 							ctx.RequireRequestContinuation("response-a")
 						} else {
-							scope.RequireRequestContinuation("response-b")
+							scope.RequireRequestContinuation(scopedReference)
 						}
 					}
 				}()

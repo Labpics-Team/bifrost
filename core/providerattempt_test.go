@@ -625,7 +625,8 @@ func TestPassthroughObservationAzureAnthropic(t *testing.T) {
 // not become a structured output/error event or an early stream terminator.
 func TestPassthroughObservationResponseMediaType(t *testing.T) {
 	body := "\xff\xfb\x90\x00" + strings.Repeat("\x00", 4090) +
-		"\n\ndata: {\"type\":\"response.completed\",\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n" +
+		"\n\nevent: error\ndata: " + passthroughMediaTypeError + "\n\n" +
+		"data: {\"type\":\"response.completed\",\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n" +
 		strings.Repeat("\x01", 8192)
 	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure, schemas.Anthropic, schemas.Gemini, schemas.Elevenlabs} {
 		for _, contentType := range []string{"audio/mpeg", "application/octet-stream", "application/x-model-output"} {
@@ -679,6 +680,9 @@ func TestPassthroughObservationResponseMediaType(t *testing.T) {
 					if output != wantOutput || probe.output.Load() != (wantOutput && mode == "observer") {
 						t.Errorf("output=%v attempt_output=%v, want useful=%v mode=%s", output, probe.output.Load(), wantOutput, mode)
 					}
+					if probe.failure.Load() {
+						t.Error("opaque body invented an attempt failure")
+					}
 					if mode == "session" {
 						key := SessionStateKey(ctx, SessionStateKindKey, string(provider), req.Model)
 						if bound, found := SessionStateString(kv, key); !found || bound != "key-a" {
@@ -693,7 +697,6 @@ func TestPassthroughObservationResponseMediaType(t *testing.T) {
 
 func TestPassthroughObservationAudioProtocol(t *testing.T) {
 	output := "event: speech.audio.delta\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"YXVkaW8=\"}\n\n"
-	failure := `{"type":"error","error":{"type":"server_error","message":"synthetic failure"}}`
 	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
 		for _, tc := range []struct {
 			name, contentType, body string
@@ -701,11 +704,11 @@ func TestPassthroughObservationAudioProtocol(t *testing.T) {
 			output, failed, bound   bool
 		}{
 			{"SSE audio", "Text/Event-Stream; charset=UTF-8", output, 200, true, false, true},
-			{"SSE failure", "text/event-stream", "event: error\ndata: " + failure + "\n\n", 200, false, true, false},
-			{"JSON failure", "application/json; charset=utf-8", failure, 200, false, true, false},
-			{"JSON subtype failure", "application/problem+json", failure, 200, false, true, false},
+			{"SSE failure", "text/event-stream", "event: error\ndata: " + passthroughMediaTypeError + "\n\n", 200, false, true, false},
+			{"JSON failure", "application/json; charset=utf-8", passthroughMediaTypeError, 200, false, true, false},
+			{"JSON subtype failure", "application/problem+json", passthroughMediaTypeError, 200, false, true, false},
 			{"SSE preamble", "text/event-stream", responsesMediaTypePreamble, 200, false, false, false},
-			{"headerless SSE failure", "", "event: error\ndata: " + failure + "\n\n", 200, false, true, false},
+			{"headerless SSE failure", "", "event: error\ndata: " + passthroughMediaTypeError + "\n\n", 200, false, true, false},
 		} {
 			t.Run(string(provider)+"/"+tc.name, func(t *testing.T) {
 				kv := newMockKVStore()
@@ -752,3 +755,5 @@ func TestPassthroughObservationAudioProtocol(t *testing.T) {
 }
 
 const responsesMediaTypePreamble = ": keepalive\n\nevent: response.created\ndata: {\"type\":\"response.created\"}\n\n"
+
+const passthroughMediaTypeError = `{"type":"error","error":{"type":"server_error","message":"synthetic failure"}}`
