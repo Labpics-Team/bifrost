@@ -2564,3 +2564,47 @@ func TestVertexListModelsAPIKeyOnlyKeyListsConfiguration(t *testing.T) {
 		t.Errorf("an API-key-only key called Model Garden %d times", n)
 	}
 }
+
+func TestVertexPassthroughResponseMediaType(t *testing.T) {
+	for _, path := range []string{
+		"/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+		"/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict",
+		"/publishers/mistralai/models/mistral-large:streamRawPredict",
+		"/endpoints/openapi/chat/completions",
+	} {
+		for _, contentType := range []string{"application/octet-stream", "audio/mpeg"} {
+			t.Run(path+"/"+contentType, func(t *testing.T) {
+				const body = "\x00opaque\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n\xfftail"
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", contentType)
+					_, _ = io.WriteString(w, body)
+				}))
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				req := (&schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: path, Body: []byte("{}")}).WithStreamObservation(true)
+				noHooks := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					return response, err
+				}
+				stream, err := provider.PassthroughStream(ctx, noHooks, nil, key, req)
+				if err != nil {
+					t.Fatal(err.GetErrorString())
+				}
+				var wire strings.Builder
+				for chunk := range stream {
+					if chunk.BifrostError != nil {
+						t.Fatal(chunk.BifrostError.GetErrorString())
+					}
+					if raw := chunk.BifrostPassthroughResponse; raw != nil {
+						wire.Write(raw.Body)
+						if raw.OutputTracked || raw.HasOutput || raw.GetProviderError() != nil {
+							t.Errorf("opaque %s body acquired structured outcome", contentType)
+						}
+					}
+				}
+				if wire.String() != body {
+					t.Fatal("opaque body was truncated by a structured terminal marker")
+				}
+			})
+		}
+	}
+}

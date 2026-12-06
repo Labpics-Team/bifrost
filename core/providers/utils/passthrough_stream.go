@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -14,7 +15,9 @@ import (
 
 // PassthroughStreamParams configures StreamPassthrough. HasOutput and ParseError
 // observe the existing bounded JSON/SSE frames without changing their wire bytes.
-// HasOutput stops at the first positive result within each read. With SkipFraming it
+// Explicit non-JSON/SSE media types are opaque unless SkipFraming already
+// declares a raw callback. HasOutput stops at the first positive result within
+// each read. With SkipFraming it
 // receives raw chunks, so callers may set it only when those bytes are themselves
 // output, such as binary audio. Nil leaves unknown wire formats unmeasured.
 type PassthroughStreamParams struct {
@@ -100,6 +103,12 @@ func streamPassthrough(
 	rawBodyStream io.Reader,
 	params PassthroughStreamParams,
 ) chan *schemas.BifrostStreamChunk {
+	// Structured callbacks cannot interpret an opaque response. In particular,
+	// byte pairs inside audio or file content must not terminate the stream.
+	if !params.SkipFraming && !passthroughJSONStream(params.Headers) {
+		params.SkipFraming = true
+		params.HasOutput, params.ParseError = nil, nil
+	}
 	outputTracked := params.HasOutput != nil
 	if params.SkipOutcomeObservation {
 		params.HasOutput, params.ParseError = nil, nil
@@ -317,6 +326,28 @@ func streamPassthrough(
 	}()
 
 	return ch
+}
+
+// passthroughJSONStream uses the response's declared media type, not its URL.
+// Missing Content-Type keeps compatibility with headerless JSON/SSE endpoints.
+func passthroughJSONStream(headers map[string]string) bool {
+	contentType, ok := headers["Content-Type"]
+	if !ok {
+		for name, value := range headers {
+			if strings.EqualFold(name, "Content-Type") {
+				contentType = value
+				break
+			}
+		}
+	}
+	if contentType == "" || contentType == "text/event-stream" || contentType == "application/json" {
+		return true
+	}
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.TrimSpace(mediaType)
+	return mediaType == "" || strings.EqualFold(mediaType, "text/event-stream") ||
+		strings.EqualFold(mediaType, "application/json") ||
+		len(mediaType) > 5 && strings.EqualFold(mediaType[len(mediaType)-5:], "+json")
 }
 
 // isTerminalSSEPayload reports whether a framed SSE data payload signals stream completion

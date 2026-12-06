@@ -1,6 +1,7 @@
 package elevenlabs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -201,10 +202,12 @@ func (provider *ElevenlabsProvider) PassthroughStream(
 
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
 	usage := ExtractPassthroughUsage(req.Method, req.Path, req.Body)
-	// Only plain audio makes each byte proof of output. Timestamp JSON-lines
-	// and unknown routes remain opaque and can complete at a successful EOF.
+	// Only an audio response makes each byte proof of output. Timestamp
+	// JSON-lines and other media types remain opaque until a successful EOF.
 	var hasOutput func([]byte) bool
-	if IsPassthroughStreamPath(req.Method, req.Path) && !strings.HasSuffix(req.Path, "/with-timestamps") {
+	mediaType, _, _ := bytes.Cut(resp.Header.ContentType(), []byte(";"))
+	mediaType = bytes.TrimSpace(mediaType)
+	if len(mediaType) > len("audio/") && bytes.EqualFold(mediaType[:len("audio/")], []byte("audio/")) {
 		hasOutput = func(chunk []byte) bool { return len(chunk) > 0 }
 	}
 	return providerUtils.StreamPassthrough(

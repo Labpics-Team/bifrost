@@ -487,3 +487,52 @@ func TestStreamPassthrough_ObservationDemand(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamPassthrough_ResponseMediaType(t *testing.T) {
+	for _, contentType := range []string{"audio/mpeg", "application/octet-stream", "application/x-model-output", "image/png", "video/mp4"} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disabled=%v", contentType, disabled), func(t *testing.T) {
+				parts := []string{"\x00opaque\n\n", "data: {\"delta\":\"hello\",\"error\":true,\"done\":true}\n\n", "\xfftail"}
+				outputCalls, errorCalls, usageCalls, terminalCalls := 0, 0, 0, 0
+				responses := collectPassthroughOutput(t, parts, PassthroughStreamParams{
+					StatusCode: 200, StartTime: time.Now(), Headers: map[string]string{"cOnTeNt-TyPe": contentType + "; parameter=value"},
+					SkipOutcomeObservation: disabled,
+					HasOutput:              func([]byte) bool { outputCalls++; return true },
+					ParseError: func([]byte) *schemas.BifrostError {
+						errorCalls++
+						return &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not an error in opaque data"}}
+					},
+					Observe:    func([]byte) *schemas.BifrostPassthroughUsage { usageCalls++; return nil },
+					EndsStream: func([]byte) bool { terminalCalls++; return true },
+				})
+				var wire strings.Builder
+				for _, response := range responses {
+					wire.Write(response.Body)
+					if response.OutputTracked || response.HasOutput || response.ProviderError != nil {
+						t.Errorf("opaque stream acquired structured outcome: tracked=%v output=%v error=%v", response.OutputTracked, response.HasOutput, response.ProviderError)
+					}
+				}
+				if wire.String() != strings.Join(parts, "") {
+					t.Error("framing callbacks truncated opaque bytes")
+				}
+				if outputCalls != 0 || errorCalls != 0 || usageCalls != 0 || terminalCalls != 0 {
+					t.Errorf("opaque bytes entered structured callbacks: output=%d error=%d usage=%d terminal=%d", outputCalls, errorCalls, usageCalls, terminalCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamPassthrough_RawOutputContract(t *testing.T) {
+	body := "\x00framed elsewhere"
+	responses := collectPassthroughOutput(t, []string{body}, PassthroughStreamParams{
+		StatusCode: 200, StartTime: time.Now(), Headers: map[string]string{"Content-Type": "application/x-custom-wire"},
+		SkipFraming: true, HasOutput: func(chunk []byte) bool { return len(chunk) > 0 },
+	})
+	if len(responses) != 2 || !responses[0].HasOutput || !responses[0].OutputTracked || responses[1].HasOutput || !responses[1].OutputTracked {
+		t.Fatal("explicit raw callback lost its declared format")
+	}
+	if string(responses[0].Body) != body || responses[1].Body != nil {
+		t.Fatal("raw callback changed wire bytes")
+	}
+}

@@ -299,8 +299,22 @@ func passthroughObservationBody(provider schemas.ModelProvider, failed bool, del
 
 func newPassthroughObservationClient(t testing.TB, provider schemas.ModelProvider, body []byte, config schemas.BifrostConfig) *Bifrost {
 	t.Helper()
+	contentType := "text/event-stream"
+	if provider == schemas.Elevenlabs {
+		contentType = "audio/mpeg"
+	}
+	return newPassthroughMediaTypeClient(t, provider, body, config, contentType, http.StatusOK)
+}
+
+func newPassthroughMediaTypeClient(t testing.TB, provider schemas.ModelProvider, body []byte, config schemas.BifrostConfig, contentType string, status int) *Bifrost {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
+		if contentType == "" {
+			w.Header()["Content-Type"] = nil
+		} else {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(status)
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(upstream.Close)
@@ -606,3 +620,135 @@ func TestPassthroughObservationAzureAnthropic(t *testing.T) {
 		})
 	}
 }
+
+// A passthrough response declares its own format. Bytes in an opaque body must
+// not become a structured output/error event or an early stream terminator.
+func TestPassthroughObservationResponseMediaType(t *testing.T) {
+	body := "\xff\xfb\x90\x00" + strings.Repeat("\x00", 4090) +
+		"\n\ndata: {\"type\":\"response.completed\",\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n" +
+		strings.Repeat("\x01", 8192)
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure, schemas.Anthropic, schemas.Gemini, schemas.Elevenlabs} {
+		for _, contentType := range []string{"audio/mpeg", "application/octet-stream", "application/x-model-output"} {
+			for _, mode := range []string{"off", "session", "observer"} {
+				t.Run(fmt.Sprintf("%s/%s/%s", provider, contentType, mode), func(t *testing.T) {
+					kv := newMockKVStore()
+					probe := &passthroughObservationProbe{}
+					probe.active.Store(mode == "observer")
+					config := schemas.BifrostConfig{KVStore: kv}
+					if mode == "observer" {
+						config.ProviderAttemptObserver = probe
+					}
+					client := newPassthroughMediaTypeClient(t, provider, []byte(body), config, contentType, http.StatusOK)
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					defer ctx.Cancel()
+					if mode == "session" {
+						ctx.SetValue(schemas.BifrostContextKeySessionID, "response-media-type")
+					}
+					req := passthroughObservationRequest(provider)
+					switch provider {
+					case schemas.OpenAI, schemas.Azure:
+						req.Path = "/v1/audio/speech"
+					case schemas.Anthropic:
+						req.Path, req.Model = "/v1/files/file-a/content", "claude-sonnet-4-5"
+					case schemas.Gemini:
+						req.Path, req.Model = "/v1beta/files/file-a:download", "gemini-2.5-flash"
+					}
+					stream, err := client.PassthroughStream(ctx, provider, req)
+					if err != nil {
+						t.Fatal(err.GetErrorString())
+					}
+					var wire strings.Builder
+					output := false
+					wantTracked := provider == schemas.Elevenlabs && contentType == "audio/mpeg"
+					for chunk := range stream {
+						if chunk.BifrostError != nil {
+							t.Fatal(chunk.BifrostError.GetErrorString())
+						}
+						if raw := chunk.BifrostPassthroughResponse; raw != nil {
+							wire.Write(raw.Body)
+							output = output || raw.HasOutput
+							if raw.OutputTracked != wantTracked || raw.GetProviderError() != nil {
+								t.Errorf("format=%q tracked=%v error=%v, want tracked=%v", contentType, raw.OutputTracked, raw.GetProviderError(), wantTracked)
+							}
+						}
+					}
+					if wire.String() != body {
+						t.Errorf("opaque body was interpreted as framing: forwarded %d of %d bytes", wire.Len(), len(body))
+					}
+					wantOutput := wantTracked && mode != "off"
+					if output != wantOutput || probe.output.Load() != (wantOutput && mode == "observer") {
+						t.Errorf("output=%v attempt_output=%v, want useful=%v mode=%s", output, probe.output.Load(), wantOutput, mode)
+					}
+					if mode == "session" {
+						key := SessionStateKey(ctx, SessionStateKindKey, string(provider), req.Model)
+						if bound, found := SessionStateString(kv, key); !found || bound != "key-a" {
+							t.Errorf("successful native stream did not bind origin: key=%q found=%v", bound, found)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPassthroughObservationAudioProtocol(t *testing.T) {
+	output := "event: speech.audio.delta\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"YXVkaW8=\"}\n\n"
+	failure := `{"type":"error","error":{"type":"server_error","message":"synthetic failure"}}`
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		for _, tc := range []struct {
+			name, contentType, body string
+			status                  int
+			output, failed, bound   bool
+		}{
+			{"SSE audio", "Text/Event-Stream; charset=UTF-8", output, 200, true, false, true},
+			{"SSE failure", "text/event-stream", "event: error\ndata: " + failure + "\n\n", 200, false, true, false},
+			{"JSON failure", "application/json; charset=utf-8", failure, 200, false, true, false},
+			{"JSON subtype failure", "application/problem+json", failure, 200, false, true, false},
+			{"SSE preamble", "text/event-stream", responsesMediaTypePreamble, 200, false, false, false},
+			{"headerless SSE failure", "", "event: error\ndata: " + failure + "\n\n", 200, false, true, false},
+		} {
+			t.Run(string(provider)+"/"+tc.name, func(t *testing.T) {
+				kv := newMockKVStore()
+				probe := &passthroughObservationProbe{}
+				probe.active.Store(true)
+				client := newPassthroughMediaTypeClient(t, provider, []byte(tc.body), schemas.BifrostConfig{KVStore: kv, ProviderAttemptObserver: probe}, tc.contentType, tc.status)
+				ctx := sessionCtx("audio-protocol")
+				defer ctx.Cancel()
+				req := passthroughObservationRequest(provider)
+				req.Path = "/v1/audio/speech"
+				stream, err := client.PassthroughStream(ctx, provider, req)
+				if err != nil {
+					t.Fatal(err.GetErrorString())
+				}
+				var wire strings.Builder
+				output, failed := false, false
+				for chunk := range stream {
+					if chunk.BifrostError != nil {
+						t.Fatal(chunk.BifrostError.GetErrorString())
+					}
+					if raw := chunk.BifrostPassthroughResponse; raw != nil {
+						wire.Write(raw.Body)
+						output = output || raw.HasOutput
+						failed = failed || raw.GetProviderError() != nil
+						if !raw.OutputTracked {
+							t.Error("structured response lost its output observer")
+						}
+					}
+				}
+				if wire.String() != tc.body || output != tc.output || failed != tc.failed {
+					t.Errorf("wire=%v output=%v failed=%v, want output=%v failed=%v", wire.String() == tc.body, output, failed, tc.output, tc.failed)
+				}
+				if probe.output.Load() != tc.output || probe.failure.Load() != tc.failed {
+					t.Error("actual attempt observer lost protocol outcome")
+				}
+				key := SessionStateKey(ctx, SessionStateKindKey, string(provider), req.Model)
+				bound, found := SessionStateString(kv, key)
+				if found != tc.bound || found && bound != "key-a" {
+					t.Errorf("origin=%q found=%v, want bound=%v", bound, found, tc.bound)
+				}
+			})
+		}
+	}
+}
+
+const responsesMediaTypePreamble = ": keepalive\n\nevent: response.created\ndata: {\"type\":\"response.created\"}\n\n"
