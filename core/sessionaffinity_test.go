@@ -4427,7 +4427,7 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 					source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
 				}
 				close(source)
-				stream := client.finishRequestStream(ctx, source, false, served, &served, origin, false, false, nil)
+				stream := client.finishRequestStream(ctx, ctx, source, false, served, &served, origin, false, false, nil)
 				if mode == "cancel_full_buffer" {
 					// Do not make room for the marked chunk. Cancellation must
 					// terminate the relay and report no served origin.
@@ -5498,7 +5498,7 @@ func TestSessionOriginCancelledReadyHandoffDoesNotBind(t *testing.T) {
 					source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
 					close(source)
 					ctx.Cancel()
-					stream := client.finishRequestStream(ctx, source, owned, served, &served, origin, false, false, nil)
+					stream := client.finishRequestStream(ctx, ctx, source, owned, served, &served, origin, false, false, nil)
 					for range stream {
 					}
 					synctest.Wait()
@@ -5512,112 +5512,146 @@ func TestSessionOriginCancelledReadyHandoffDoesNotBind(t *testing.T) {
 }
 
 func TestSessionOriginCancellationWaitsForNativeCleanup(t *testing.T) {
-	for _, raw := range []bool{false, true} {
-		t.Run(fmt.Sprintf("raw=%v", raw), func(t *testing.T) {
-			releaseHTTP := make(chan struct{})
-			var releaseHTTPOnce sync.Once
-			unblockHTTP := func() { releaseHTTPOnce.Do(func() { close(releaseHTTP) }) }
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				frame := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n"
-				if raw {
-					frame = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}\n\n"
-				}
-				_, _ = w.Write([]byte(frame))
-				w.(http.Flusher).Flush()
-				select {
-				case <-releaseHTTP:
-				case <-r.Context().Done():
-				}
-			}))
-			defer upstream.Close()
-			defer unblockHTTP()
-			synctest.Test(t, func(t *testing.T) {
-				entered, release := make(chan struct{}), make(chan struct{})
-				var releaseOnce sync.Once
-				unblock := func() { releaseOnce.Do(func() { close(release) }) }
-				defer unblock()
-				hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-					if cancelledByCaller(err) {
-						close(entered)
-						<-release
+	for _, mode := range []string{"waiting_reader", "delayed_reader", "caller_abandons"} {
+		for _, raw := range []bool{false, true} {
+			t.Run(fmt.Sprintf("raw=%v/%s", raw, mode), func(t *testing.T) {
+				releaseHTTP := make(chan struct{})
+				var releaseHTTPOnce sync.Once
+				unblockHTTP := func() { releaseHTTPOnce.Do(func() { close(releaseHTTP) }) }
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					frame := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n"
+					if raw {
+						frame = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}\n\n"
 					}
-					return resp, err, nil
-				}}
-				account := NewMockAccount()
-				account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
-				account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
-				account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
-				recorder := &requestContextRecorder{fakeRoutingPlugin: fakeRoutingPlugin{name: "request-context"}, contexts: make(chan *schemas.BifrostContext, 1)}
-				client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: newMockKVStore(), Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder, hook}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() {
+					_, _ = w.Write([]byte(frame))
+					w.(http.Flusher).Flush()
+					select {
+					case <-releaseHTTP:
+					case <-r.Context().Done():
+					}
+				}))
+				defer upstream.Close()
+				defer unblockHTTP()
+				synctest.Test(t, func(t *testing.T) {
+					entered, release := make(chan struct{}), make(chan struct{})
+					var releaseOnce sync.Once
+					unblock := func() { releaseOnce.Do(func() { close(release) }) }
+					defer unblock()
+					hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+						if cancelledByCaller(err) {
+							close(entered)
+							<-release
+						}
+						return resp, err, nil
+					}}
+					account := NewMockAccount()
+					account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+					account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+					account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+					recorder := &requestContextRecorder{fakeRoutingPlugin: fakeRoutingPlugin{name: "request-context"}, contexts: make(chan *schemas.BifrostContext, 1)}
+					client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: newMockKVStore(), Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder, hook}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						unblock()
+						unblockHTTP()
+						client.Shutdown()
+						time.Sleep(time.Minute)
+					}()
+					ctx := sessionCtx("native-cancellation-cleanup")
+					defer ctx.Cancel()
+					scope := "nested-sdk"
+					var stream chan *schemas.BifrostStreamChunk
+					var streamErr *schemas.BifrostError
+					if raw {
+						stream, streamErr = client.PassthroughStream(ctx.WithPluginScope(&scope), schemas.OpenAI, &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+					} else {
+						stream, streamErr = client.ChatCompletionStreamRequest(ctx.WithPluginScope(&scope), &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+					}
+					if streamErr != nil {
+						t.Fatal(streamErr)
+					}
+					requestCtx := (<-recorder.contexts).Root()
+					for {
+						chunk, ok := <-stream
+						if !ok {
+							t.Fatal("native stream ended before useful output")
+						}
+						if chunk != nil && chunk.StreamOrigin != nil {
+							break
+						}
+					}
+					// This deliberately cancels only the owned child; the caller
+					// remains active. A waiting reader still receives its terminal error.
+					requestCtx.Cancel()
+					<-entered
+					type readResult struct {
+						chunk *schemas.BifrostStreamChunk
+						open  bool
+					}
+					var read chan readResult
+					if mode == "waiting_reader" {
+						read = make(chan readResult, 1)
+						go func() {
+							chunk, ok := <-stream
+							read <- readResult{chunk, ok}
+						}()
+					}
+					synctest.Wait()
+					early := false
+					select {
+					case <-read:
+						early = true
+						t.Error("public stream completed before native cancellation post-hook")
+					default:
+					}
 					unblock()
-					unblockHTTP()
-					client.Shutdown()
-					time.Sleep(time.Minute)
-				}()
-				ctx := sessionCtx("native-cancellation-cleanup")
-				defer ctx.Cancel()
-				scope := "nested-sdk"
-				var stream chan *schemas.BifrostStreamChunk
-				var streamErr *schemas.BifrostError
-				if raw {
-					stream, streamErr = client.PassthroughStream(ctx.WithPluginScope(&scope), schemas.OpenAI, &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
-				} else {
-					stream, streamErr = client.ChatCompletionStreamRequest(ctx.WithPluginScope(&scope), &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
-				}
-				if streamErr != nil {
-					t.Fatal(streamErr)
-				}
-				requestCtx := (<-recorder.contexts).Root()
-				for {
-					chunk, ok := <-stream
-					if !ok {
-						t.Fatal("native stream ended before useful output")
+					// The provider can finish while the caller is still processing
+					// its previous chunk. Only delivery may remain pending now.
+					synctest.Wait()
+					if mode == "caller_abandons" {
+						// Never resume reading this stream. Cancelling the original
+						// caller must release the pending terminal delivery as well.
+						ctx.Cancel()
+						synctest.Wait()
+						// Discard only values already buffered; this cannot release
+						// a pending unbuffered send. Closure must be observable
+						// before client.Shutdown could cancel the client context.
+						for len(stream) > 0 {
+							<-stream
+						}
+						select {
+						case _, open := <-stream:
+							if open {
+								t.Error("caller cancellation retained a pending terminal send")
+							}
+						default:
+							t.Error("pending delivery did not close after caller cancellation")
+						}
+					} else if !early {
+						var result readResult
+						if read != nil {
+							result = <-read
+						} else {
+							result.chunk, result.open = <-stream
+						}
+						if !result.open || result.chunk == nil || !cancelledByCaller(result.chunk.BifrostError) {
+							t.Errorf("active caller did not receive child cancellation after native cleanup: %+v", result)
+						}
 					}
-					if chunk != nil && chunk.StreamOrigin != nil {
-						break
+					if mode != "caller_abandons" {
+						for range stream {
+						}
 					}
-				}
-				// This deliberately cancels only the owned child; the caller
-				// remains active. A waiting reader still receives its terminal error.
-				requestCtx.Cancel()
-				<-entered
-				type readResult struct {
-					chunk *schemas.BifrostStreamChunk
-					open  bool
-				}
-				read := make(chan readResult, 1)
-				go func() {
-					chunk, ok := <-stream
-					read <- readResult{chunk, ok}
-				}()
-				synctest.Wait()
-				early := false
-				select {
-				case <-read:
-					early = true
-					t.Error("public stream completed before native cancellation post-hook")
-				default:
-				}
-				unblock()
-				if !early {
-					result := <-read
-					if !result.open || result.chunk == nil || !cancelledByCaller(result.chunk.BifrostError) {
-						t.Errorf("waiting reader did not receive cancellation after native cleanup: %+v", result)
+					synctest.Wait()
+					if requestCtx.Err() != context.Canceled || (ctx.Err() != nil) != (mode == "caller_abandons") || client.ctx.Err() != nil {
+						t.Errorf("owned cancellation escaped request: request=%v caller=%v client=%v", requestCtx.Err(), ctx.Err(), client.ctx.Err())
 					}
-				}
-				for range stream {
-				}
-				synctest.Wait()
-				if requestCtx.Err() != context.Canceled || ctx.Err() != nil || client.ctx.Err() != nil {
-					t.Errorf("owned cancellation escaped request: request=%v caller=%v client=%v", requestCtx.Err(), ctx.Err(), client.ctx.Err())
-				}
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -5643,7 +5677,7 @@ func BenchmarkSessionOriginHandoff(b *testing.B) {
 					source <- chunk
 				}
 				close(source)
-				for range client.finishRequestStream(ctx, source, mode == "tracked_owned", served, &served, origin, false, false, nil) {
+				for range client.finishRequestStream(ctx, ctx, source, mode == "tracked_owned", served, &served, origin, false, false, nil) {
 				}
 				ctx.Cancel()
 			}

@@ -9909,7 +9909,7 @@ func TestOwnedStreamCancellationIsNotCleanEOF(t *testing.T) {
 					close(source)
 				}
 				ctx.Cancel()
-				output := (&Bifrost{}).finishRequestStream(ctx, source, true, schemas.Route{}, nil, nil, false, false, nil)
+				output := (&Bifrost{}).finishRequestStream(ctx, ctx, source, true, schemas.Route{}, nil, nil, false, false, nil)
 				observedTerminal := false
 				for chunk := range output {
 					if chunk == terminal {
@@ -9932,7 +9932,7 @@ func TestOwnedStreamCancellationDoesNotWaitForReader(t *testing.T) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		defer ctx.Cancel()
 		source := make(chan *schemas.BifrostStreamChunk, 1)
-		_ = (&Bifrost{}).finishRequestStream(ctx, source, true, schemas.Route{}, nil, nil, false, false, nil)
+		_ = (&Bifrost{}).finishRequestStream(ctx, ctx, source, true, schemas.Route{}, nil, nil, false, false, nil)
 		source <- &schemas.BifrostStreamChunk{}
 		synctest.Wait()
 		source <- &schemas.BifrostStreamChunk{}
@@ -9952,7 +9952,7 @@ func BenchmarkOwnedRequestStream(b *testing.B) {
 		source := make(chan *schemas.BifrostStreamChunk, 1)
 		source <- chunk
 		close(source)
-		for range client.finishRequestStream(ctx, source, true, schemas.Route{}, nil, nil, false, false, nil) {
+		for range client.finishRequestStream(ctx, ctx, source, true, schemas.Route{}, nil, nil, false, false, nil) {
 		}
 	}
 }

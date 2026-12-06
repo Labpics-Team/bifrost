@@ -6149,7 +6149,7 @@ func (bifrost *Bifrost) scopeRequestContext(ctx *schemas.BifrostContext) (*schem
 // final handoff boundary. A native origin can bind only after the caller receives
 // its marked output while the request is still active, or after successful opaque EOF.
 // Ordinary caller contexts without a participating origin keep the direct path.
-func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, owned bool, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, err *schemas.BifrostError) chan *schemas.BifrostStreamChunk {
+func (bifrost *Bifrost) finishRequestStream(ctx, callerCtx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, owned bool, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, err *schemas.BifrostError) chan *schemas.BifrostStreamChunk {
 	active := schemas.IsSessionAffinityActive(ctx)
 	trackOrigin := active && err == nil && served != nil && source != nil && origin != nil
 	if active && !trackOrigin {
@@ -6187,31 +6187,33 @@ func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source 
 		bind := func() {
 			// A send and cancellation can both be ready. Only a live handoff
 			// may establish placement; concurrent cancellation is conservative.
-			if !bound && ctx.Err() == nil {
+			if !bound && ctx.Err() == nil && callerCtx.Err() == nil {
 				bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
 				bound = true
 			}
 		}
 		reportCancellation := func() {
 			finalErr = newBifrostCtxDoneError(ctx, "while receiving stream")
+			chunk := &schemas.BifrostStreamChunk{BifrostError: finalErr}
 			if trackOrigin {
 				// Closing the public stream must not overtake native cancellation
 				// hooks and resource release. Startup wrappers also drain before
 				// closing, so this waits for the provider without a public reader.
 				for range source {
 				}
+				// A nested execution may be cancelled while its caller remains
+				// active. Keep that terminal error until the caller resumes or
+				// cancels its own context; native resources are already released.
+				select {
+				case output <- chunk:
+				case <-callerCtx.Done():
+				}
+				return
 			}
-			chunk := &schemas.BifrostStreamChunk{BifrostError: finalErr}
 			select {
 			case output <- chunk:
 				return
 			default:
-			}
-			if trackOrigin {
-				// The caller may have stopped reading after cancellation. Do not
-				// retain a goroutine just to deliver an error on an unbuffered
-				// channel; a ready reader received it above, otherwise close.
-				return
 			}
 			// A stopped reader must not retain the relay. Replace one queued
 			// chunk with the error that makes this truncation explicit. Only
@@ -6536,6 +6538,13 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
+	// Execution owns an isolated child for nested SDK calls, but delivery
+	// belongs to the original caller. Capture the root before a plugin view
+	// is released; child cancellation must remain visible to a live caller.
+	callerCtx := bifrost.ctx
+	if ctx != nil {
+		callerCtx = ctx.Root()
+	}
 	ctx, owned := bifrost.scopeRequestContext(ctx)
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
@@ -6547,7 +6556,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	var origin *sessionOrigin
 	servedFallback := false
 	defer func() {
-		stream = bifrost.finishRequestStream(ctx, stream, owned, requested, served, origin, servedFallback, directKey, bifrostErr)
+		stream = bifrost.finishRequestStream(ctx, callerCtx, stream, owned, requested, served, origin, servedFallback, directKey, bifrostErr)
 	}()
 	stampRequestedRoute(ctx, requested)
 
