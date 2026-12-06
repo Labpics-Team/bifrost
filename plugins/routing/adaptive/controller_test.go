@@ -581,3 +581,100 @@ func TestAdaptiveTransientCooldownReturnsReducedTrafficWithoutObservation(t *tes
 		t.Fatalf("cooldown released a held key: %+v", status)
 	}
 }
+
+func TestAdaptiveFirstOutputLatencyTransitionReachesHistory(t *testing.T) {
+	for _, finish := range []string{"in_flight", "completed", "caller_cancelled", "reset_before_flush"} {
+		t.Run(finish, func(t *testing.T) {
+			c, now := providerController()
+			attachStore(t, c, newSettingsStore(t))
+			info := schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a", KeyName: "A", RequestType: schemas.ResponsesStreamRequest}
+			delta := "hello"
+			output := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: &delta,
+			}}
+			for range 5 {
+				a := c.BeginProviderAttempt(testContext(), info)
+				if a == nil {
+					t.Fatal("baseline attempt was not admitted")
+				}
+				*now = now.Add(100 * time.Millisecond)
+				a.Observe(output, nil)
+				a.End()
+			}
+			before := c.Status()[0]
+			if before.State != "healthy" || before.Samples != 5 {
+				t.Fatalf("fast baseline was not healthy: %+v", before)
+			}
+			c.flushDiagnostics()
+			durableBefore, err := c.stateStore.Load(context.Background())
+			if err != nil || len(durableBefore.OpenIncidents) != 0 {
+				t.Fatalf("baseline created an incident: %+v %v", durableBefore, err)
+			}
+
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "slow-first-output")
+			a := c.BeginProviderAttempt(ctx, info)
+			if a == nil {
+				t.Fatal("slow stream was not admitted")
+			}
+			defer a.End()
+			*now = now.Add(2 * time.Second)
+			observedAt := *now
+			a.Observe(output, nil)
+			after := c.Status()[0]
+			if after.State != "degraded" || after.Inflight != 1 || after.Samples != before.Samples ||
+				after.LatencySamples != before.LatencySamples+1 || after.ErrorRate != 0 {
+				t.Fatalf("first output did not degrade the in-flight stream: %+v", after)
+			}
+			durableAfter, err := c.stateStore.Load(context.Background())
+			if err != nil || durableAfter.Revision != durableBefore.Revision || len(durableAfter.OpenIncidents) != 0 {
+				t.Fatalf("Observe performed a durable diagnostic transition: %+v %v", durableAfter, err)
+			}
+
+			switch finish {
+			case "completed":
+				a.End()
+			case "caller_cancelled":
+				cancel()
+				a.End()
+				if got := c.Status()[0]; got.Samples != before.Samples || got.Inflight != 0 {
+					t.Fatalf("caller cancellation became a health outcome: %+v", got)
+				}
+			case "reset_before_flush":
+				if err := c.ResetKey("p1", "a"); err != nil {
+					t.Fatal(err)
+				}
+				a.End()
+			}
+			c.flushDiagnostics()
+			if finish == "reset_before_flush" {
+				state, err := c.stateStore.Load(context.Background())
+				if err != nil || len(state.OpenIncidents) != 0 || len(c.Status()) != 0 {
+					t.Fatalf("deferred first output resurrected a reset credential: %+v %v", state, err)
+				}
+				return
+			}
+			for _, scope := range []routeID{{Provider: "p1", Model: "m", KeyID: "a"}, {Provider: "p1", Model: "m"}} {
+				incident := c.incidentLocked(scope)
+				if incident == nil {
+					t.Fatalf("first-output degradation never reached history for %+v", scope)
+				}
+				detail, err := c.GetIncident(context.Background(), incident.ID, "", 100)
+				if err != nil || detail.Incident.State != "degraded" ||
+					detail.Incident.LastRequestID != "slow-first-output" || !detail.Incident.LastSeen.Equal(observedAt) {
+					t.Fatalf("first-output evidence was not persisted for %+v: %+v %v", scope, detail.Incident, err)
+				}
+				if len(detail.Events) != 1 || detail.Events[0].Kind != "state_changed" {
+					t.Fatalf("expected one actual degradation event for %+v: %+v", scope, detail.Events)
+				}
+			}
+			if finish == "in_flight" {
+				if got := c.Status()[0]; got.Inflight != 1 || got.Samples != before.Samples {
+					t.Fatalf("history required or fabricated stream completion: %+v", got)
+				}
+			}
+		})
+	}
+}

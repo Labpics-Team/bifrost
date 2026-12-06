@@ -530,15 +530,23 @@ func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostE
 			}
 			a.hasResponse = true
 			c := a.controller
+			stateChanged := false
 			c.mu.Lock()
 			injected, _ := a.ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted).(bool)
 			// An injected tool can hide the first model turn and spend time in
 			// local/MCP execution before the next visible stream. That wall time
 			// is not evidence that the upstream key became slower.
 			if c.attemptCurrentLocked(a) && a.ctx.Err() == nil && a.failure == "" && (!a.streaming || !injected) {
+				before := c.stateLocked(a.route, now)
 				a.route.observeWorkload(a.workload, float64(a.first)/float64(time.Millisecond), now)
+				stateChanged = before != c.stateLocked(a.route, now)
 			}
 			c.mu.Unlock()
+			if stateChanged {
+				// First output changes live health before End. Persist that change
+				// through maintenance, without delaying the response on database IO.
+				c.deferDiagnostic(a, requestID(a.ctx), now, true, a.route.KeyID != "")
+			}
 		}
 	}
 	if err != nil {
