@@ -205,6 +205,7 @@ type PassthroughModelListFilter func(body []byte, keep func(model string) bool) 
 // alone prove neither useful progress nor success.
 type BifrostPassthroughResponse struct {
 	FirstOutput      bool          `json:"-"` // First useful stream frame; never unary or final.
+	OutputTracked    bool          `json:"-"` // The stream producer recognizes useful output for this format.
 	ProviderError    *BifrostError `json:"-"` // Native failure, including SSE errors under HTTP 200.
 	StatusCode       int
 	Headers          map[string]string

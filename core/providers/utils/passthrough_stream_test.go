@@ -268,10 +268,16 @@ func TestStreamPassthrough_FirstOutputRequiresKnownPayload(t *testing.T) {
 			responses := collectPassthroughOutput(t, []string{tc.body}, PassthroughStreamParams{
 				StatusCode: tc.status, StartTime: time.Now(), SkipFraming: tc.skipFraming, HasOutput: tc.hasOutput,
 			})
+			if len(responses) == 0 || responses[len(responses)-1].Body != nil {
+				t.Fatal("missing final bookkeeping response")
+			}
 			found := false
 			var wire strings.Builder
 			for _, response := range responses {
 				wire.Write(response.Body)
+				if got, want := response.OutputTracked, tc.hasOutput != nil; got != want {
+					t.Fatalf("output tracking=%v, want %v on raw and final responses", got, want)
+				}
 				if response.FirstOutput {
 					if found || response.Body == nil {
 						t.Fatal("first output was repeated or attached to the final response")

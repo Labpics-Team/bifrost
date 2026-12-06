@@ -242,6 +242,7 @@ func streamPassthrough(
 				ExtraFields:      extraFields,
 				PassthroughUsage: usage,
 				ProviderError:    providerError,
+				OutputTracked:    params.HasOutput != nil,
 			}
 			if params.Finalize != nil && success {
 				params.Finalize(final)
@@ -277,6 +278,7 @@ func streamPassthrough(
 						Body:          chunk,
 						ExtraFields:   extraFields,
 						FirstOutput:   outputObserved && !hadOutput,
+						OutputTracked: params.HasOutput != nil,
 						ProviderError: providerError,
 					},
 				}, ch, postHookSpanFinalizer)
