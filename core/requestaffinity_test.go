@@ -3,8 +3,14 @@ package bifrost
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/providers/byteplus"
 	"github.com/maximhq/bifrost/core/providers/gemini"
@@ -171,6 +177,143 @@ func TestRequestRequiresAffinityGoogleMaps(t *testing.T) {
 				require.NoError(t, err)
 				assert.JSONEq(t, tc.auth, gjson.GetBytes(body, "tools.0.googleMaps.authConfig").Raw, "the native credential source must survive conversion")
 			})
+		}
+	}
+}
+
+func TestRequestRequiresAffinityMessageThread(t *testing.T) {
+	for name, extra := range map[string]map[string]any{
+		"continue":       {"thread": map[string]any{"type": "continue", "previous_message_id": "msg_stored"}},
+		"reference":      {"thread": map[string]any{"previous_message_id": "msg_stored"}},
+		"string map":     {"thread": map[string]string{"type": "continue", "previous_message_id": "msg_stored"}},
+		"unknown thread": {"thread": map[string]any{"type": "future", "state": "opaque"}},
+		"raw thread":     {"thread": json.RawMessage(`{"type":"continue","previous_message_id":"msg_stored"}`)},
+	} {
+		for _, kind := range []string{"chat", "responses", "compaction"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				req := &schemas.BifrostRequest{}
+				switch kind {
+				case "chat":
+					req.ChatRequest = &schemas.BifrostChatRequest{Params: &schemas.ChatParameters{ExtraParams: extra}}
+				case "responses":
+					req.ResponsesRequest = &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{ExtraParams: extra}}
+				default:
+					req.CompactionRequest = &schemas.BifrostCompactionRequest{ExtraParams: extra}
+				}
+				if !RequestRequiresAffinity(nil, req) {
+					t.Fatal("a stored message thread was classified as portable")
+				}
+			})
+		}
+	}
+	for name, extra := range map[string]map[string]any{
+		"new thread":            {"thread": map[string]any{"type": "create"}},
+		"new thread string map": {"thread": map[string]string{"type": "create"}},
+		"no thread":             {"thread": nil},
+		"empty thread":          {"thread": map[string]any{}},
+		"cache diagnostics":     {"diagnostics": map[string]any{"previous_message_id": "msg_fingerprint"}},
+		"cache hints":           {"cache_control": map[string]any{"type": "ephemeral"}, "prompt_cache_key": "cache-prefix"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{ExtraParams: extra}}}
+			if RequestRequiresAffinity(nil, req) {
+				t.Fatal("a request without required stored state lost portable routing")
+			}
+		})
+	}
+}
+
+func TestSessionMessageThreadKeepsItsCredential(t *testing.T) {
+	for _, kind := range []string{"chat", "responses"} {
+		for _, stream := range []bool{false, true} {
+			for _, threadType := range []string{"create", "continue"} {
+				t.Run(fmt.Sprintf("%s/stream=%v/%s", kind, stream, threadType), func(t *testing.T) {
+					var mu sync.Mutex
+					var used []string
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var body map[string]json.RawMessage
+						if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+							t.Errorf("decode provider request: %v", err)
+						}
+						var thread map[string]string
+						if err := json.Unmarshal(body["thread"], &thread); err != nil {
+							t.Errorf("thread did not reach provider egress: %v", err)
+						}
+						if thread["type"] != threadType || threadType == "continue" && thread["previous_message_id"] != "msg_stored" {
+							t.Errorf("provider thread changed: %+v", thread)
+						}
+						mu.Lock()
+						used = append(used, r.Header.Get("x-api-key"))
+						mu.Unlock()
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"fixture rate limit"}}`))
+					}))
+					defer upstream.Close()
+					account := NewMockAccount()
+					account.AddProviderWithBaseURL(schemas.Anthropic, 1, 10, upstream.URL)
+					account.configs[schemas.Anthropic].NetworkConfig.MaxRetries = 1
+					account.configs[schemas.Anthropic].NetworkConfig.RetryBackoffInitial = time.Millisecond
+					account.configs[schemas.Anthropic].NetworkConfig.RetryBackoffMax = time.Millisecond
+					account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{
+						{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+						{ID: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+					})
+					kv := newMockKVStore()
+					ctx := sessionCtx("thread")
+					defer ctx.Cancel()
+					ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+					const model = "claude-3-5-haiku-20241022"
+					_ = kv.SetWithTTL(SessionStateKey(ctx, SessionStateKindKey, "anthropic", model), "key-a", time.Hour)
+					client, err := Init(context.Background(), schemas.BifrostConfig{
+						Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError),
+						KeySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+							return keys[0], nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(client.Shutdown)
+					thread := map[string]any{"type": threadType}
+					if threadType == "continue" {
+						thread["previous_message_id"] = "msg_stored"
+					}
+					extra := map[string]any{"thread": thread}
+					var bifrostErr *schemas.BifrostError
+					if kind == "chat" {
+						req := &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: model,
+							Params: &schemas.ChatParameters{ExtraParams: extra},
+							Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("continue")}}},
+						}
+						if stream {
+							_, bifrostErr = client.ChatCompletionStreamRequest(ctx, req)
+						} else {
+							_, bifrostErr = client.ChatCompletionRequest(ctx, req)
+						}
+					} else {
+						req := &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model,
+							Params: &schemas.ResponsesParameters{ExtraParams: extra},
+							Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}},
+						}
+						if stream {
+							_, bifrostErr = client.ResponsesStreamRequest(ctx, req)
+						} else {
+							_, bifrostErr = client.ResponsesRequest(ctx, req)
+						}
+					}
+					requireStatus(t, bifrostErr, http.StatusTooManyRequests, "")
+					mu.Lock()
+					defer mu.Unlock()
+					want := []string{"sk-a", "sk-b"}
+					if threadType == "continue" {
+						want[1] = "sk-a"
+					}
+					if !slices.Equal(used, want) {
+						t.Fatalf("provider credentials=%v, want %v", used, want)
+					}
+				})
+			}
 		}
 	}
 }

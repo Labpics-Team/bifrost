@@ -407,9 +407,35 @@ func affinityExtraValue(value any) bool {
 	}
 }
 
+// A message-thread continuation reads a turn stored by the provider. Creating
+// a thread from complete input is portable; unknown thread forms cannot prove
+// that they are independent of credentials. Cache diagnostics are separate:
+// a missing fingerprint does not prevent the provider from serving the request.
+func affinityMessageThread(value any) bool {
+	switch thread := value.(type) {
+	case nil:
+		return false
+	case map[string]any:
+		if len(thread) == 0 {
+			return false
+		}
+		return len(thread) != 1 || thread["type"] != "create"
+	case map[string]string:
+		if len(thread) == 0 {
+			return false
+		}
+		return len(thread) != 1 || thread["type"] != "create"
+	default:
+		return affinityExtraValue(value)
+	}
+}
+
 func affinityExtraParams(params map[string]any) bool {
 	if len(params) == 0 {
 		return false
+	}
+	if affinityMessageThread(params["thread"]) {
+		return true
 	}
 	if native := params["gemini_native_tools"]; native != nil {
 		if tools, ok := native.([]gemini.Tool); ok {
