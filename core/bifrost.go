@@ -6145,20 +6145,54 @@ func (bifrost *Bifrost) scopeRequestContext(ctx *schemas.BifrostContext) (*schem
 	return schemas.NewBifrostContext(ctx, schemas.NoDeadline), true
 }
 
-// finishOwnedRequestStream releases an internally owned request after its final
-// stream closes. Provider-attempt completion is earlier: a fallback may follow.
-// Ordinary explicit caller contexts use the original stream without this forwarding.
-func finishOwnedRequestStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk) chan *schemas.BifrostStreamChunk {
-	if source == nil {
-		ctx.Cancel()
-		return nil
+// finishRequestStream gives session observation and owned-context cleanup one
+// final handoff boundary. A native origin can bind only after its marked output
+// enters the channel returned to the caller, or after successful opaque EOF.
+// Ordinary caller contexts without a participating origin keep the direct path.
+func (bifrost *Bifrost) finishRequestStream(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, owned bool, requested schemas.Route, served *schemas.Route, origin *sessionOrigin, fallback, directKey bool, err *schemas.BifrostError) chan *schemas.BifrostStreamChunk {
+	active := schemas.IsSessionAffinityActive(ctx)
+	trackOrigin := active && err == nil && served != nil && source != nil && origin != nil
+	if active && !trackOrigin {
+		bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, err)
 	}
-	// Keep room to publish its terminal error even for an unbuffered source.
-	output := make(chan *schemas.BifrostStreamChunk, max(1, cap(source)))
+	if err != nil || source == nil {
+		if owned {
+			ctx.Cancel()
+		}
+		return source
+	}
+	if !trackOrigin && !owned {
+		return source
+	}
+	// Session observation needs one bounded slot. Other owned requests retain
+	// the provider buffer so finite streams can finish before their caller reads.
+	buffer := 1
+	if !trackOrigin {
+		buffer = max(1, cap(source))
+	}
+	output := make(chan *schemas.BifrostStreamChunk, buffer)
 	go func() {
 		defer close(output)
-		defer ctx.Cancel()
+		if owned {
+			defer ctx.Cancel()
+		}
+		bound := false
+		var finalErr *schemas.BifrostError
+		defer func() {
+			if trackOrigin && !bound {
+				bifrost.observeSessionOutcome(ctx, requested, nil, fallback, directKey, finalErr)
+			}
+		}()
+		bind := func() {
+			if !bound {
+				bifrost.observeSessionOrigin(ctx, requested, origin, fallback, directKey)
+				bound = true
+			}
+		}
 		reportCancellation := func() {
+			if !owned {
+				return
+			}
 			chunk := &schemas.BifrostStreamChunk{BifrostError: newBifrostCtxDoneError(ctx, "while receiving stream")}
 			select {
 			case output <- chunk:
@@ -6179,13 +6213,27 @@ func finishOwnedRequestStream(ctx *schemas.BifrostContext, source chan *schemas.
 			select {
 			case chunk, ok := <-source:
 				if !ok {
+					// Observe opaque completion before cancelling an owned
+					// context. Every preceding chunk crossed this same handoff.
 					if ctx.Err() != nil {
 						reportCancellation()
+					} else if trackOrigin && finalErr == nil && origin.completed.Load() && !origin.failed.Load() {
+						bind()
 					}
 					return
 				}
+				if trackOrigin && chunk != nil {
+					if chunk.BifrostError != nil {
+						finalErr = chunk.BifrostError
+					} else if err := chunk.BifrostPassthroughResponse.GetProviderError(); err != nil {
+						finalErr = err
+					}
+				}
 				select {
 				case output <- chunk:
+					if trackOrigin && chunk != nil && chunk.BifrostError == nil && chunk.StreamOrigin == origin {
+						bind()
+					}
 				case <-ctx.Done():
 					reportCancellation()
 					return
@@ -6471,15 +6519,6 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	provider, model, fallbacks := req.GetRequestFields()
 
 	ctx, owned := bifrost.scopeRequestContext(ctx)
-	if owned {
-		defer func() {
-			if bifrostErr != nil {
-				ctx.Cancel()
-				return
-			}
-			stream = finishOwnedRequestStream(ctx, stream)
-		}()
-	}
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
@@ -6490,7 +6529,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	var origin *sessionOrigin
 	servedFallback := false
 	defer func() {
-		stream = bifrost.finishSessionStream(ctx, stream, requested, served, origin, servedFallback, directKey, bifrostErr)
+		stream = bifrost.finishRequestStream(ctx, stream, owned, requested, served, origin, servedFallback, directKey, bifrostErr)
 	}()
 	stampRequestedRoute(ctx, requested)
 

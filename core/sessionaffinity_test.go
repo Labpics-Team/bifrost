@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -4276,8 +4277,9 @@ func TestSessionOriginStreamPreambleIsNotSuccess(t *testing.T) {
 
 func BenchmarkSessionOriginNativeRequest(b *testing.B) {
 	for _, session := range []bool{false, true} {
-		for _, streaming := range []bool{false, true} {
-			b.Run(fmt.Sprintf("session=%v/stream=%v", session, streaming), func(b *testing.B) {
+		for _, kind := range []struct{ streaming, scoped bool }{{}, {streaming: true}, {streaming: true, scoped: true}} {
+			streaming := kind.streaming
+			b.Run(fmt.Sprintf("session=%v/stream=%v/owned=%v", session, streaming, kind.scoped), func(b *testing.B) {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if streaming {
 						sseHandler(
@@ -4306,8 +4308,12 @@ func BenchmarkSessionOriginNativeRequest(b *testing.B) {
 						ctx.SetValue(schemas.BifrostContextKeySessionID, "benchmark-origin")
 					}
 					req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}}
+					callCtx := ctx
+					if kind.scoped {
+						callCtx = ctx.WithPluginScope(schemas.Ptr("benchmark"))
+					}
 					if streaming {
-						ch, err := client.ChatCompletionStreamRequest(ctx, req)
+						ch, err := client.ChatCompletionStreamRequest(callCtx, req)
 						if err != nil {
 							ctx.Cancel()
 							b.Fatal(err)
@@ -4417,7 +4423,7 @@ func TestSessionOriginRelayCommitsOnlyMatchingHandoff(t *testing.T) {
 				source <- &schemas.BifrostStreamChunk{StreamOrigin: origin}
 			}
 			close(source)
-			stream := client.finishSessionStream(ctx, source, served, &served, origin, false, false, nil)
+			stream := client.finishRequestStream(ctx, source, false, served, &served, origin, false, false, nil)
 			if mode == "cancel_full_buffer" {
 				// Do not make room for the marked chunk. Cancellation must
 				// terminate the relay and report no served origin.
@@ -5216,6 +5222,193 @@ func TestSessionNestedPluginRequestsPreserveOuterAffinity(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+func TestSessionOriginOwnedStreamCommitsAtCallerHandoff(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		for _, mode := range []string{"cancel_unread", "cancel_after_output", "complete", "without_session", "opaque_eof"} {
+			if mode == "opaque_eof" && !raw {
+				continue
+			}
+			cancelled := strings.HasPrefix(mode, "cancel_")
+			t.Run(fmt.Sprintf("raw=%v/%s", raw, mode), func(t *testing.T) {
+				frames := []string{
+					"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n",
+					"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{"content":""},"finish_reason":null}]}` + "\n\n",
+					"data: " + `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}` + "\n\n",
+				}
+				if raw {
+					frames = []string{
+						"event: response.created\ndata: " + `{"type":"response.created","response":{"id":"r1","status":"in_progress"}}` + "\n\n",
+						"event: response.in_progress\ndata: " + `{"type":"response.in_progress","response":{"id":"r1","status":"in_progress"}}` + "\n\n",
+						"event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","delta":"hello","output_index":0,"content_index":0}` + "\n\n",
+					}
+				}
+				outputFrame := frames[2]
+				// Keep the final relay occupied after useful output, too. Every
+				// frame reaches the native parser; no origin marker is forged.
+				frames = append(frames, frames[2], frames[2], frames[2])
+				if raw {
+					frames = append(frames, "event: response.completed\ndata: "+`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}`+"\n\n")
+				} else {
+					frames = append(frames, "data: "+`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+				}
+				contentType := "text/event-stream"
+				if mode == "opaque_eof" {
+					frames = []string{"opaque\x00response"}
+					contentType = "application/x-opaque"
+				}
+				// The HTTP peer lives outside the synctest bubble. It waits for
+				// each complete frame, even when native reads split its bytes.
+				progress := make(chan struct{}, len(frames)+2)
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", contentType)
+					for _, frame := range frames {
+						_, _ = w.Write([]byte(frame))
+						w.(http.Flusher).Flush()
+						if raw {
+							select {
+							case <-progress:
+							case <-r.Context().Done():
+								return
+							}
+						}
+					}
+				}))
+				defer upstream.Close()
+				synctest.Test(t, func(t *testing.T) {
+					account := NewMockAccount()
+					account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+					account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+					account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+					kv := newMockKVStore()
+					recorder := &requestContextRecorder{fakeRoutingPlugin: fakeRoutingPlugin{name: "request-context"}, contexts: make(chan *schemas.BifrostContext, 1)}
+					var frameIndex, frameBytes int
+					hook := &sessionOriginPlugin{post: func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+						if raw && resp != nil && resp.PassthroughResponse != nil && len(resp.PassthroughResponse.Body) != 0 {
+							frameBytes += len(resp.PassthroughResponse.Body)
+							for frameIndex < len(frames) && frameBytes >= len(frames[frameIndex]) {
+								frameBytes -= len(frames[frameIndex])
+								frameIndex++
+								progress <- struct{}{}
+							}
+						}
+						return resp, err, nil
+					}}
+					client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, KVStore: kv, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder, hook}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						client.Shutdown()
+						// Advance only the virtual clock after shutdown so the native
+						// fasthttp idle-connection cleaners can finish inside the bubble.
+						time.Sleep(time.Minute)
+					}()
+					ctx := sessionCtx("owned-stream-" + mode)
+					defer ctx.Cancel()
+					if mode == "without_session" {
+						ctx.ClearValue(schemas.BifrostContextKeySessionID)
+					}
+					scope := "nested-sdk"
+					var stream chan *schemas.BifrostStreamChunk
+					var streamErr *schemas.BifrostError
+					if raw {
+						stream, streamErr = client.PassthroughStream(ctx.WithPluginScope(&scope), schemas.OpenAI, &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4", Method: http.MethodPost, Path: "/v1/responses", Body: []byte("{}")})
+					} else {
+						stream, streamErr = client.ChatCompletionStreamRequest(ctx.WithPluginScope(&scope), &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}}})
+					}
+					if streamErr != nil {
+						t.Fatal(streamErr)
+					}
+					requestCtx := (<-recorder.contexts).Root()
+					if requestCtx == ctx {
+						t.Fatal("nested SDK call did not own its request context")
+					}
+					key := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")
+					var received strings.Builder
+					var sawOutput, sawCancellation bool
+					accept := func(chunk *schemas.BifrostStreamChunk) {
+						if chunk.BifrostError != nil {
+							if chunk.BifrostError.Error != nil && chunk.BifrostError.Error.Type != nil && *chunk.BifrostError.Error.Type == schemas.RequestCancelled {
+								sawCancellation = true
+							} else {
+								t.Errorf("unexpected stream error: %+v", chunk.BifrostError)
+							}
+						}
+						if raw && chunk.BifrostPassthroughResponse != nil {
+							body := string(chunk.BifrostPassthroughResponse.Body)
+							received.WriteString(body)
+							sawOutput = sawOutput || strings.Contains(received.String(), outputFrame)
+						}
+						if !raw && chunk.BifrostChatResponse != nil {
+							for _, choice := range chunk.BifrostChatResponse.Choices {
+								if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+									received.WriteString(*choice.Delta.Content)
+									sawOutput = sawOutput || *choice.Delta.Content != ""
+								}
+							}
+						}
+					}
+					if mode == "cancel_after_output" {
+						for !sawOutput {
+							chunk, ok := <-stream
+							if !ok {
+								t.Fatal("stream ended before useful output")
+							}
+							accept(chunk)
+						}
+					}
+					if cancelled {
+						// All native parsing and runnable relays finish before
+						// cancellation; no scheduler delay decides the assertion.
+						synctest.Wait()
+						if len(stream) != cap(stream) {
+							t.Fatal("returned caller channel is not full")
+						}
+						if bound, found := SessionStateString(kv, key); found != sawOutput {
+							t.Errorf("binding before cancellation=%q found=%v, caller received useful output=%v", bound, found, sawOutput)
+						}
+						requestCtx.Cancel()
+						synctest.Wait()
+					}
+					if mode == "without_session" {
+						synctest.Wait()
+						if requestCtx.Err() == nil {
+							t.Error("finite stream without a session retained its context until a consumer read")
+						}
+					}
+					for chunk := range stream {
+						accept(chunk)
+					}
+					synctest.Wait()
+					if mode == "cancel_unread" && sawOutput {
+						t.Fatal("fixture delivered useful output before cancellation")
+					}
+					if cancelled && !sawCancellation {
+						t.Fatal("cancelled stream ended without a cancellation error")
+					}
+					if !cancelled {
+						want := strings.Repeat("hello", 4)
+						if raw {
+							want = strings.Join(frames, "")
+						}
+						if received.String() != want {
+							t.Errorf("native stream bytes changed: got %q want %q", received.String(), want)
+						}
+					}
+					bound, found := SessionStateString(kv, key)
+					wantBinding := mode != "without_session" && (sawOutput || mode == "opaque_eof")
+					if found != wantBinding || (found && bound != "key-a") {
+						t.Errorf("final binding=%q found=%v, caller received useful output=%v", bound, found, sawOutput)
+					}
+					if requestCtx.Err() == nil || ctx.Err() != nil || client.ctx.Err() != nil {
+						t.Errorf("context lifecycle: request=%v caller=%v client=%v", requestCtx.Err(), ctx.Err(), client.ctx.Err())
+					}
+				})
+			})
 		}
 	}
 }
