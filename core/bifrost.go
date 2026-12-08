@@ -7713,6 +7713,26 @@ func executeRequestWithRetries[T any](
 			stage := "before retry dispatch"
 			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasThinkingDropBlockRetry) {
 				backoff := calculateBackoff(attempts-1, config)
+				// An explicit upstream rate-limit hint is a not-before time for
+				// the refused credential, not an inferred quota for its siblings.
+				// Respect it within the existing wait budget; otherwise return
+				// the actual refusal so a fallback or the caller can decide.
+				// Never extend the configured maximum or the caller's deadline.
+				if !keyChanged && bifrostError != nil && bifrostError.ExtraFields.RetryAfter > 0 &&
+					ClassifyFailure(bifrostError) == schemas.FailureClassRateLimit && ctx.Err() == nil {
+					hintMS := bifrostError.ExtraFields.RetryAfter
+					fitsBackoff := hintMS <= config.NetworkConfig.RetryBackoffMax.Milliseconds()
+					if fitsBackoff {
+						backoff = max(backoff, time.Duration(hintMS)*time.Millisecond)
+					}
+					deadline, hasDeadline := ctx.Deadline()
+					if !fitsBackoff || (hasDeadline && backoff >= time.Until(deadline)) {
+						ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+						ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "")
+						ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, "")
+						return result, bifrostError
+					}
+				}
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
 				stage = "during retry backoff"

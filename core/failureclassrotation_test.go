@@ -1179,3 +1179,90 @@ func TestExecuteRequestWithRetries_SubmittedMachGenTaskIsNotResubmittedOnRotatio
 		t.Errorf("status=%v, want MachGen's 401 kept for the caller", bErr.StatusCode)
 	}
 }
+
+func TestSameKeyRateLimitHintRespectsExistingBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		keys                 []schemas.Key
+		hint                 int64
+		maxBackoff, deadline time.Duration
+		wantCalls            int
+		wantWait             time.Duration
+	}{
+		{"explicit hint within budget", []schemas.Key{rotationKeyA}, 1000, 2 * time.Second, 5 * time.Second, 2, time.Second},
+		{"hint exceeds configured budget", []schemas.Key{rotationKeyA}, 3000, time.Second, 5 * time.Second, 1, 0},
+		{"oversized hint cannot overflow", []schemas.Key{rotationKeyA}, 9223372036854775807, time.Second, 5 * time.Second, 1, 0},
+		{"hint exceeds remaining deadline", []schemas.Key{rotationKeyA}, 3000, 4 * time.Second, time.Second, 1, 0},
+		{"unknown hint leaves retries unchanged", []schemas.Key{rotationKeyA}, 0, time.Second, 5 * time.Second, 2, 0},
+		{"rotation retains native retry", []schemas.Key{rotationKeyA, rotationKeyB}, 300000, time.Second, 5 * time.Second, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(tc.deadline))
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			refusal := providerError(429, "requests", "rate_limit_exceeded", "provider rate limited")
+			refusal.ExtraFields.RetryAfter = tc.hint
+			calls := 0
+			var firstEnded time.Time
+			handler := func(key schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				if calls == 1 {
+					firstEnded = time.Now()
+					return "", refusal
+				}
+				if time.Since(firstEnded) < tc.wantWait {
+					t.Error("retried before the upstream hint")
+				}
+				return "ok", nil
+			}
+			result, err := executeRequestWithRetries(ctx, createTestConfig(2, time.Millisecond, tc.maxBackoff), handler,
+				poolKeyProvider(tc.keys), schemas.ChatCompletionRequest, schemas.OpenAI, "m", nil, NewDefaultLogger(schemas.LogLevelError))
+			if calls != tc.wantCalls {
+				t.Fatalf("calls=%d, want %d", calls, tc.wantCalls)
+			}
+			attemptTrail(t, ctx, tc.wantCalls)
+			if tc.wantCalls == 1 {
+				if err != refusal {
+					t.Fatalf("original upstream refusal was lost: %+v", err)
+				}
+				if n, _ := ctx.Value(schemas.BifrostContextKeyNumberOfRetries).(int); n != 0 {
+					t.Fatalf("unissued retry counted: %d", n)
+				}
+			} else if err != nil || result != "ok" {
+				t.Fatalf("native retry lost: %q %+v", result, err)
+			}
+		})
+	}
+}
+
+func TestSameKeyRateLimitHintAllowsHealthyHTTPFallback(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unary", true: "stream"}[streaming], func(t *testing.T) {
+			u := newScenarioUpstream(t)
+			u.reply("sk-a", scenarioReply{status: 429, body: `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`, header: map[string]string{"Retry-After": "60"}})
+			account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: {scenarioKey("a", 1)}, provB: {scenarioKey("b", 1)}})
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			req := scenarioRequest(provA, "m", []schemas.Fallback{{Provider: provB, Model: "m"}})
+			if streaming {
+				ch, e := client.ChatCompletionStreamRequest(ctx, req)
+				if e != nil {
+					t.Fatal(e.GetErrorString())
+				}
+				for chunk := range ch {
+					if chunk.BifrostError != nil {
+						t.Fatal(chunk.BifrostError.GetErrorString())
+					}
+				}
+			} else {
+				if _, e := client.ChatCompletionRequest(ctx, req); e != nil {
+					t.Fatal(e.GetErrorString())
+				}
+			}
+			requireHits(t, u, map[string]int{"sk-a": 1, "sk-b": 1})
+		})
+	}
+}

@@ -95,7 +95,12 @@ The value is clamped to between 1 second and 5 minutes, and the field is absent 
 
 The same hint is recorded per attempt on the `attempt_trail` as `retry_after_ms`, so a key that was rotated away from still shows how long it asked for. The request's final error only carries the answer from the key it ended on.
 
-The hint is informational: Bifrost's own retries still wait according to the [backoff formula](#backoff-formula) below.
+For a rate-limited credential retried on itself, the Labpics fork waits at least
+the explicit provider hint if it fits both the configured maximum backoff and
+the remaining caller deadline. Otherwise it returns the actual provider error
+and permits normal fallback. A different credential and refusals without an
+explicit hint retain the [native backoff formula](#backoff-formula) below.
+The gateway never extends the configured wait budget.
 
 <Note>
 In Bifrost Enterprise, [Adaptive Routing](/enterprise/adaptive-routing/how-it-works#how-long-a-key-is-held) uses the hint as how long to hold the refused key out of rotation for later requests, never less than 10 seconds.

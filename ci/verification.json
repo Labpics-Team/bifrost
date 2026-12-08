@@ -112,6 +112,8 @@
       "TestConcurrentNilContextRequestsHaveIsolatedState",
       "TestNilContextFiniteStreamCompletesBeforeRead",
       "TestProviderRetryBudgetAfterLostResponse",
+      "TestSameKeyRateLimitHintRespectsExistingBudget",
+      "TestSameKeyRateLimitHintAllowsHealthyHTTPFallback",
       "TestListAllModelsIncludesEveryPageOfASlowLargeProvider",
       "TestListAllModelsPageTimeoutPreservesDiscoveryOrigin",
       "TestListAllModelsTimeoutDoesNotHidePolicy",
