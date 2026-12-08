@@ -132,6 +132,11 @@ func TestResponsesStreamError_CarriesGatewayStatus(t *testing.T) {
 			fasthttp.StatusTooManyRequests,
 		},
 		{
+			"encrypted content code alone is a caller fault",
+			`{"type":"response.failed","response":{"error":{"code":"invalid_encrypted_content","message":"Provider returned error"}}}`,
+			fasthttp.StatusBadRequest,
+		},
+		{
 			// 502 would retry a request that can never succeed.
 			"context length is a caller fault",
 			`{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"input is too large"}}}`,

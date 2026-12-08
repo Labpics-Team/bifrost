@@ -79,6 +79,30 @@ const REASONING_ID = "rs_fixture_original";
 const REASONING_TOKEN = "enc-token-fixture";
 const responsesFor = (body, count) => {
 	const input = Array.isArray(body.input) ? body.input : [];
+	const recovery = body.instructions === "reasoning-recovery-fixture";
+	const recoveryMode = body.stream === true ? "stream" : "unary";
+	if (recovery) {
+		const [window, user, reasoning] = input;
+		if (input.length !== 3 || window?.type !== "compaction" || window.id !== "cmp_fixture_window" ||
+			window.encrypted_content !== "fixture-window" || user?.role !== "user" ||
+			reasoning?.type !== "reasoning" || reasoning.summary?.[0]?.text !== "fixture summary") {
+			return { status: 400, headers: {}, body: errorBody("context window changed", "invalid_request_error", "fixture_context_changed") };
+		}
+		if (reasoning.encrypted_content === "fixture-foreign-token") {
+			count("reasoning-recovery-" + recoveryMode + "-refused");
+			const code = "invalid_encrypted_content", message = "Provider returned error";
+			if (body.stream === true) {
+				return { status: 200, headers: { "Content-Type": "text/event-stream" },
+					body: "data: " + JSON.stringify({ type: "response.failed", response: { object: "response", status: "failed", error: { code, message } } }) + "\n\n" };
+			}
+			return { status: 400, headers: {}, body: errorBody(message, "invalid_request_error", code) };
+		}
+		if (Object.hasOwn(reasoning, "encrypted_content")) {
+			return { status: 400, headers: {}, body: errorBody("unexpected token", "invalid_request_error", "fixture_token_changed") };
+		}
+		count("reasoning-recovery-" + recoveryMode + "-accepted");
+	}
+
 	for (const item of input) {
 		if (item && item.type === "reasoning" && item.encrypted_content === REASONING_TOKEN) {
 			if (item.id !== REASONING_ID) {
@@ -88,22 +112,27 @@ const responsesFor = (body, count) => {
 			count("replay-id-ok");
 		}
 	}
-	return {
-		status: 200,
-		headers: {},
-		body: JSON.stringify({
-			id: "resp_fixture_1",
-			object: "response",
-			created_at: 1,
-			status: "completed",
-			model: "gpt-5-pro",
-			output: [
-				{ id: REASONING_ID, type: "reasoning", summary: [{ type: "summary_text", text: "thought it through" }], encrypted_content: REASONING_TOKEN },
-				{ id: "msg_fixture_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] },
-			],
-			usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-		}),
+	const response = {
+		id: "resp_fixture_1",
+		object: "response",
+		created_at: 1,
+		status: "completed",
+		model: "gpt-5-pro",
+		output: [
+			{ id: REASONING_ID, type: "reasoning", summary: [{ type: "summary_text", text: "thought it through" }], encrypted_content: REASONING_TOKEN },
+			{ id: "msg_fixture_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] },
+		],
+		usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
 	};
+	if (recovery && body.stream === true) {
+		const events = [
+			{ type: "response.output_text.delta", sequence_number: 0, output_index: 1, content_index: 0, item_id: "msg_fixture_1", delta: "hello" },
+			{ type: "response.completed", sequence_number: 1, response },
+		];
+		return { status: 200, headers: { "Content-Type": "text/event-stream" },
+			body: events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join("") };
+	}
+	return { status: 200, headers: {}, body: JSON.stringify(response) };
 };
 
 // Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.

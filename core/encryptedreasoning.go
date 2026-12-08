@@ -156,8 +156,9 @@ const thinkingPrefixBindingMismatchMarker = "bound to a different conversation"
 // shouldStripReasoningAfterClientError reports whether a failed attempt earns one more
 // try with the request's replayed reasoning tokens removed.
 //
-// The gate is a 400 whose message names a reasoning token, by family word alone. It
-// deliberately does not require the upstream's verdict wording: only Anthropic
+// The gate is a 400 with the explicit encrypted-content error code or a message
+// naming a reasoning token by family word. This deliberately does not
+// require the upstream's verdict wording: only Anthropic
 // documents its refusal text, and every mid-conversation provider or model switch
 // (bedrock to bedrock_mantle, Azure to Mantle, a per-turn router) produced a new
 // sentence per surface that the older verdict-based matcher missed, each time handing a
@@ -198,7 +199,9 @@ func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
 	if containsAnyMarker(message, reasoningConfigParams) && !namesEncryptedReasoningField(message) {
 		return false
 	}
-	return containsAnyMarker(message, reasoningTokenWords)
+	// An explicit provider code is more reliable than its diagnostic prose.
+	return containsAnyMarker(message, reasoningTokenWords) ||
+		(err.Error.Code != nil && *err.Error.Code == encryptedContentErrorCode)
 }
 
 // shouldRetryThinkingWithDropBlock reports whether a "bound to a different conversation" 400
@@ -240,8 +243,8 @@ func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.
 // isEncryptedReasoningRejection reports whether err is an upstream refusal to accept
 // replayed encrypted reasoning content, as far as the known phrasings go.
 //
-// It no longer gates the fail-soft retry; shouldStripReasoningAfterClientError does,
-// on status alone. This classifier labels the retry in logs and metrics, so an
+// The retry decision belongs to shouldStripReasoningAfterClientError.
+// This classifier labels the retry in logs and metrics, so an
 // operator can tell a recognised token refusal from a speculative strip after an
 // unrelated 400. A miss here costs a less specific log line, not a failed turn.
 //
@@ -788,6 +791,12 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 	changed := false
 
 	for _, message := range input {
+		// Compaction carries the previous context window, not detachable reasoning.
+		// https://developers.openai.com/api/docs/guides/compaction
+		if responsesItemType(&message) == string(schemas.ResponsesMessageTypeCompaction) {
+			stripped = append(stripped, message)
+			continue
+		}
 		messageChanged := false
 
 		// A tool search item is history, not reasoning: it outlives the signature Google put on it, and
@@ -969,6 +978,11 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs, clearIDs bo
 	items := make([]string, 0, len(input.Array()))
 	changed := false
 	for _, item := range input.Array() {
+		// Preserve the complete opaque compaction item, as on the typed path.
+		if item.Get("type").Str == string(schemas.ResponsesMessageTypeCompaction) {
+			items = append(items, item.Raw)
+			continue
+		}
 		rest := item.Raw
 		itemChanged := false
 
