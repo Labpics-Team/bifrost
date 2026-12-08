@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -30,10 +30,9 @@ func (e *cacheStoreError) Unwrap() error { return e.err }
 
 // performDirectSearch does an O(1) point fetch on the deterministic directCacheID
 // derived from (provider, model, cacheKey, request_hash, params_hash). Caller
-// supplies the prebuilt metadata + paramsHash so we don't recompute them when
-// semantic search runs as well.
-func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, metadata map[string]interface{}, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
-	requestHash, err := plugin.generateRequestHash(req, metadata)
+// supplies the prebuilt paramsHash shared by the semantic path.
+func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
+	requestHash, err := plugin.generateRequestHash(state, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate request hash: %w", err)
 	}
@@ -82,7 +81,7 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, state *
 
 	embedding, inputTokens, err := plugin.generateEmbedding(ctx, text)
 	if err != nil {
-		// Note: silent skip — provider misconfig or transient embedding errors
+		// Note: silent skip вЂ” provider misconfig or transient embedding errors
 		// fall through to the upstream LLM call.
 		return nil, fmt.Errorf("failed to generate embedding: %w", err)
 	}
@@ -216,18 +215,14 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	return nil, 0, fmt.Errorf("embedding data is not in expected format")
 }
 
-// generateRequestHash creates an xxhash of the (normalized input, params).
-// Fallbacks are excluded since they only affect error handling.
-func (plugin *Plugin) generateRequestHash(req *schemas.BifrostRequest, params map[string]interface{}) (string, error) {
-	hashInput := map[string]interface{}{
-		"input":  plugin.getNormalizedInputForCaching(req),
-		"params": params,
-	}
-	jsonData, err := schemas.MarshalDeeplySorted(hashInput)
+// generateRequestHash hashes the exact native input. Parameters are already
+// hashed once in paramsHash; the direct ID includes both digests.
+func (plugin *Plugin) generateRequestHash(state *cacheState, req *schemas.BifrostRequest) (string, error) {
+	data, err := json.Marshal(plugin.getInputForCaching(state, req))
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request for hashing: %w", err)
+		return "", fmt.Errorf("failed to marshal request input: %w", err)
 	}
-	return fmt.Sprintf("%x", xxhash.Sum64(jsonData)), nil
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 // generateDirectCacheID returns a deterministic UUIDv5 derived from the cache
@@ -262,7 +257,7 @@ func (plugin *Plugin) generateDirectCacheID(provider schemas.ModelProvider, mode
 // buildResponseFromResult constructs a LLMPluginShortCircuit response from a cached VectorEntry result.
 //
 // Return contract:
-//   - (shortCircuit, nil): cache hit — caller should return shortCircuit to short-circuit upstream.
+//   - (shortCircuit, nil): cache hit вЂ” caller should return shortCircuit to short-circuit upstream.
 //   - (nil, nil): treat as a miss. Used for both genuine misses and "soft" misses
 //     (expired entry, unparseable expires_at, format mismatch). Caller proceeds to upstream.
 //   - (nil, err): hard error worth logging; caller logs and proceeds to upstream.
@@ -291,7 +286,7 @@ func (plugin *Plugin) buildResponseFromResult(ctx *schemas.BifrostContext, state
 		})
 		return nil, nil
 	} else if miss {
-		// Unparseable expires_at — treat as miss to be safe.
+		// Unparseable expires_at вЂ” treat as miss to be safe.
 		return nil, nil
 	}
 
@@ -316,7 +311,7 @@ func (plugin *Plugin) buildResponseFromResult(ctx *schemas.BifrostContext, state
 		}
 	}
 
-	msg := fmt.Sprintf("cache entry %s format mismatch (isStream=%t), treating as miss — entry may be corrupt", result.ID, isStream)
+	msg := fmt.Sprintf("cache entry %s format mismatch (isStream=%t), treating as miss вЂ” entry may be corrupt", result.ID, isStream)
 	plugin.logger.Warn(msg)
 	ctx.Log(schemas.LogLevelWarn, msg)
 	return nil, nil
@@ -378,7 +373,7 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 	streamChan := make(chan *schemas.BifrostStreamChunk)
 	done := ctx.Done()
 
-	// We deliberately do NOT pre-decode all chunks up front — that would
+	// We deliberately do NOT pre-decode all chunks up front вЂ” that would
 	// add O(N) latency before the first chunk is delivered, defeating the
 	// purpose of streaming for long responses. A malformed chunk is
 	// extremely unlikely (we wrote it as JSON ourselves), and on the rare
@@ -452,7 +447,7 @@ func (plugin *Plugin) stampCacheMetadataForHit(
 	inputTokens *int,
 ) {
 	// GetExtraFields() can return nil for older/corrupted cache entries that
-	// were written without ExtraFields populated. Bail rather than panic —
+	// were written without ExtraFields populated. Bail rather than panic вЂ”
 	// the chunk will still be delivered, just without cache metadata.
 	if extraFields == nil {
 		return

@@ -40,7 +40,7 @@
       "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC"
     ],
     "github.com/maximhq/bifrost/plugins/semanticcache": [
-      "TestDirectCacheKeepsNativeMatching",
+      "TestDirectCachePreservesExactMatching",
       "TestCacheReplayPreservesRawResponsePrecision",
       "TestCacheReplayPreservesResponsesRawResponsePrecision",
       "TestCacheRetentionStartupAndPeriodicSweep",

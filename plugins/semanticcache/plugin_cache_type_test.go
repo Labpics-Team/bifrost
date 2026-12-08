@@ -641,8 +641,8 @@ func TestPrewarmChangesParamsHash(t *testing.T) {
 		if hashOf(reqType, `{"ttl":"30m","prewarm":true}`) == hashOf(reqType, `{"ttl":"30m"}`) {
 			t.Errorf("%s: prewarm and real request share a params hash", reqType)
 		}
-		if hashOf(reqType, `{"ttl":"30m","prewarm":false}`) != hashOf(reqType, `{"ttl":"30m"}`) {
-			t.Errorf("%s: prewarm=false must hash like an omitted prewarm", reqType)
+		if hashOf(reqType, `{"ttl":"30m","prewarm":false}`) == hashOf(reqType, `{"ttl":"30m"}`) {
+			t.Errorf("%s: explicit prewarm=false must preserve the native parameter shape", reqType)
 		}
 		if hashOf(reqType, `{"comparison_response_id":"resp_a"}`) == hashOf(reqType, `{"comparison_response_id":"resp_b"}`) {
 			t.Errorf("%s: different comparison_response_id values share a params hash", reqType)
@@ -744,7 +744,7 @@ func runDirectSearchForTest(t *testing.T, plugin *Plugin, ctx *schemas.BifrostCo
 		t.Fatalf("hashMap failed: %v", err)
 	}
 	state.ParamsHash = paramsHash
-	sc, err := plugin.performDirectSearch(ctx, state, req, cacheKey, metadata, paramsHash)
+	sc, err := plugin.performDirectSearch(ctx, state, req, cacheKey, paramsHash)
 	return state, sc, err
 }
 

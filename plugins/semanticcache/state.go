@@ -34,6 +34,8 @@ type cacheState struct {
 	// identity scoping is disabled; empty (not nil) for a request with no
 	// identity. See resolveIdentityScope.
 	IdentityScope map[string]interface{}
+	RawBody       bool
+	Integration   string
 
 	// ShortCircuited is set when PreLLMHook served the response from cache
 	// (returned a non-nil LLMPluginShortCircuit). PostLLMHook uses this to
@@ -44,7 +46,8 @@ type cacheState struct {
 	// directCacheID (Weaviate 422 "id already exists").
 	ShortCircuited bool
 
-	CreatedAt time.Time
+	SemanticText string // The sole approximate input used by the semantic search.
+	CreatedAt    time.Time
 }
 
 // cacheStateMaxAge bounds how long an orphaned cacheState may live in memory
