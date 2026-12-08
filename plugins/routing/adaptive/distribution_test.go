@@ -109,3 +109,52 @@ func TestAdaptiveDirectionScoreDoesNotUseKeyUtilization(t *testing.T) {
 		t.Fatal("key selection lost the native utilization signal")
 	}
 }
+
+func TestAdaptiveAllFailedDirectionsKeepNativeScope(t *testing.T) {
+	c, _ := providerController()
+	for _, k := range testKeys {
+		observe(c, "p1", "m", k.ID, responseError(401))
+		observe(c, "p2", "m", k.ID, responseError(429))
+	}
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		allowed  []schemas.ModelProvider
+		want     schemas.ModelProvider
+	}{
+		{"bare model", "", nil, "p2"},
+		{"named provider", "p1", nil, "p1"},
+		{"restricted provider", "", []schemas.ModelProvider{"p1"}, "p1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 20 {
+				ctx := testContext()
+				if tc.allowed != nil {
+					ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, tc.allowed)
+				}
+				req := routeRequest(tc.provider)
+				if err := c.Route(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if p, _, f := req.GetRequestFields(); p != tc.want || len(f) != 0 {
+					t.Fatalf("native scope changed: %s %+v, want %s without inferred failing fallbacks", p, f, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestAdaptiveKeylessLastResortDistinguishesConfirmedRefusal(t *testing.T) {
+	c, now := testController()
+	for _, p := range []schemas.ModelProvider{"revoked", "temporary"} {
+		id := routeID{Provider: p, Model: "m"}
+		c.routes[id] = &route{routeID: id, Samples: 3, ErrorRate: 1, FailureClass: schemas.FailureClassRateLimit, FailedUntil: now.Add(time.Minute)}
+	}
+	c.routes[routeID{Provider: "revoked", Model: "m"}].FailureClass = schemas.FailureClassCredential
+	if got := c.lastResortScoreLocked(routeID{Provider: "revoked", Model: "m"}, *now); got != 0 {
+		t.Fatalf("keyless credential refusal presented as possible capacity: %f", got)
+	}
+	if got := c.lastResortScoreLocked(routeID{Provider: "temporary", Model: "m"}, *now); got <= 0 {
+		t.Fatalf("keyless temporary refusal lost native last resort: %f", got)
+	}
+}

@@ -3,6 +3,8 @@ package adaptive
 import (
 	"math"
 	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // The public EE contract defines the signals and their precedence, not its
@@ -69,12 +71,8 @@ func (r *route) healthScore(peerBaseline float64) float64 {
 	return latency * math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
 }
 
-func (r *route) score(peerBaseline float64) float64 {
-	// A minor key-level fair-share nudge; long streams cannot eliminate
-	// an otherwise usable key from rotation.
-	return r.healthScore(peerBaseline) * r.loadFactor()
-}
-
+// A minor key-level fair-share nudge; long streams cannot eliminate
+// an otherwise usable key from rotation.
 func (r *route) loadFactor() float64 {
 	return 1 - 0.2*float64(r.Inflight)/(1+float64(r.Inflight))
 }
@@ -99,6 +97,26 @@ func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline flo
 		return score * r.loadFactor()
 	}
 	return score
+}
+
+// lastResortScoreLocked describes usable evidence after ordinary health
+// selection has exhausted its pool. A temporary refusal does not establish
+// the same absence of capacity as a rejected credential or model. No hold
+// is released and no ordinary eligibility is granted by this calculation.
+func (c *Controller) lastResortScoreLocked(id routeID, now time.Time) float64 {
+	if h := c.holdLocked(id, now); h != nil && h.HoldClass != schemas.FailureClassRateLimit {
+		return 0
+	}
+	if r := c.routes[id]; r != nil {
+		// Native keyless providers do not create a durable key hold.
+		// A current failure cooldown can nevertheless carry the same
+		// confirmed refusal classification. Do not mistake it for capacity.
+		if id.KeyID == "" && r.failed(now) && r.FailureClass.IsPermanentPerKey() {
+			return 0
+		}
+		return r.healthScore(0)
+	}
+	return 1
 }
 
 // recoveryDueLocked grants a stale unhealthy route one live observation through

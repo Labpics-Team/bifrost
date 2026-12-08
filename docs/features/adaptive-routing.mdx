@@ -104,8 +104,14 @@ response, not the duration of generation.
 For an unnamed request the highest-scored provider is selected, with usable
 alternatives ordered by score. Provider scoring does not include the key-level
 utilization adjustment. Keys within a provider are selected by weight.
-No additional request, worker pool, concurrency limit or user setting is
-introduced.
+When all eligible directions have zero ordinary weight, an unnamed request
+still has a native primary attempt. Its last-resort selection uses the same
+distinction between possible capacity and confirmed refusals as key selection.
+The effective native key-pool policy (including configured-weight mode) still
+applies inside each provider. Due checks keep their priority. The all-failed
+choice does not generate additional failing fallbacks or redirect an explicitly
+named request. No additional request, worker pool, concurrency limit or user
+setting is introduced.
 Routing evaluates the grant and key pool for the actual provider and model of
 each direction. The model catalog resolves provider-specific names for inferred
 routes. A redirect keeps a compatible explicit fallback on its own model and

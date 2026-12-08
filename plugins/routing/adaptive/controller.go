@@ -298,14 +298,11 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		if c.config.load().RouteSelectionEnabled {
 			soft := weightedIndex(keys, func(key schemas.Key) float64 {
 				id := routeID{provider, model, key.ID}
-				h := c.holdLocked(id, now)
-				if h == nil || h.HoldClass != schemas.FailureClassRateLimit {
-					return 0
-				}
+				score := c.lastResortScoreLocked(id, now)
 				if r := c.routes[id]; r != nil {
-					return r.score(0)
+					return score * r.loadFactor()
 				}
-				return 1
+				return score
 			})
 			if soft >= 0 {
 				selected = soft

@@ -3,8 +3,10 @@ package adaptive
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -203,5 +205,152 @@ func exerciseHeldQuotas(t *testing.T, streaming, shared bool) {
 	t.Logf("actual upstream calls=%d, per-key=%d/%d, successful work=%d, unexpected results=%d", sent.Load(), hits[0].Load(), hits[1].Load(), successes.Load(), invalid.Load())
 	if sent.Load() != burst || invalid.Load() != 0 || successes.Load() < 30 || shared && successes.Load() != 2*quota {
 		t.Fatal("gateway suppressed available quota, duplicated calls, or changed the native outcome")
+	}
+}
+
+// Exercise both adaptive selection levels through the native pre-request
+// hook and provider workers. All directions have been refused, but only
+// the two temporary refusals can still provide work.
+type distributionProviders map[schemas.ModelProvider]*distributionAccount
+
+func (a distributionProviders) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return slices.Sorted(maps.Keys(a)), nil
+}
+func (a distributionProviders) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	return a[p].GetKeysForProvider(ctx, p)
+}
+func (a distributionProviders) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return a[p].GetConfigForProvider(p)
+}
+
+type distributionRouter struct{ c *Controller }
+
+func (r distributionRouter) GetName() string { return "fixture-routing" }
+func (r distributionRouter) Cleanup() error  { return nil }
+func (r distributionRouter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return r.c.Route(ctx, req)
+}
+func (r distributionRouter) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (r distributionRouter) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, e, nil
+}
+
+func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testing.T) {
+	for _, adaptiveKeys := range []bool{false, true} {
+		t.Run(fmt.Sprintf("adaptive_keys=%t", adaptiveKeys), func(t *testing.T) {
+			const burst = 64
+			const quota = 16
+			providers := []schemas.ModelProvider{"fixture-a", "fixture-b", "fixture-revoked"}
+			account := make(distributionProviders)
+			var seeded atomic.Bool
+			var sent atomic.Int32
+			var hits [3]atomic.Int32
+			ready := make(chan struct{})
+			for i, p := range providers {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					refuse := func(code int) {
+						w.WriteHeader(code)
+						if code == 401 {
+							fmt.Fprint(w, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"revoked fixture credential\"}}")
+						} else {
+							fmt.Fprint(w, "{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"temporarily at capacity\"}}")
+						}
+					}
+					if !seeded.Load() {
+						if i == 2 {
+							refuse(401)
+						} else {
+							refuse(429)
+						}
+						return
+					}
+					position := hits[i].Add(1)
+					if sent.Add(1) == burst {
+						close(ready)
+					}
+					select {
+					case <-ready:
+					case <-r.Context().Done():
+						return
+					case <-time.After(5 * time.Second):
+						http.Error(w, "incomplete burst", 503)
+						return
+					}
+					if i == 2 {
+						refuse(401)
+						return
+					}
+					if position > quota {
+						refuse(429)
+						return
+					}
+					fmt.Fprint(w, "{\"id\":\"fixture-response\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}")
+				}))
+				t.Cleanup(server.Close)
+				account[p] = &distributionAccount{
+					keys: []schemas.Key{{ID: string(p), Name: string(p), Value: *schemas.NewSecretVar(string(p)), Models: schemas.WhiteList{"*"}, Weight: 1}},
+					config: schemas.ProviderConfig{
+						NetworkConfig:            schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, MaxRetries: 0},
+						ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: burst, BufferSize: burst},
+						CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+					},
+				}
+			}
+			cfg := DefaultConfig()
+			cfg.RouteSelectionEnabled = adaptiveKeys
+			c := New(cfg)
+			c.SetCatalog(func(string) []schemas.ModelProvider { return providers }, account.GetKeysForProvider, func(schemas.ModelProvider, schemas.Key, string) bool { return true })
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: account, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+				LLMPlugins:  []schemas.LLMPlugin{distributionRouter{c}},
+				KeySelector: c.SelectKey, ProviderAttemptObserver: c,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown()
+			request := func(provider schemas.ModelProvider) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				return client.ChatCompletionRequest(testContext(), &schemas.BifrostChatRequest{Provider: provider, Model: "m",
+					Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("fixture work")}}}})
+			}
+			for i, p := range providers {
+				_, e := request(p)
+				if e == nil {
+					t.Fatal("fixture did not refuse initial request")
+				}
+				want := schemas.FailureClassRateLimit
+				if i == 2 {
+					want = schemas.FailureClassCredential
+				}
+				c.mu.Lock()
+				h := c.holdLocked(routeID{p, "m", string(p)}, c.now())
+				valid := h != nil && h.HoldClass == want
+				c.mu.Unlock()
+				if !valid {
+					t.Fatalf("missing initial %s hold on %s", want, p)
+				}
+			}
+			seeded.Store(true)
+			var wg sync.WaitGroup
+			var successes, unexpected atomic.Int32
+			for range burst {
+				wg.Go(func() {
+					res, e := request("")
+					if e == nil && res != nil && len(res.Choices) == 1 {
+						successes.Add(1)
+					} else if e == nil || e.StatusCode == nil || *e.StatusCode != 429 {
+						unexpected.Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			t.Logf("upstream calls=%d distribution=%d/%d/%d successful work=%d unexpected=%d", sent.Load(), hits[0].Load(), hits[1].Load(), hits[2].Load(), successes.Load(), unexpected.Load())
+			if sent.Load() != burst || hits[2].Load() != 0 || successes.Load() < 30 || unexpected.Load() != 0 {
+				t.Fatal("all-failed direction selection lost available capacity or changed the native outcome")
+			}
+		})
 	}
 }

@@ -11,15 +11,16 @@ import (
 )
 
 type direction struct {
-	provider schemas.ModelProvider
-	model    string
-	score    float64
-	latency  float64
-	due      *condition
-	recover  *route
-	eligible bool
-	known    bool
-	denied   bool
+	provider   schemas.ModelProvider
+	model      string
+	score      float64
+	lastResort float64 // Used only when no direction has ordinary weight.
+	latency    float64
+	due        *condition
+	recover    *route
+	eligible   bool
+	known      bool
+	denied     bool
 }
 type probeContextKey struct{}
 
@@ -176,6 +177,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.known, d.eligible = true, true
 		id := routeID{Provider: provider, Model: model}
 		d.score = c.healthScoreLocked(id, now, 0)
+		d.lastResort = c.lastResortScoreLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
 			if c.recoveryDueLocked(r, now) {
@@ -199,8 +201,10 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, measured := 0, 0
-	total, latency := 0.0, 0.0
+	count, measured, unheld := 0, 0, 0
+	total, latency, unheldScore, heldScore := 0.0, 0.0, 0.0, 0.0
+	var earliest *condition
+	var earliestScore float64
 	for _, key := range keys {
 		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
 			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
@@ -219,13 +223,36 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 				d.recover = r
 			}
 		}
-		if h := c.holdLocked(id, now); h != nil && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
-			d.due = h
+		// Mirror core's key-pool last resort: an unheld candidate is
+		// tried before all-held fail-open. Static key mode keeps the
+		// earliest-hold choice; adaptive key mode may distribute its
+		// attempts across the temporary refusals.
+		h := c.holdLocked(id, now)
+		fallbackScore := c.lastResortScoreLocked(id, now)
+		if h == nil {
+			unheld++
+			unheldScore += fallbackScore
+		} else {
+			heldScore += fallbackScore
+			if earliest == nil || h.HoldUntil.Before(earliest.HoldUntil) {
+				earliest, earliestScore = h, fallbackScore
+			}
+			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+				d.due = h
+			}
 		}
 	}
 	if count > 0 {
 		d.eligible = true
 		d.score = total / float64(count)
+		switch {
+		case unheld > 0:
+			d.lastResort = unheldScore / float64(count)
+		case c.config.load().RouteSelectionEnabled:
+			d.lastResort = heldScore / float64(count)
+		default:
+			d.lastResort = earliestScore
+		}
 		// Comparing the inverse first-response latency is relative across the
 		// providers serving this same requested model, including aliases.
 		if measured > 0 {
@@ -329,6 +356,15 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			return nil
 		}
 		selected.Provider, selected.Model = directions[0].provider, directions[0].model
+		if directions[0].score == 0 {
+			// All directions are currently failed. Native fail-open
+			// still dispatches one primary. Prefer possible capacity
+			// over a confirmed hard refusal, without adding fallbacks
+			// or changing a named-provider request.
+			if at := weightedIndex(directions, func(d direction) float64 { return d.lastResort }); at >= 0 {
+				selected.Provider, selected.Model = directions[at].provider, directions[at].model
+			}
+		}
 		// Bifrost ranks providers, but distributes traffic across keys.
 		// Due checks below are the exception to the healthiest-provider pick.
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
