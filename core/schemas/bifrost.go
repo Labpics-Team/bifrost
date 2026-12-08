@@ -39,6 +39,8 @@ type ProviderConfigurationObserver interface {
 }
 
 type ProviderAttemptInfo struct {
+	RequestType      RequestType
+	FreshWork        bool // Same native request-shape test used by adaptive routing.
 	Provider         ModelProvider
 	ProviderRevision string
 	Model            string

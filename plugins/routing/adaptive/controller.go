@@ -12,6 +12,8 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/keyselectors"
+	"github.com/maximhq/bifrost/core/providers/azure"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 )
@@ -47,6 +49,8 @@ type route struct {
 	Recovering        bool                 `json:"recovering"`
 	FailedUntil       time.Time            `json:"failed_until,omitempty"`
 	FailureClass      schemas.FailureClass `json:"failure_class,omitempty"`
+	// Disposable, operation-specific evidence belongs to this route revision.
+	operations *operationObservations
 }
 
 type RouteStatus struct {
@@ -427,7 +431,7 @@ func (c *Controller) BeginProviderAttempt(ctx *schemas.BifrostContext, info sche
 	r.KeyRevision = k.revision
 	r.Inflight++
 	r.LastSeen = now
-	a := &attempt{controller: c, ctx: ctx, route: r, start: now, key: k, keyEpoch: k.epoch, modelEpoch: r.Epoch, probeID: probeID, providerRevision: info.ProviderRevision}
+	a := &attempt{controller: c, ctx: ctx, route: r, start: now, operation: info.RequestType, freshWork: info.FreshWork, key: k, keyEpoch: k.epoch, modelEpoch: r.Epoch, probeID: probeID, providerRevision: info.ProviderRevision}
 	if providerProbe != nil && providerProbe.Provider == id.Provider && providerProbe.Model == id.Model && c.reservationCurrentLocked(*providerProbe, now) {
 		a.providerProbe = providerProbe
 		providerProbe = nil
@@ -451,6 +455,9 @@ type attempt struct {
 	mu                            sync.Mutex
 	done                          bool
 	first                         time.Duration
+	firstOutput                   time.Duration
+	operation                     schemas.RequestType
+	freshWork                     bool
 	failure                       schemas.FailureClass
 	retryAfter                    int64
 	observed                      bool
@@ -469,15 +476,25 @@ func (a *attempt) Observe(result *schemas.BifrostResponse, err *schemas.BifrostE
 	if a.done {
 		return
 	}
-	if result != nil && !a.hasResponse {
-		a.first = a.controller.now().Sub(a.start)
-		// Native provider latency excludes local injected-tool work. Prefer it
-		// when present; the first stream response stays the latency sample.
-		if extra := result.GetExtraFields(); extra != nil && extra.Latency > 0 {
-			a.first = time.Duration(extra.Latency) * time.Millisecond
+	if result != nil {
+		if !a.hasResponse {
+			a.first = a.controller.now().Sub(a.start)
+			// Keep the native health metric (which excludes injected-tool work).
+			if extra := result.GetExtraFields(); extra != nil && extra.Latency > 0 {
+				a.first = time.Duration(extra.Latency) * time.Millisecond
+			}
+			a.hasResponse = true
+			a.observed = true
 		}
-		a.hasResponse = true
-		a.observed = true
+		if a.freshWork && a.firstOutput == 0 {
+			if !bifrost.IsStreamRequestType(a.operation) {
+				a.firstOutput = a.first
+			} else if !azure.IsStreamPreamble(providerUtils.BuildClientStreamChunk(a.ctx, result, nil)) {
+				// ExtraFields.Latency on a later stream chunk is not necessarily
+				// cumulative. Measure from dispatch, not from response.created.
+				a.firstOutput = a.controller.now().Sub(a.start)
+			}
+		}
 	}
 	if err != nil {
 		a.failure = bifrost.ClassifyFailure(err)
@@ -575,6 +592,9 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	if failure == "" {
 		measured := float64(latency) / float64(time.Millisecond)
 		r.observeLatency(measured)
+		if a.hasResponse {
+			r.observeOperation(a.operation, a.firstOutput, now)
+		}
 		r.Consecutive = 0
 		r.Recoveries++
 		r.FailedUntil = time.Time{}

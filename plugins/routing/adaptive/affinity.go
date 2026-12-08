@@ -51,7 +51,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		excluded := allowed != nil && !slices.Contains(allowed, route.Provider)
 		if !excluded {
 			if adaptive {
-				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
+				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID, "")
 				excluded = d.denied || (d.known && d.score == 0)
 			} else {
 				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))

@@ -96,6 +96,28 @@ successful streams measure the first response, not the duration of generation.
 
 For an unnamed request the highest-scored provider is selected, with usable
 alternatives ordered by score. Keys within a provider are selected by weight.
+
+For ordinary new work, the provider score also compares recent successful
+time-to-output observations for the same operation (for example Responses
+streaming, rather than unary Chat Completions). Streaming startup metadata is
+not the first output; a later chunk's inter-event latency is not the
+request's time-to-output. The existing provider/key health and failure handling
+remain in force. A provider without observations for that operation uses the
+native prior.
+
+An otherwise healthy alternative without recent comparable observations can
+receive one genuine new-work request through the existing provider check lease.
+There is no additional inference request, queue, concurrency ceiling, or
+synthetic probe. Long-idle observations are replaced by the next real success.
+The observations are disposable and scoped to the current provider/key
+configuration, not part of the durable holds or incident ledger.
+
+Requests carrying prior turns, opaque reasoning or compaction, server-side
+references, or unclassified native payloads retain the existing selection and
+recovery policy. An optional check never displaces a healthy native session
+binding. This does not claim that provider-owned state is transferable; the
+native operation, credentials, explicit fallback chain and recovery policy
+remain authoritative.
 Routing evaluates the grant and key pool for the actual provider and model of
 each direction. The model catalog resolves provider-specific names for inferred
 routes. A redirect keeps a compatible explicit fallback on its own model and

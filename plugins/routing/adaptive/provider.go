@@ -11,15 +11,18 @@ import (
 )
 
 type direction struct {
-	provider schemas.ModelProvider
-	model    string
-	score    float64
-	latency  float64
-	due      *condition
-	recover  *route
-	eligible bool
-	known    bool
-	denied   bool
+	provider         schemas.ModelProvider
+	model            string
+	score            float64
+	latency          float64
+	operationLatency float64
+	operationSeen    time.Time
+	inflight         int
+	due              *condition
+	recover          *route
+	eligible         bool
+	known            bool
+	denied           bool
 }
 type probeContextKey struct{}
 
@@ -155,7 +158,7 @@ func directionAccess(access schemas.Access, provider schemas.ModelProvider, mode
 	return keys, restricted, !restricted || keyID == "" || slices.Contains(keys, keyID)
 }
 
-func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model, keyID string) direction {
+func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model, keyID string, operation schemas.RequestType) direction {
 	d := direction{provider: provider, model: model}
 	keyID = strings.TrimSpace(keyID)
 	keyIDs, restricted, permitted := directionAccess(access, provider, model, keyID)
@@ -178,6 +181,9 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.score = c.weightLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
+			sample := r.operationObservation(operation)
+			d.operationLatency, d.operationSeen = sample.latency, sample.at
+			d.inflight = r.Inflight
 			if c.recoveryDueLocked(r, now) {
 				d.recover = r
 			}
@@ -201,6 +207,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	defer c.mu.Unlock()
 	count, measured := 0, 0
 	total, latency := 0.0, 0.0
+	operationTotal, operationWeight := 0.0, 0.0
 	for _, key := range keys {
 		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
 			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
@@ -211,6 +218,14 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		weight := c.weightLocked(id, now)
 		total += weight
 		if r := c.routes[id]; r != nil {
+			d.inflight += r.Inflight
+			if sample := r.operationObservation(operation); weight > 0 && sample.latency > 0 {
+				operationTotal += weight * sample.latency
+				operationWeight += weight
+				if sample.at.After(d.operationSeen) {
+					d.operationSeen = sample.at
+				}
+			}
 			if weight > 0 && r.LatencyMS > 0 {
 				latency += r.LatencyMS
 				measured++
@@ -226,6 +241,9 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	if count > 0 {
 		d.eligible = true
 		d.score = total / float64(count)
+		if operationWeight > 0 {
+			d.operationLatency = operationTotal / operationWeight
+		}
 		// Comparing the inverse first-response latency is relative across the
 		// providers serving this same requested model, including aliases.
 		if measured > 0 {
@@ -274,7 +292,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	allowed := ctx.RoutingAllowedProviders(access == nil)
 	var current direction
 	if named {
-		current = c.direction(ctx, access, provider, model, "")
+		current = c.direction(ctx, access, provider, model, "", req.RequestType)
 		if current.denied {
 			return nil // An explicit governance refusal belongs to the native attempt.
 		}
@@ -292,7 +310,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 				continue // A generated route must have a single dispatch model.
 			}
 		}
-		d := c.direction(ctx, access, p, resolved, "")
+		d := c.direction(ctx, access, p, resolved, "", req.RequestType)
 		if d.eligible {
 			directions = append(directions, d)
 		}
@@ -303,9 +321,25 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			baseline = d.latency
 		}
 	}
-	if baseline > 0 {
-		for i := range directions {
-			directions[i].score *= latencyFactor(directions[i].latency / baseline)
+	fresh := !named && schemas.FreshRoutingWork(ctx, req)
+	operationBaseline := 0.0
+	if fresh {
+		for _, d := range directions {
+			if d.score > 0 && d.operationLatency > 0 && (operationBaseline == 0 || d.operationLatency < operationBaseline) {
+				operationBaseline = d.operationLatency
+			}
+		}
+	}
+	for i := range directions {
+		d := &directions[i]
+		if operationBaseline > 0 {
+			// Compare actual delay, without treating it as a capacity limit.
+			// Preserve the existing health weight and a neutral unknown prior.
+			if d.operationLatency > 0 {
+				d.score *= operationBaseline / d.operationLatency
+			}
+		} else if baseline > 0 {
+			d.score *= latencyFactor(d.latency / baseline)
 		}
 	}
 	// Shuffle only equal scores so a new key/provider starts with a fair share.
@@ -341,6 +375,30 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 				break
 			}
 		}
+		if fresh && !checking && operationBaseline > 0 && directions[0].score > 0 {
+			// A healthy but unused alternative cannot become degraded without
+			// traffic. Re-use the existing provider-only lease to refresh
+			// stale evidence using one genuine new-work request.
+			var oldest *direction
+			now := c.now()
+			for i := 1; i < len(directions); i++ {
+				d := &directions[i]
+				if d.score > 0 && d.inflight == 0 &&
+					(d.operationSeen.IsZero() || now.Sub(d.operationSeen) >= recoveryInterval) &&
+					(oldest == nil || d.operationSeen.Before(oldest.operationSeen)) {
+					oldest = d
+				}
+			}
+			if oldest != nil {
+				c.mu.Lock()
+				reserved := c.reserveProviderCheckLocked(ctx, routeID{Provider: oldest.provider, Model: oldest.model}, now)
+				c.mu.Unlock()
+				if reserved {
+					selected.Provider, selected.Model = oldest.provider, oldest.model
+					checking = true
+				}
+			}
+		}
 	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 {
 		checking = c.reserveProbe(ctx, current)
 		if !checking {
@@ -349,7 +407,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 					if allowed != nil && !slices.Contains(allowed, fb.Provider) {
 						continue
 					}
-					if c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID).score > 0 {
+					if c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID, req.RequestType).score > 0 {
 						selected = fb
 						redirected = true
 						break
@@ -391,7 +449,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			continue
 		}
 		if prune {
-			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 {
+			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID, req.RequestType); d.known && d.score == 0 {
 				continue
 			}
 		}
