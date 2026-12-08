@@ -175,7 +175,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		defer c.mu.Unlock()
 		d.known, d.eligible = true, true
 		id := routeID{Provider: provider, Model: model}
-		d.score = c.weightLocked(id, now)
+		d.score = c.healthScoreLocked(id, now, 0)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
 			if c.recoveryDueLocked(r, now) {
@@ -208,7 +208,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		}
 		count++
 		id := routeID{provider, model, key.ID}
-		weight := c.weightLocked(id, now)
+		weight := c.healthScoreLocked(id, now, 0)
 		total += weight
 		if r := c.routes[id]; r != nil {
 			if weight > 0 && r.LatencyMS > 0 {

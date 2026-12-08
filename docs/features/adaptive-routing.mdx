@@ -87,15 +87,25 @@ Explicit pins remain a separate native choice.
 With adaptive key selection on, errors have the strongest influence, then
 first-response latency relative to eligible peers and current load. Static key
 weights apply when adaptive key selection is off, including normal native
-session-key affinity; transient health alone does not override that mode. Both modes skip held managed
-keys. When every eligible key is held, one real request can check the key with
-the soonest deadline. In a mixed pool, temporarily unhealthy keys without a hold
-can receive fallback traffic before any held key is checked early. Cancellation
-and caller faults do not reduce key health. Long
-successful streams measure the first response, not the duration of generation.
+session-key affinity; transient health alone does not override that mode. Both
+modes normally skip held managed keys. A due hold can reserve a real checking
+request. When every eligible key is held, core's native last-resort attempt
+remains available: adaptive key selection distributes those attempts across
+rate-limited keys by their observed weight rather than concentrating all of
+them on the key with the earliest check time. If there are no rate-limited keys,
+or adaptive key selection is off, the existing earliest-check choice remains.
+This is the all-held exception, including when a hold time came from an upstream
+Retry-After; it does not change hold membership or admit a second checking lease
+for a key. In a mixed pool, temporarily unhealthy keys without a hold can receive
+fallback traffic before any held key is checked early. Cancellation and caller
+faults do not reduce key health. Long successful streams measure the first
+response, not the duration of generation.
 
 For an unnamed request the highest-scored provider is selected, with usable
-alternatives ordered by score. Keys within a provider are selected by weight.
+alternatives ordered by score. Provider scoring does not include the key-level
+utilization adjustment. Keys within a provider are selected by weight.
+No additional request, worker pool, concurrency limit or user setting is
+introduced.
 Routing evaluates the grant and key pool for the actual provider and model of
 each direction. The model catalog resolves provider-specific names for inferred
 routes. A redirect keeps a compatible explicit fallback on its own model and
@@ -114,10 +124,16 @@ A degraded or recovering route that has not received an attempt for 30 seconds
 can use the same lease for one fresh observation. This priority lease does not
 exclude ordinary traffic from a recovering key. The next attempt resets that interval.
 
-This local recovery boost continues until real responses establish health,
-so the first successful check does not leave a provider stuck behind its healthy
-alternative. One active admission lease limits priority checks; healthy fallbacks
-remain available.
+Recovery uses the route's observed latency and clean-response progress instead
+of multiplying that progress by the preceding failure episode's error penalty.
+On the fifth clean recovery outcome, the old error estimate is reset; incident
+history remains available. A new failure still affects health. One active
+admission lease limits priority checks; healthy fallbacks remain available.
+
+The scoring is not token-normalized or a measured estimate of upstream
+capacity. Observations from real traffic are still the input to the existing
+first-response latency calculation. Improving scoring does not establish that
+a provider will increase its actual capacity under overload.
 
 After five minutes an unreported check can be replaced. Its old physical request
 may still be running. Its late outcome releases only the in-flight count;

@@ -57,21 +57,29 @@ func (r *route) recovering() bool {
 	return !r.FailedUntil.IsZero() || r.Recovering && r.Recoveries < 5
 }
 
-func (r *route) score(peerBaseline float64) float64 {
-	// Errors dominate substantial degradation. Latency is relative to both
-	// the eligible peers and this key's own recent performance. Keep load
-	// a smaller, bounded adjustment rather than letting long streams
-	// eliminate an otherwise healthy key from rotation.
-	w := math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
-	w *= latencyFactor(r.latencyRatio(peerBaseline))
-	w *= 1 - 0.2*float64(r.Inflight)/(1+float64(r.Inflight))
+// healthScore is shared by direction and key selection. The documented EE
+// direction score uses errors and latency, not key utilization. Once a route
+// enters recovery, clean real outcomes must earn its share back without also
+// paying the penalty from the failure episode that triggered recovery.
+func (r *route) healthScore(peerBaseline float64) float64 {
+	latency := latencyFactor(r.latencyRatio(peerBaseline))
 	if r.recovering() {
-		w *= 0.1 + 0.18*float64(r.Recoveries)
+		return latency * (0.1 + 0.18*float64(min(r.Recoveries, 5)))
 	}
-	return w
+	return latency * math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
 }
 
-func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline float64) float64 {
+func (r *route) score(peerBaseline float64) float64 {
+	// A minor key-level fair-share nudge; long streams cannot eliminate
+	// an otherwise usable key from rotation.
+	return r.healthScore(peerBaseline) * r.loadFactor()
+}
+
+func (r *route) loadFactor() float64 {
+	return 1 - 0.2*float64(r.Inflight)/(1+float64(r.Inflight))
+}
+
+func (c *Controller) healthScoreLocked(id routeID, now time.Time, peerBaseline float64) float64 {
 	if c.holdLocked(id, now) != nil {
 		return 0
 	}
@@ -82,7 +90,15 @@ func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline flo
 	if r.failed(now) {
 		return 0
 	}
-	return r.score(peerBaseline)
+	return r.healthScore(peerBaseline)
+}
+
+func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline float64) float64 {
+	score := c.healthScoreLocked(id, now, peerBaseline)
+	if r := c.routes[id]; r != nil {
+		return score * r.loadFactor()
+	}
+	return score
 }
 
 // recoveryDueLocked grants a stale unhealthy route one live observation through
