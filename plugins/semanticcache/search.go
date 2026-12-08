@@ -81,7 +81,7 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, state *
 
 	embedding, inputTokens, err := plugin.generateEmbedding(ctx, text)
 	if err != nil {
-		// Note: silent skip вЂ” provider misconfig or transient embedding errors
+		// Note: silent skip — provider misconfig or transient embedding errors
 		// fall through to the upstream LLM call.
 		return nil, fmt.Errorf("failed to generate embedding: %w", err)
 	}
@@ -257,7 +257,7 @@ func (plugin *Plugin) generateDirectCacheID(provider schemas.ModelProvider, mode
 // buildResponseFromResult constructs a LLMPluginShortCircuit response from a cached VectorEntry result.
 //
 // Return contract:
-//   - (shortCircuit, nil): cache hit вЂ” caller should return shortCircuit to short-circuit upstream.
+//   - (shortCircuit, nil): cache hit — caller should return shortCircuit to short-circuit upstream.
 //   - (nil, nil): treat as a miss. Used for both genuine misses and "soft" misses
 //     (expired entry, unparseable expires_at, format mismatch). Caller proceeds to upstream.
 //   - (nil, err): hard error worth logging; caller logs and proceeds to upstream.
@@ -286,7 +286,7 @@ func (plugin *Plugin) buildResponseFromResult(ctx *schemas.BifrostContext, state
 		})
 		return nil, nil
 	} else if miss {
-		// Unparseable expires_at вЂ” treat as miss to be safe.
+		// Unparseable expires_at — treat as miss to be safe.
 		return nil, nil
 	}
 
@@ -311,7 +311,7 @@ func (plugin *Plugin) buildResponseFromResult(ctx *schemas.BifrostContext, state
 		}
 	}
 
-	msg := fmt.Sprintf("cache entry %s format mismatch (isStream=%t), treating as miss вЂ” entry may be corrupt", result.ID, isStream)
+	msg := fmt.Sprintf("cache entry %s format mismatch (isStream=%t), treating as miss — entry may be corrupt", result.ID, isStream)
 	plugin.logger.Warn(msg)
 	ctx.Log(schemas.LogLevelWarn, msg)
 	return nil, nil
@@ -373,7 +373,7 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 	streamChan := make(chan *schemas.BifrostStreamChunk)
 	done := ctx.Done()
 
-	// We deliberately do NOT pre-decode all chunks up front вЂ” that would
+	// We deliberately do NOT pre-decode all chunks up front — that would
 	// add O(N) latency before the first chunk is delivered, defeating the
 	// purpose of streaming for long responses. A malformed chunk is
 	// extremely unlikely (we wrote it as JSON ourselves), and on the rare
@@ -447,7 +447,7 @@ func (plugin *Plugin) stampCacheMetadataForHit(
 	inputTokens *int,
 ) {
 	// GetExtraFields() can return nil for older/corrupted cache entries that
-	// were written without ExtraFields populated. Bail rather than panic вЂ”
+	// were written without ExtraFields populated. Bail rather than panic —
 	// the chunk will still be delivered, just without cache metadata.
 	if extraFields == nil {
 		return
