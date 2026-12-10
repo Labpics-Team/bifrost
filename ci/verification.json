@@ -219,6 +219,13 @@
     ],
     "github.com/maximhq/bifrost/plugins/routing/adaptive": [
       "TestAdaptiveChoosesHealthiestProviderAndWeightsKeys",
+      "TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts",
+      "TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess",
+      "TestAdaptiveDirectionScoreDoesNotUseKeyUtilization",
+      "TestAdaptiveAllHeldUsesBothAvailableQuotasThroughCore",
+      "TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore",
+      "TestAdaptiveAllFailedDirectionsKeepNativeScope",
+      "TestAdaptiveKeylessLastResortDistinguishesConfirmedRefusal",
       "TestAdaptiveSelfLatencyDegradesEvenWithoutPeer",
       "TestAdaptivePartialHoldDegradesProviderAndDefersDiagnostic",
       "TestAdaptiveReholdResumesAndResetsLadder",
