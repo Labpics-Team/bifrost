@@ -378,16 +378,18 @@ the operator-selected scope; they are not claims of equivalent model behavior.
 Semantic matching is approximate, not a correctness guarantee. For chat and
 Responses, the comparable text is the last user message; the rest of the
 conversation (including tool results, opaque items, other content and
-instructions) and all typed parameters must match. Text completion, speech and
-image prompts keep their configured similarity behavior. No comparable text
+instructions) and all typed parameters must match. Single-prompt text completion, speech and
+image prompts keep their configured similarity behavior. Batches of independent
+completion prompts use direct matching only. No comparable text
 means no embedding request. Raw passthrough includes a digest of the actual
 buffered body; a streaming body that cannot be identified, a caller-supplied
 direct credential, and explicit provider-owned continuations, stored runs,
 background operations or compaction requests must reach the provider.
 
 The identity revision changes both direct IDs and semantic filters. Old
-entries are no longer read by this release and expire through the normal
-retention worker; no manual migration or deletion is necessary. A rollback to
+entries are no longer read by this release. Qdrant removes them through the
+normal retention worker. Stores without conditional deletion, including pgvector,
+retain them until operators remove them. A rollback to
 the old code restores its old matching behavior. Provider prompt caching is
 independent and unchanged. Cached opaque response JSON still preserves
 its numbers on replay.

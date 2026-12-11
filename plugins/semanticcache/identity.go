@@ -10,7 +10,8 @@ import (
 )
 
 // A new identity revision prevents both lookup paths from reading entries
-// created by the old lossy identity. Existing retention removes them normally.
+// created by the old lossy identity. Backend retention or operator cleanup
+// removes the obsolete entries.
 const cacheIdentityRevision = "typed-exact-v2"
 
 type cachePayload struct {
@@ -104,6 +105,9 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 	if state != nil && state.IdentityScope != nil {
 		metadata["identity_scope"] = state.IdentityScope
 	}
+	// The same extension bag may override native fields or be ignored by the
+	// outbound serializer. Both cache paths must distinguish those requests.
+	metadata["passthrough_extra_parameters"] = state != nil && state.PassthroughExtraParams
 	if state != nil && state.RawBody {
 		if len(payload.raw) == 0 {
 			return nil, fmt.Errorf("raw request identity unavailable")
@@ -219,8 +223,13 @@ func (plugin *Plugin) conversationScope(state *cacheState, req *schemas.BifrostR
 				return &copy, *input.PromptStr
 			}
 			if input.PromptArray != nil {
-				copy.PromptArray = make([]string, len(input.PromptArray))
-				return &copy, strings.Join(input.PromptArray, "\n")
+				if len(input.PromptArray) == 1 {
+					copy.PromptArray = []string{""}
+					return &copy, input.PromptArray[0]
+				}
+				// One embedding cannot compare independent prompts by position.
+				// Preserve the complete batch and leave it on the direct path.
+				return input, ""
 			}
 		}
 	case *schemas.SpeechInput:

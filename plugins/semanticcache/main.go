@@ -561,7 +561,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	}
 
 	large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
-	if plugin.namespaceUnavailable.Load() || large || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil || mustReachProvider(req) {
+	if plugin.namespaceUnavailable.Load() || large || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil || mustReachProvider(ctx, req) {
 		plugin.clearCacheState(requestID)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
@@ -611,6 +611,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	state.IdentityScope = plugin.resolveIdentityScope(ctx)
 	state.RawBody, _ = ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
 	state.Integration, _ = ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
+	state.PassthroughExtraParams, _ = ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
 	metadata, err := plugin.buildRequestMetadataForCaching(state, req)
 	if err != nil {
 		plugin.clearCacheState(requestID)

@@ -323204,10 +323204,10 @@
     },
     {
       "name": "328. [SERIAL] Labpics gateway contracts (labpics-gateway-contracts) (Labpics PR #2)",
-      "description": "Fork wire contracts that need the real client/provider path: native cross-protocol cache replay and governance accounting. The cache case creates a direct-only semantic_cache plugin only when none exists, never overwrites an existing configuration, and deletes only the plugin whose namespace proves it was created by this run; it clears its cache partition. The cache case uses native /anthropic/v1/messages ingress with openai/gpt-4o-mini and an unchanged anthropic-version. It proves exact replay and native case/outer-whitespace normalization. Cache writes are asynchronous; initial replay is bounded to five attempts. The governance case uses one small completion, waits for accounted usage without generating additional inference, checks two 429 refusals and metadata access. [SERIAL] separates plugin lifecycle changes from the parallel sweep. Readiness and routing catalog contracts are verified by required native Go HTTP tests; the production image verifier also checks actual startup and cache outages. No unknown-outcome replay policy is asserted.",
+      "description": "Fork wire contracts that need the real client/provider path: native cross-protocol cache replay and governance accounting. The cache case creates a direct-only semantic_cache plugin only when none exists, never overwrites an existing configuration, and deletes only the plugin whose namespace proves it was created by this run; it clears its cache partition. The cache case uses native /anthropic/v1/messages ingress with openai/gpt-4o-mini and an unchanged anthropic-version. It proves exact replay while case and outer-whitespace variants miss the direct cache. Cache writes are asynchronous; initial replay is bounded to five attempts. The governance case uses one small completion, waits for accounted usage without generating additional inference, checks two 429 refusals and metadata access. [SERIAL] separates plugin lifecycle changes from the parallel sweep. Readiness and routing catalog contracts are verified by required native Go HTTP tests; the production image verifier also checks actual startup and cache outages. No unknown-outcome replay policy is asserted.",
       "item": [
         {
-          "name": "328.3 openai/gpt-4o-mini /anthropic/v1/messages native direct cache reuses case and outer-whitespace variants - labpics-gateway-contracts (Labpics PR #2)",
+          "name": "328.3 openai/gpt-4o-mini /anthropic/v1/messages native direct cache distinguishes case and outer-whitespace variants - labpics-gateway-contracts (Labpics PR #2)",
           "event": [
             {
               "listen": "prerequest",
@@ -323350,8 +323350,8 @@
                   "    }",
                   "  });",
                   "}",
-                  "// Native direct matching lowercases text and trims its edges before hashing.",
-                  "// These benign prompt variants retain the same intent and reuse the seeded entry.",
+                  "// Native direct matching preserves exact text, including case and whitespace.",
+                  "// Only an exact repeat may reuse the seeded entry.",
                   "function textVariants() {",
                   "  var lower = {",
                   "    model: seed.model,",
@@ -323361,7 +323361,7 @@
                   "  };",
                   "  send(lower, function (caseOK, caseBody, caseResponse) {",
                   "    if (!caseOK) { return cleanup(); }",
-                  "    outcome('native case normalization reuses the original direct response', caseResponse, caseBody, true);",
+                  "    outcome('native case variant misses the original direct response', caseResponse, caseBody, false);",
                   "    var spaces = {",
                   "      model: seed.model,",
                   "      messages: [{ role: seed.messages[0].role, content: '  ' + seed.messages[0].content + '  ' }],",
@@ -323369,7 +323369,7 @@
                   "      temperature: seed.temperature",
                   "    };",
                   "    send(spaces, function (spacesOK, spacesBody, spacesResponse) {",
-                  "      if (spacesOK) { outcome('native outer-whitespace normalization reuses the original direct response', spacesResponse, spacesBody, true); }",
+                  "      if (spacesOK) { outcome('native whitespace variant misses the original direct response', spacesResponse, spacesBody, false); }",
                   "      cleanup();",
                   "    });",
                   "  });",

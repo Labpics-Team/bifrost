@@ -33,9 +33,10 @@ type cacheState struct {
 	// so an entry is only ever served to the identity that wrote it. Nil when
 	// identity scoping is disabled; empty (not nil) for a request with no
 	// identity. See resolveIdentityScope.
-	IdentityScope map[string]interface{}
-	RawBody       bool
-	Integration   string
+	IdentityScope          map[string]interface{}
+	RawBody                bool
+	Integration            string
+	PassthroughExtraParams bool
 
 	// ShortCircuited is set when PreLLMHook served the response from cache
 	// (returned a non-nil LLMPluginShortCircuit). PostLLMHook uses this to

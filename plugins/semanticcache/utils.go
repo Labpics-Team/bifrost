@@ -122,8 +122,34 @@ func hashMap(m map[string]interface{}) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
+var cacheProviderOwnedParameters = [...]string{"access_programs", "background_options", "previous_response_id", "conversation", "context_management"}
+
 // mustReachProvider reports requests whose provider-side operation cannot be replayed.
-func mustReachProvider(req *schemas.BifrostRequest) bool {
+func mustReachProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	passthrough := ctx != nil && ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true
+	disableStore := ctx != nil && ctx.Value(schemas.BifrostContextKeyDisableStore) == true
+	if ctx != nil && ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) == true {
+		payload, err := payloadForCache(req)
+		if err != nil {
+			return true
+		}
+		// A raw SDK request can carry operations absent from its typed fields.
+		// Hashing that body distinguishes its content, but cannot replay a new
+		// provider-side operation even when the body is repeated exactly.
+		for _, name := range cacheProviderOwnedParameters {
+			if field := gjson.GetBytes(payload.raw, name); field.Exists() && field.Type != gjson.Null {
+				return true
+			}
+		}
+		for _, name := range []string{"store", "background", "prompt_cache_options.prewarm"} {
+			if name == "store" && disableStore {
+				continue
+			}
+			if field := gjson.GetBytes(payload.raw, name); field.Exists() && field.Type != gjson.False {
+				return true
+			}
+		}
+	}
 	var opts *schemas.PromptCacheOptions
 	switch {
 	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
@@ -131,20 +157,58 @@ func mustReachProvider(req *schemas.BifrostRequest) bool {
 		// A cached answer cannot validate a provider-owned continuation,
 		// start a new stored run, or perform a requested compaction.
 		if params.AccessPrograms != nil || params.BackgroundOptions != nil ||
-			(params.Background != nil && *params.Background) ||
-			(params.Store != nil && *params.Store) ||
+			cacheEffectiveBool(params.Background, params.ExtraParams, "background", passthrough) ||
+			(!disableStore && cacheEffectiveBool(params.Store, params.ExtraParams, "store", passthrough)) ||
 			(params.PreviousResponseID != nil && *params.PreviousResponseID != "") ||
-			params.Conversation != nil || len(params.ContextManagement) != 0 {
+			params.Conversation != nil || len(params.ContextManagement) != 0 ||
+			params.ExtraParams["context_management"] != nil ||
+			cacheHasProviderOwnedExtras(params.ExtraParams, passthrough) {
 			return true
 		}
 		opts = params.PromptCacheOptions
 	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
-		if req.ChatRequest.Params.Store != nil && *req.ChatRequest.Params.Store {
+		params := req.ChatRequest.Params
+		if (!disableStore && cacheEffectiveBool(params.Store, params.ExtraParams, "store", passthrough)) ||
+			cacheHasProviderOwnedExtras(params.ExtraParams, passthrough) {
 			return true
 		}
-		opts = req.ChatRequest.Params.PromptCacheOptions
+		opts = params.PromptCacheOptions
 	}
 	return opts != nil && opts.Prewarm != nil && *opts.Prewarm
+}
+
+// ExtraParams takes precedence only when the outbound merge is enabled. An
+// invalid boolean must reach the provider's validator instead of replaying an
+// earlier answer. A provider can force store=false later in its own call; until
+// that policy is known, bypassing an explicit store request is conservative.
+func cacheEffectiveBool(value *bool, extras map[string]any, name string, passthrough bool) bool {
+	if passthrough {
+		if extra, ok := extras[name]; ok {
+			encoded, err := json.Marshal(extra)
+			return err != nil || string(encoded) != "false"
+		}
+	}
+	return value != nil && *value
+}
+
+func cacheHasProviderOwnedExtras(extras map[string]any, passthrough bool) bool {
+	if !passthrough {
+		return false
+	}
+	for _, name := range cacheProviderOwnedParameters {
+		if extras[name] != nil {
+			return true
+		}
+	}
+	if options, ok := extras["prompt_cache_options"]; ok {
+		encoded, err := json.Marshal(options)
+		if err != nil {
+			return true
+		}
+		prewarm := gjson.GetBytes(encoded, "prewarm")
+		return prewarm.Exists() && prewarm.Type != gjson.False
+	}
+	return false
 }
 
 // float64ToFloat32Embedding converts a []float64 to a []float32. The semantic cache
