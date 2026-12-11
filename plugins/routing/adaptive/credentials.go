@@ -196,14 +196,23 @@ func (c *Controller) syncKeyState(provider schemas.ModelProvider, key schemas.Ke
 			}
 		}
 		if k := c.keyStates[id]; k != nil && k.revision == revision {
-			return transition{publish: func() { k.snapshot = frozen; k.providerRevision = providerRevision; accepted = k }}
+			return transition{publish: func() {
+				k.snapshot = frozen
+				k.providerRevision = providerRevision
+				accepted = k
+				delete(c.pendingResets, id)
+			}}
 		}
+		resetGeneration := c.pendingResets[id]
 		t := c.retireKeyLocked(provider, key.ID, "The configured credential changed; previous observations no longer apply.")
 		t.advance = c.keyStates[id] != nil
 		t.publish = func() {
 			c.forgetReleasedLocked(provider, key.ID, "")
 			accepted = &keyState{revision: revision, snapshot: frozen, providerRevision: providerRevision}
 			c.keyStates[id] = accepted
+			if c.pendingResets[id] == resetGeneration {
+				delete(c.pendingResets, id) // This transition already retired the old credential.
+			}
 			for rid := range c.routes {
 				if rid.Provider == provider && rid.KeyID == key.ID {
 					delete(c.routes, rid)
@@ -249,6 +258,44 @@ func (c *Controller) ResetProvider(provider schemas.ModelProvider) error {
 func (c *Controller) ResetKey(provider schemas.ModelProvider, keyID string) error {
 	return c.reset(provider, keyID)
 }
+
+// QueueKeyResets shares the existing maintenance worker and one persistence
+// budget. Native management writes never wait on one SQL timeout per key.
+func (c *Controller) QueueKeyResets(provider schemas.ModelProvider, keyIDs []string) {
+	if len(keyIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	// A request may adopt the committed credential before this callback runs.
+	// Such observations belong to the new configuration and must survive.
+	live := make(map[string]string, len(keyIDs))
+	for _, keyID := range keyIDs {
+		live[keyID] = ""
+	}
+	if c.keys != nil {
+		if keys, err := c.keys(context.Background(), provider); err == nil {
+			for _, key := range keys {
+				if _, selected := live[key.ID]; selected {
+					live[key.ID] = credentialRevision(key, c.providerRevisions[provider])
+				}
+			}
+		}
+	}
+	for _, keyID := range keyIDs {
+		id := routeID{Provider: provider, KeyID: keyID}
+		if current := c.keyStates[id]; current != nil && current.revision == live[keyID] && current.revision != "" {
+			delete(c.pendingResets, id)
+			continue
+		}
+		c.markResetLocked(id)
+	}
+	c.mu.Unlock()
+	select {
+	case c.resetWake <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Controller) reset(provider schemas.ModelProvider, keyID string) error {
 	id := routeID{Provider: provider, KeyID: keyID}
 	c.mu.Lock()
@@ -273,31 +320,55 @@ func (c *Controller) markResetLocked(id routeID) uint64 {
 }
 
 func (c *Controller) retryReset(ctx context.Context, scope routeID, generation uint64) error {
-	provider, keyID := scope.Provider, scope.KeyID
+	return c.retryResets(ctx, map[routeID]uint64{scope: generation})
+}
+
+func (c *Controller) retryResets(ctx context.Context, pending map[routeID]uint64) error {
+	if len(pending) == 0 {
+		return nil
+	}
 	return c.transition(ctx, func() transition {
-		if c.pendingResets[scope] != generation {
-			return transition{}
+		t := transition{}
+		active := make(map[routeID]uint64, len(pending))
+		for scope, generation := range pending {
+			if c.pendingResets[scope] != generation {
+				continue
+			}
+			// A provider reset already covers each narrower key reset.
+			if scope.KeyID != "" {
+				if full, ok := pending[routeID{Provider: scope.Provider}]; ok && c.pendingResets[routeID{Provider: scope.Provider}] == full {
+					active[scope] = generation
+					continue
+				}
+			}
+			active[scope] = generation
+			part := c.retireKeyLocked(scope.Provider, scope.KeyID, "The key or provider was edited or removed; its previous observations no longer apply.")
+			t.remove = append(t.remove, part.remove...)
+			t.incidents = append(t.incidents, part.incidents...)
+			t.events = append(t.events, part.events...)
 		}
-		t := c.retireKeyLocked(provider, keyID, "The key or provider was edited or removed; its previous observations no longer apply.")
-		t.advance = true
+		t.advance = len(active) > 0
 		t.publish = func() {
-			c.forgetReleasedLocked(provider, keyID, "")
-			if c.pendingResets[scope] == generation {
-				delete(c.pendingResets, scope)
-			}
-			for id := range c.routes {
-				if id.Provider == provider && (keyID == "" || id.KeyID == keyID) {
-					delete(c.routes, id)
-					delete(c.pendingDiagnostics, id)
+			for scope, generation := range active {
+				provider, keyID := scope.Provider, scope.KeyID
+				c.forgetReleasedLocked(provider, keyID, "")
+				if c.pendingResets[scope] == generation {
+					delete(c.pendingResets, scope)
 				}
-			}
-			for id := range c.keyStates {
-				if id.Provider == provider && (keyID == "" || id.KeyID == keyID) {
-					delete(c.keyStates, id)
+				for id := range c.routes {
+					if id.Provider == provider && (keyID == "" || id.KeyID == keyID) {
+						delete(c.routes, id)
+						delete(c.pendingDiagnostics, id)
+					}
 				}
-			}
-			if keyID == "" && c.providerExists != nil && !c.providerExists(provider) {
-				delete(c.providerRevisions, provider)
+				for id := range c.keyStates {
+					if id.Provider == provider && (keyID == "" || id.KeyID == keyID) {
+						delete(c.keyStates, id)
+					}
+				}
+				if keyID == "" && c.providerExists != nil && !c.providerExists(provider) {
+					delete(c.providerRevisions, provider)
+				}
 			}
 		}
 		return t

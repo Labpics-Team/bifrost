@@ -59,8 +59,11 @@ func vaultRemoveCallback(tx *gorm.DB) {
 		return
 	}
 	forEachModel(tx, func(model interface{}, keyer schemas.VaultPathKeyer) {
-		if _, ok := model.(*tables.TableKey); ok && providerKeyVaultScope(tx.Statement.Context) != nil {
-			return // provider-key CRUD defers vault cleanup to the SQL transaction boundary
+		if key, ok := model.(*tables.TableKey); ok {
+			if changes := providerKeyVaultScope(tx.Statement.Context); changes != nil {
+				changes.replace(key, nil)
+				return // Full replacements and key CRUD share the transaction's cleanup.
+			}
 		}
 		tableName := tx.Statement.Table
 		base := schemas.VaultBasePath(tableName, keyer.VaultPathKey())

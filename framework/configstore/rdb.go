@@ -1600,17 +1600,23 @@ func (s *RDBConfigStore) LockProviderKeyMutation(ctx context.Context, provider s
 
 // GetProviderKeys retrieves all keys for a provider ordered by creation time.
 func (s *RDBConfigStore) GetProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
-	return s.getProviderKeys(ctx, provider, s.DB())
+	return s.getProviderKeys(ctx, provider, s.DB(), false)
+}
+
+// GetResolvedProviderKeys refuses a snapshot whose Vault credentials could
+// not be read, including serialized settings no longer visible after conversion.
+func (s *RDBConfigStore) GetResolvedProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	return s.getProviderKeys(ctx, provider, s.DB(), true)
 }
 
 func (s *RDBConfigStore) GetProviderKeysInTransaction(ctx context.Context, provider schemas.ModelProvider, tx *gorm.DB) ([]schemas.Key, error) {
 	if tx == nil {
 		return nil, errors.New("provider key read requires a transaction")
 	}
-	return s.getProviderKeys(ctx, provider, tx)
+	return s.getProviderKeys(ctx, provider, tx, false)
 }
 
-func (s *RDBConfigStore) getProviderKeys(ctx context.Context, provider schemas.ModelProvider, db *gorm.DB) ([]schemas.Key, error) {
+func (s *RDBConfigStore) getProviderKeys(ctx context.Context, provider schemas.ModelProvider, db *gorm.DB, requireResolved bool) ([]schemas.Key, error) {
 	var dbKeys []tables.TableKey
 	result := db.WithContext(ctx).
 		Table("config_providers").
@@ -1637,10 +1643,21 @@ func (s *RDBConfigStore) getProviderKeys(ctx context.Context, provider schemas.M
 		if providerKeyVaultScope(ctx).stagedSecretUnavailable(dbKey.OAuthSettingsJSON) {
 			return nil, ErrProviderKeyVaultUnavailable
 		}
+		if requireResolved {
+			if err := checkResolvedProviderKeySecrets(dbKey); err != nil {
+				return nil, err
+			}
+		}
 		if err := dbKey.AfterFind(nil); err != nil {
 			return nil, err
 		}
-		keys = append(keys, schemaKeyFromTableKey(dbKey))
+		key := schemaKeyFromTableKey(dbKey)
+		if requireResolved {
+			if err := checkResolvedProviderKeySecrets(key); err != nil {
+				return nil, err
+			}
+		}
+		keys = append(keys, key)
 	}
 
 	return keys, nil
@@ -1739,6 +1756,9 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	var txDB *gorm.DB
 	txDB = tx[0]
 
+	if err := s.LockProviderKeyMutation(ctx, provider, false, txDB); err != nil {
+		return err
+	}
 	existingKey, err := s.getProviderKeyByName(ctx, txDB, provider, keyID, true)
 	if err != nil {
 		return err
@@ -1767,11 +1787,10 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	return s.checkProviderKeyVaultWrite(ctx, txDB, provider, dbKey.KeyID)
 }
 
-// Standalone calls have no transport readback. Check newly staged credentials
-// before allowing the database transaction to commit them.
+// Every caller must verify staged credentials before its SQL transaction can commit.
 func (s *RDBConfigStore) checkProviderKeyVaultWrite(ctx context.Context, tx *gorm.DB, provider schemas.ModelProvider, keyID string) error {
 	changes := providerKeyVaultScope(ctx)
-	if changes == nil || !changes.standalone || len(changes.staged) == 0 {
+	if changes == nil || len(changes.staged) == 0 {
 		return nil
 	}
 	key, err := s.GetProviderKeyInTransaction(ctx, provider, keyID, tx)

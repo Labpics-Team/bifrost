@@ -12,10 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-sqlite3"
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -206,9 +204,6 @@ func TestProviderKeyVaultPreservesLegacySharedReferences(t *testing.T) {
 	store := setupRDBTestStore(t)
 	RegisterVaultCallbacks(store.DB())
 	stored, removed := providerKeyTestVault(t)
-	logger := bifrost.NewDefaultLogger(schemas.LogLevelWarn)
-	encrypt.Init("provider-key-vault-test", logger)
-	t.Cleanup(func() { encrypt.Init("", logger) })
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, ProviderConfig{}))
 	require.NoError(t, store.AddProvider(ctx, schemas.Azure, ProviderConfig{}))
 	owner := schemas.Key{
@@ -375,14 +370,8 @@ func TestProviderKeyVaultChecksFreshSecretReadback(t *testing.T) {
 			vaultCtx, finish := WithProviderKeyVaultChanges(ctx)
 			defer finish(false)
 			err := store.ExecuteTransaction(vaultCtx, func(tx *gorm.DB) error {
-				if err := store.CreateProviderKey(vaultCtx, schemas.OpenAI, key, tx); err != nil {
-					return err
-				}
-				keys, err := store.GetProviderKeysInTransaction(vaultCtx, schemas.OpenAI, tx)
-				if err != nil {
-					return err
-				}
-				return CheckStagedProviderKeySecrets(vaultCtx, keys)
+				// Direct composed transactions must enforce readback themselves.
+				return store.CreateProviderKey(vaultCtx, schemas.OpenAI, key, tx)
 			})
 			finish(err == nil)
 			require.ErrorIs(t, err, ErrProviderKeyVaultUnavailable)
@@ -393,6 +382,81 @@ func TestProviderKeyVaultChecksFreshSecretReadback(t *testing.T) {
 			_, err = store.GetProviderKey(ctx, schemas.OpenAI, key.ID)
 			require.ErrorIs(t, err, ErrNotFound)
 			require.Empty(t, stored)
+		})
+	}
+}
+
+func TestProviderKeyVaultFullReplacementDefersRetirement(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	RegisterVaultCallbacks(store.DB())
+	stored, removed := providerKeyTestVault(t)
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, ProviderConfig{}))
+	key := schemas.Key{ID: "retired", Name: "retired", Value: *schemas.NewSecretVar("synthetic-key")}
+	require.NoError(t, store.CreateProviderKey(ctx, schemas.OpenAI, key))
+	read, err := store.GetProviderKey(ctx, schemas.OpenAI, key.ID)
+	require.NoError(t, err)
+	path := read.Value.VaultPath()
+	for _, commit := range []bool{false, true} {
+		vaultCtx, finish := WithProviderKeyVaultChanges(ctx)
+		err = store.ExecuteTransaction(vaultCtx, func(tx *gorm.DB) error {
+			if err := store.UpdateProvider(vaultCtx, schemas.OpenAI, ProviderConfig{}, tx); err != nil {
+				return err
+			}
+			require.Contains(t, stored, path)
+			if !commit {
+				return errors.New("later statement failed")
+			}
+			return nil
+		})
+		finish(err == nil)
+		if commit {
+			require.NoError(t, err)
+			require.NotContains(t, stored, path)
+			require.Contains(t, *removed, path)
+		} else {
+			require.Error(t, err)
+			require.Contains(t, stored, path)
+			_, err = store.GetProviderKey(ctx, schemas.OpenAI, key.ID)
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestProviderKeyResolvedReadRejectsUnavailableVault(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	RegisterVaultCallbacks(store.DB())
+	providerKeyTestVault(t)
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, ProviderConfig{}))
+	require.NoError(t, store.CreateProviderKey(ctx, schemas.OpenAI, schemas.Key{
+		ID: "readback", Name: "readback", Value: *schemas.NewSecretVar("synthetic-readback"),
+		OAuthKeyConfig: &schemas.OAuthKeyConfig{
+			GrantType: schemas.OAuthGrantClientCredentials,
+			TokenURL:  *schemas.NewSecretVar("https://example.test/token"),
+			ClientID:  schemas.NewSecretVar("test-client"), ClientSecret: schemas.NewSecretVar("test-secret"),
+		},
+	}))
+	resolve := schemas.VaultResolveHook
+	for _, column := range []string{"value", "oauth_settings_json"} {
+		t.Run(column, func(t *testing.T) {
+			var ref string
+			require.NoError(t, store.DB().Raw("SELECT "+column+" FROM config_keys WHERE key_id = ?", "readback").Scan(&ref).Error)
+			require.True(t, strings.HasPrefix(ref, "vault."))
+			schemas.VaultResolveHook = func(ctx context.Context, value *string) error {
+				if *value == ref {
+					return errors.New("synthetic vault unavailable")
+				}
+				return resolve(ctx, value)
+			}
+			t.Cleanup(func() { schemas.VaultResolveHook = resolve })
+			_, err := store.GetResolvedProviderKeys(ctx, schemas.OpenAI)
+			require.ErrorIs(t, err, ErrProviderKeyVaultUnavailable)
+			schemas.VaultResolveHook = resolve
+			keys, err := store.GetResolvedProviderKeys(ctx, schemas.OpenAI)
+			require.NoError(t, err)
+			require.Equal(t, "synthetic-readback", keys[0].Value.GetValue())
+			require.Equal(t, schemas.OAuthGrantClientCredentials, keys[0].OAuthKeyConfig.GrantType)
 		})
 	}
 }

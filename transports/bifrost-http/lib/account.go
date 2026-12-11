@@ -43,6 +43,9 @@ func (baseAccount *BaseAccount) GetKeysForProvider(ctx context.Context, provider
 	if baseAccount.store == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}
+	if err := baseAccount.store.ReconcileProviderKeys(ctx, providerKey); err != nil {
+		return nil, err
+	}
 	config, err := baseAccount.store.GetProviderConfigRaw(providerKey)
 	if err != nil {
 		return nil, err

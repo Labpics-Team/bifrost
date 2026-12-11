@@ -3425,3 +3425,65 @@ func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
 	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
 	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
 }
+
+func TestProviderKeyBulkDiscoveryIsBoundedAndDoesNotDelayCommitResponse(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	var active, maximum, calls atomic.Int64
+	release := make(chan struct{})
+	releaseUpstream := sync.OnceFunc(func() { close(release) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := maximum.Load(); n > old; old = maximum.Load() {
+			if maximum.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		calls.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"fixture-model","object":"model"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(releaseUpstream)
+	keys := make([]schemas.Key, 32)
+	changes := make([]lib.ProviderKeyChange, len(keys))
+	for i := range keys {
+		keys[i] = schemas.Key{ID: fmt.Sprintf("key-%d", i), Value: *schemas.NewSecretVar("synthetic-discovery-key"), Models: schemas.WhiteList{"*"}, Weight: 1}
+		changes[i] = lib.ProviderKeyChange{After: &keys[i]}
+	}
+	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog.SetKeyConfigForProvider(schemas.OpenAI, keys)
+	cfg := &lib.Config{ModelCatalog: catalog, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {Keys: keys, NetworkConfig: &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true}},
+	}}
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	srv := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)}
+	t.Cleanup(func() { releaseUpstream(); srv.Ctx.Cancel(); client.Shutdown() })
+	done := make(chan error, 1)
+	go func() { done <- srv.OnKeysChanged(t.Context(), schemas.OpenAI, changes) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("committed batch waited for remote discovery")
+	}
+	require.Eventually(t, func() bool { return active.Load() == 2*liveRefreshKeyConcurrency }, 5*time.Second, time.Millisecond)
+	releaseUpstream()
+	require.Eventually(t, func() bool {
+		srv.keyDiscoveryMu.Lock()
+		defer srv.keyDiscoveryMu.Unlock()
+		return !srv.keyDiscoveryRunning
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, int64(2*len(keys)), calls.Load(), "each enabled key needs both discovery passes")
+	require.LessOrEqual(t, maximum.Load(), int64(2*liveRefreshKeyConcurrency))
+}
+
+func TestRefreshSelectedKeysRejectsKeylessProvider(t *testing.T) {
+	catalog := modelcatalog.NewTestCatalog(nil)
+	srv := newReloadProviderServer(catalog, "keyless-fixture", []schemas.Key{{ID: "residual"}}, true)
+	require.Error(t, srv.RefreshLiveModelsForKeys(context.Background(), "keyless-fixture", []string{"residual"}))
+}

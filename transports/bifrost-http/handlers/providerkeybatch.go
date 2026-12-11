@@ -187,8 +187,8 @@ func (h *ProviderHandler) createProviderKeyBatch(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid secret reference at row %d", i+1))
 			return
 		}
-		if !validateProviderKeyWrite(ctx, base, nil, key) {
-			SendError(ctx, ctx.Response.StatusCode(), fmt.Sprintf("Key at row %d failed provider validation", i+1))
+		if status, reason := providerKeyWriteValidation(ctx, base, nil, key); reason != "" {
+			SendError(ctx, status, fmt.Sprintf("Row %d: %s", i+1, reason))
 			return
 		}
 		if key.ID == "" {

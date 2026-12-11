@@ -853,3 +853,14 @@ func TestResolveAliasPatternSkipsKeysThatCannotServe(t *testing.T) {
 		}
 	}
 }
+
+func TestBlacklistIntersectionCountsEachKeyOnce(t *testing.T) {
+	s := New(nil)
+	s.SetProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "blocked", Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"model-Σ", "model-ς"}},
+		{ID: "allowed", Models: schemas.WhiteList{"*"}},
+	})
+	if s.BlacklistedFor(schemas.OpenAI).IsBlocked("model-σ") || !s.IsAllowed(schemas.OpenAI, "model-σ") {
+		t.Fatal("two spellings on one key counted as two blocking keys")
+	}
+}

@@ -4311,66 +4311,56 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 	return bifrost.RemoveProviderWithCommit(providerKey, nil)
 }
 
-// RemoveProviderWithCommit commits the account removal before retiring the
-// runtime provider. The callback runs while the provider lifecycle is locked.
-func (bifrost *Bifrost) RemoveProviderWithCommit(providerKey schemas.ModelProvider, commit func() error) error {
+// RemoveProviderWithCommit commits the account removal, retires the runtime
+// atomically, then drains old workers without holding management locks.
+// retired is called after the handoff so the account can release its write lock.
+func (bifrost *Bifrost) RemoveProviderWithCommit(providerKey schemas.ModelProvider, commit func() error, retired ...func()) error {
 	bifrost.providerLifecycleMu.Lock()
-	defer bifrost.providerLifecycleMu.Unlock()
-	bifrost.logger.Info("Removing provider %s", providerKey)
+	if bifrost.ctx.Err() != nil {
+		bifrost.providerLifecycleMu.Unlock()
+		return fmt.Errorf("bifrost is shutting down")
+	}
 	if commit != nil {
 		if err := commit(); err != nil {
+			bifrost.providerLifecycleMu.Unlock()
 			return err
 		}
 	}
 	providerMutex := bifrost.getProviderMutex(providerKey)
 	providerMutex.Lock()
-	defer providerMutex.Unlock()
-
-	// Step 1: Load the ProviderQueue and verify provider exists
-	pqValue, exists := bifrost.requestQueues.Load(providerKey)
+	pqValue, exists := bifrost.requestQueues.LoadAndDelete(providerKey)
 	if !exists {
+		providerMutex.Unlock()
+		bifrost.providerLifecycleMu.Unlock()
 		if commit != nil {
 			return nil
 		}
 		return fmt.Errorf("provider %s not found in request queues", providerKey)
 	}
 	pq := pqValue.(*ProviderQueue)
-
-	// Step 2: Signal closing. Blocks new producers (isClosing() returns true) and
-	// causes idle workers to drain remaining buffered requests with errors then exit.
 	pq.signalClosing()
-	bifrost.logger.Debug("signaled closing for provider %s", providerKey)
-
-	// Step 3: Wait for all workers to finish in-flight requests and exit.
-	waitGroup, exists := bifrost.waitGroups.Load(providerKey)
-	if exists {
-		waitGroup.(*sync.WaitGroup).Wait()
-		bifrost.logger.Debug("all workers for provider %s have stopped", providerKey)
-	}
-
-	// Step 3b: Final drain sweep — see drainQueueWithErrors for full explanation.
-	bifrost.drainQueueWithErrors(pq)
-
-	// Step 3c: Wait for retired worker generations from earlier provider updates.
-	// They are no longer tracked in bifrost.waitGroups after a new generation is
-	// published, but removing the provider must still wait for their in-flight work.
-	if retiredWaitValue, exists := bifrost.retiredWorkerWaits.Load(providerKey); exists {
-		retiredWaitValue.(*sync.WaitGroup).Wait()
-		bifrost.retiredWorkerWaits.Delete(providerKey)
-		bifrost.logger.Debug("all retired workers for provider %s have stopped", providerKey)
-	}
-
-	// Step 4: Remove the provider from the request queues.
-	bifrost.requestQueues.Delete(providerKey)
-
-	// Step 5: Remove the provider from the wait groups.
-	bifrost.waitGroups.Delete(providerKey)
-
-	// Step 6: Remove the provider from the providers slice.
+	waitGroup, hasWorkers := bifrost.waitGroups.LoadAndDelete(providerKey)
+	retiredWait, hasRetired := bifrost.retiredWorkerWaits.LoadAndDelete(providerKey)
 	bifrost.removeProviderFromSlice(providerKey)
-
-	bifrost.logger.Info("successfully removed provider %s", providerKey)
 	schemas.UnregisterKnownProvider(providerKey)
+	// Shutdown sees this retired generation even though live maps no longer do.
+	bifrost.oldWorkerCleanups.Add(1)
+	providerMutex.Unlock()
+	bifrost.providerLifecycleMu.Unlock()
+	defer bifrost.oldWorkerCleanups.Done()
+	for _, release := range retired {
+		if release != nil {
+			release()
+		}
+	}
+	if hasWorkers {
+		waitGroup.(*sync.WaitGroup).Wait()
+	}
+	bifrost.drainQueueWithErrors(pq)
+	if hasRetired {
+		retiredWait.(*sync.WaitGroup).Wait()
+	}
+	bifrost.logger.Info("successfully removed provider %s", providerKey)
 	return nil
 }
 

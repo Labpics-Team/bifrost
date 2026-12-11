@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func (s *pausedProviderKeyStore) ExecuteTransaction(ctx context.Context, fn func
 type lostProviderKeyAcknowledgmentStore struct {
 	configstore.ConfigStore
 	configstore.ProviderKeyTransactionStore
+	readFailures int
 }
 
 func (s *lostProviderKeyAcknowledgmentStore) ExecuteTransaction(ctx context.Context, fn func(*gorm.DB) error) error {
@@ -45,6 +47,14 @@ func (s *lostProviderKeyAcknowledgmentStore) ExecuteTransaction(ctx context.Cont
 		return err
 	}
 	return configstore.ErrProviderKeyCommitUncertain
+}
+
+func (s *lostProviderKeyAcknowledgmentStore) GetResolvedProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	if s.readFailures > 0 {
+		s.readFailures--
+		return nil, errors.New("temporary read failure")
+	}
+	return s.ProviderKeyTransactionStore.GetResolvedProviderKeys(ctx, provider)
 }
 
 func (m *modelDiscoveryCallback) OnKeysChanged(_ context.Context, _ schemas.ModelProvider, _ []lib.ProviderKeyChange) error {
@@ -105,11 +115,11 @@ func TestProviderKeyMutationPublishesOnlyCommittedState(t *testing.T) {
 		require.Equal(t, float64(1), persisted.Weight)
 		require.Equal(t, synthetic, persisted.Value.GetValue())
 		require.Same(t, active, client.GetProviderByKey(provider))
-		require.Equal(t, generation, catalog.LiveGeneration(provider))
+		require.Equal(t, generation, catalog.LiveGeneration(provider, "key-1"))
 		require.Contains(t, catalog.GetModelsForProvider(provider), "model-1")
 	}
 	const patch = `{"key_ids":["key-1"],"patch":{"weight":0.4,"models":{"operation":"replace","values":[]}}}`
-	generation := catalog.LiveGeneration(provider)
+	generation := catalog.LiveGeneration(provider, "key-1")
 	active := client.GetProviderByKey(provider)
 	require.Error(t, store.SetGlobalProxyConfig(&tables.GlobalProxyConfig{Enabled: true, EnableForInference: true, URL: "http://["}))
 	failed := call(patch, fasthttp.StatusInternalServerError)
@@ -139,7 +149,7 @@ func TestProviderKeyMutationPublishesOnlyCommittedState(t *testing.T) {
 	require.NoError(t, db.UpdateProviderKey(ctx, provider, external.ID, *external))
 	// key-2 would be a no-op against the selection created from memory.
 	call(`{"key_ids":["key-1","key-2"],"patch":{"models":{"operation":"remove","values":["model-1"]}}}`, fasthttp.StatusConflict)
-	call(`{"key_ids":["key-2"],"patch":{}}`, fasthttp.StatusConflict)
+	call(`{"key_ids":["key-2"],"patch":{}}`, fasthttp.StatusOK)
 	assertUnchanged(active, generation)
 	call(`{"key_ids":["key-1"],"patch":null}`, fasthttp.StatusBadRequest)
 
@@ -187,11 +197,24 @@ func TestProviderKeyMutationPublishesOnlyCommittedState(t *testing.T) {
 	// Simulate an acknowledgment lost after SQLite has committed. Readback
 	// proves which key set made it to storage before runtime publication.
 	h.modelsManager = &mockModelsManager{}
-	store.ConfigStore = &lostProviderKeyAcknowledgmentStore{db, db.(configstore.ProviderKeyTransactionStore)}
+	lost := &lostProviderKeyAcknowledgmentStore{ConfigStore: db, ProviderKeyTransactionStore: db.(configstore.ProviderKeyTransactionStore), readFailures: 1}
+	store.ConfigStore = lost
 	call(`{"key_ids":["key-1"],"patch":{"weight":0.6}}`, fasthttp.StatusOK)
 	current, err := store.GetProviderKeyRaw(provider, "key-1")
 	require.NoError(t, err)
 	require.Equal(t, float64(0.6), current.Weight)
+
+	lost.readFailures = 8
+	call(`{"key_ids":["key-1"],"patch":{"weight":0.65}}`, fasthttp.StatusInternalServerError)
+	account := lib.NewBaseAccount(store)
+	_, err = account.GetKeysForProvider(ctx, provider)
+	require.Error(t, err, "uncertain credentials must not be served while readback fails")
+	lost.readFailures = 0
+	reconciled, err := account.GetKeysForProvider(ctx, provider)
+	require.NoError(t, err)
+	require.Equal(t, float64(0.65), reconciled[0].Weight)
+	current, err = store.GetProviderKeyRaw(provider, "key-1")
+	require.NoError(t, err)
 
 	blocked := &pausedProviderKeyStore{db, db.(configstore.ProviderKeyTransactionStore), make(chan struct{}), make(chan struct{})}
 	store.ConfigStore = blocked
@@ -226,4 +249,17 @@ func TestProviderKeyMutationPublishesOnlyCommittedState(t *testing.T) {
 	require.NoError(t, <-done)
 	require.False(t, timedOut, "native key reads must not wait for SQL writes")
 	require.NoError(t, readErr)
+}
+
+func TestProviderKeyImportReturnsOneValidationError(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h := &ProviderHandler{inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}}}
+	r := datasheetRequest("POST", "/api/providers/openai/keys", `{"keys":[{"models":["*"]}]}`)
+	r.SetUserValue("provider", "openai")
+	h.createProviderKeyBatch(r)
+	require.Equal(t, fasthttp.StatusBadRequest, r.Response.StatusCode())
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(r.Response.Body(), &response), "response must contain exactly one JSON value")
+	require.Contains(t, string(r.Response.Body()), "Row 1")
+	require.Contains(t, string(r.Response.Body()), "Key value must not be empty")
 }

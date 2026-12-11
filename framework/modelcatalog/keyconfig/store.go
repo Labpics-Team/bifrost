@@ -364,8 +364,13 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 		}
 		enabledKeysCount++
 
+		keyBlacklist := make(map[string]struct{}, len(key.BlacklistedModels))
 		for _, m := range key.BlacklistedModels {
 			identity := schemas.ListEntryIdentity(m)
+			if _, counted := keyBlacklist[identity]; counted {
+				continue
+			}
+			keyBlacklist[identity] = struct{}{}
 			agg := blacklistAgg[identity]
 			if agg.count == 0 {
 				agg.name = m

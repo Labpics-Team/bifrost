@@ -742,12 +742,13 @@ type GovernanceFileSync struct {
 //   - Support for provider-specific key configurations (Azure, Vertex, Bedrock)
 //   - Lock-free plugin reads via atomic.Pointer for minimal hot-path latency
 type Config struct {
-	Mu              sync.RWMutex // Exported for direct access from handlers (governance plugin)
-	providerWriteMu sync.Mutex   // Serializes management edits across the native runtime handoff.
-	muMCP           sync.RWMutex
-	muWebhooks      sync.RWMutex
-	muEnabledAgents sync.RWMutex
-	client          *bifrost.Bifrost
+	Mu                    sync.RWMutex                   // Exported for direct access from handlers (governance plugin)
+	providerWriteMu       sync.Mutex                     // Serializes management edits across the native runtime handoff.
+	providerKeysUncertain map[schemas.ModelProvider]bool // Guarded by Mu; never serve an unconfirmed key snapshot.
+	muMCP                 sync.RWMutex
+	muWebhooks            sync.RWMutex
+	muEnabledAgents       sync.RWMutex
+	client                *bifrost.Bifrost
 
 	configPath string
 
@@ -2139,7 +2140,9 @@ func syncAuthoritativeProvidersInStore(
 	existingProviders map[schemas.ModelProvider]configstore.ProviderConfig,
 	authoritativeProviders map[schemas.ModelProvider]configstore.ProviderConfig,
 ) error {
-	return store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	ctx, finish := configstore.WithProviderKeyVaultChanges(ctx)
+	defer finish(false)
+	err := store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		for provider, existingConfig := range existingProviders {
 			newConfig, keepProvider := authoritativeProviders[provider]
 			if !keepProvider {
@@ -2164,6 +2167,8 @@ func syncAuthoritativeProvidersInStore(
 		}
 		return store.UpdateProvidersConfig(ctx, authoritativeProviders, tx)
 	})
+	finish(err == nil)
+	return err
 }
 
 // processProvider processes a single provider configuration from config file
@@ -10164,25 +10169,39 @@ func (c *Config) ApplyProviderKeyChanges(ctx context.Context, provider schemas.M
 		return err
 	}
 	publish := func() {
-		if len(result.Changes) > 0 {
-			c.Mu.Lock()
-			defer c.Mu.Unlock()
+		c.Mu.Lock()
+		defer c.Mu.Unlock()
+		if len(result.Changes) > 0 || !sameProviderKeySet(providers[provider].Keys, updated.Keys) {
 			c.Providers[provider] = updated
 			c.publishProviderKeyCatalog(provider, providers[provider].Keys, updated)
 		}
+		delete(c.providerKeysUncertain, provider)
 	}
+	var err error
 	if slices.ContainsFunc(changes, func(change ProviderKeyChange) bool { return !change.CheckOnly }) {
 		if c.client == nil {
 			return ProviderKeyMutation{}, errors.New("bifrost client not initialized")
 		}
-		if err := c.client.UpdateProviderWithCommit(provider, nil, commit, publish); err != nil {
-			return ProviderKeyMutation{}, err
-		}
+		err = c.client.UpdateProviderWithCommit(provider, nil, commit, publish)
 	} else {
-		if err := commit(); err != nil {
-			return ProviderKeyMutation{}, err
+		err = commit()
+		if err == nil {
+			publish()
 		}
-		publish()
+	}
+	if err != nil {
+		if c.ConfigStore != nil && (errors.Is(err, ErrProviderKeyChanged) || errors.Is(err, configstore.ErrProviderKeyCommitUncertain)) {
+			c.Mu.Lock()
+			if c.providerKeysUncertain == nil {
+				c.providerKeysUncertain = make(map[schemas.ModelProvider]bool)
+			}
+			c.providerKeysUncertain[provider] = true
+			c.Mu.Unlock()
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerKeyReconcileTimeout)
+			_ = c.refreshProviderKeysLocked(readCtx, provider)
+			cancel()
+		}
+		return ProviderKeyMutation{}, err
 	}
 	return result, nil
 }
@@ -10365,9 +10384,6 @@ func (c *Config) prepareProviderKeyMutation(ctx context.Context, providers map[s
 			if err := configstore.CheckStagedProviderKeySecrets(ctx, keys); err != nil {
 				return err
 			}
-			if len(applied) == 0 && !sameProviderKeySet(existing.Keys, keys) {
-				return ErrProviderKeyChanged
-			}
 			updated.Keys = keys
 			afterByID := make(map[string]*schemas.Key, len(keys))
 			for i := range keys {
@@ -10387,13 +10403,21 @@ func (c *Config) prepareProviderKeyMutation(ctx context.Context, providers map[s
 			return checkProviderKeyImportDuplicates(keys, applied)
 		})
 		if errors.Is(err, configstore.ErrProviderKeyCommitUncertain) {
-			verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			keys, readErr := c.ConfigStore.GetProviderKeys(verifyCtx, provider)
-			cancel()
-			if readErr == nil && configstore.CheckStagedProviderKeySecrets(ctx, keys) == nil && providerKeyChangesPersisted(applied, keys) {
-				updated.Keys = keys
-				err = nil
+			verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerKeyReconcileTimeout)
+			for attempt := 0; attempt < 3; attempt++ {
+				keys, readErr := store.GetResolvedProviderKeys(verifyCtx, provider)
+				if readErr == nil {
+					if configstore.CheckStagedProviderKeySecrets(ctx, keys) == nil && providerKeyChangesPersisted(applied, keys) {
+						updated.Keys = keys
+						err = nil
+					}
+					break
+				}
+				if verifyCtx.Err() != nil {
+					break
+				}
 			}
+			cancel()
 		}
 		if err != nil {
 			if errors.Is(err, configstore.ErrNotFound) {
@@ -10492,13 +10516,13 @@ func checkProviderKeyImportDuplicates(existing []schemas.Key, changes []Provider
 
 // UpdateKeyDiscoveryStatus persists fresh discovery status without holding the
 // account lock across SQL I/O.
-func (c *Config) UpdateKeyDiscoveryStatus(ctx context.Context, statuses []schemas.KeyStatus, provider schemas.ModelProvider, generation uint64) {
+func (c *Config) UpdateKeyDiscoveryStatus(ctx context.Context, statuses []schemas.KeyStatus, provider schemas.ModelProvider, keyID string, generation uint64) {
 	if c.ConfigStore == nil || len(statuses) == 0 {
 		return
 	}
 	c.providerWriteMu.Lock()
 	defer c.providerWriteMu.Unlock()
-	if provider != "" && c.ModelCatalog.LiveGeneration(provider) != generation {
+	if provider != "" && c.ModelCatalog.LiveGeneration(provider, keyID) != generation {
 		return
 	}
 	for _, status := range statuses {
@@ -10513,7 +10537,7 @@ func (c *Config) UpdateKeyDiscoveryStatus(ctx context.Context, statuses []schema
 		if status.KeyID != "" {
 			keyIndex = slices.IndexFunc(cfg.Keys, func(key schemas.Key) bool { return key.ID == status.KeyID })
 		}
-		if provider != "" && (status.Provider != provider || !exists || (status.KeyID == "" && !keyless) || (status.KeyID != "" && keyIndex == -1)) {
+		if provider != "" && (status.Provider != provider || status.KeyID != keyID || !exists || (status.KeyID == "" && !keyless) || (status.KeyID != "" && keyIndex == -1)) {
 			continue
 		}
 		description := ""
@@ -10567,6 +10591,9 @@ func (c *Config) InvalidateProviderKeyDiscovery(provider schemas.ModelProvider, 
 	return c.WithProviderCatalogSnapshot(provider, func(config configstore.ProviderConfig) {
 		if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
 			keyID = ""
+			c.ModelCatalog.SetKeyConfigForKeylessProvider(provider, config.Keys)
+		} else {
+			c.ModelCatalog.SetKeyConfigForProvider(provider, config.Keys)
 		}
 		c.ModelCatalog.InvalidateLive(provider, keyID)
 	})
@@ -10662,11 +10689,18 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 // RemoveProvider removes a provider configuration from memory.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	c.providerWriteMu.Lock()
-	defer c.providerWriteMu.Unlock()
+	locked := true
+	release := func() {
+		if locked {
+			locked = false
+			c.providerWriteMu.Unlock()
+		}
+	}
+	defer release()
 	if c.client != nil {
 		return c.client.RemoveProviderWithCommit(provider, func() error {
 			return c.removeProviderConfig(ctx, provider)
-		})
+		}, release)
 	}
 	return c.removeProviderConfig(ctx, provider)
 }
@@ -10690,6 +10724,7 @@ func (c *Config) removeProviderConfig(ctx context.Context, provider schemas.Mode
 		return nil
 	}
 	delete(c.Providers, provider)
+	delete(c.providerKeysUncertain, provider)
 	if catalog := c.ModelCatalog; catalog != nil {
 		catalog.InvalidateLiveProvider(provider)
 		catalog.RemoveKeyConfigForProvider(provider)

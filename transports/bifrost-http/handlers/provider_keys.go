@@ -65,6 +65,15 @@ func (h *ProviderHandler) listProviderKeys(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if err := h.inMemoryStore.ReconcileProviderKeys(ctx, provider); err != nil {
+		if errors.Is(err, lib.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
+			return
+		}
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "Could not refresh provider keys; try again")
+		return
+	}
+
 	keys, err := h.inMemoryStore.GetProviderKeysRedacted(provider)
 	if err != nil {
 		if errors.Is(err, lib.ErrNotFound) {
@@ -88,6 +97,15 @@ func (h *ProviderHandler) getProviderKey(ctx *fasthttp.RequestCtx) {
 	keyID, err := getKeyIDFromCtx(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.inMemoryStore.ReconcileProviderKeys(ctx, provider); err != nil {
+		if errors.Is(err, lib.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
+			return
+		}
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "Could not refresh provider keys; try again")
 		return
 	}
 
@@ -330,57 +348,56 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, redactProviderKey(mutation.Changes[0].Before))
 }
 
-// validateProviderKeyWrite applies the native validation to both single and
-// batch writes. It writes the same HTTP error and stops before persistence.
+// validateProviderKeyWrite applies native validation before persistence.
 func validateProviderKeyWrite(ctx *fasthttp.RequestCtx, baseProvider schemas.ModelProvider, before *schemas.Key, key schemas.Key) bool {
-	if requireGenuineAuthForEndpointChange(ctx, before, key) {
+	status, reason := providerKeyWriteValidation(ctx, baseProvider, before, key)
+	if reason != "" {
+		SendError(ctx, status, reason)
 		return false
+	}
+	return true
+}
+
+func providerKeyWriteValidation(ctx *fasthttp.RequestCtx, baseProvider schemas.ModelProvider, before *schemas.Key, key schemas.Key) (int, string) {
+	if reason := genuineAuthForEndpointChangeError(ctx, before, key); reason != "" {
+		return fasthttp.StatusForbidden, reason
 	}
 
 	if !bifrost.CanProviderKeyValueBeEmpty(baseProvider) && key.Value.GetValue() == "" && key.OAuthKeyConfig == nil && !key.AnthropicKeyConfig.HasWorkloadIdentity() {
-		SendError(ctx, fasthttp.StatusBadRequest, "Key value must not be empty")
-		return false
+		return fasthttp.StatusBadRequest, "Key value must not be empty"
 	}
 
 	if err := validateProviderKeyURL(baseProvider, key); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return false
+		return fasthttp.StatusBadRequest, err.Error()
 	}
 
 	if err := validateProviderKeyServerURLs(key); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err)
 	}
 
 	if err := validateVertexKeyAuth(baseProvider, key); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return false
+		return fasthttp.StatusBadRequest, err.Error()
 	}
 
 	if err := key.Models.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid models: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid models: %v", err)
 	}
 	if err := key.BlacklistedModels.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid blacklisted_models: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid blacklisted_models: %v", err)
 	}
 
 	if err := key.Aliases.Validate(baseProvider); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid aliases: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid aliases: %v", err)
 	}
 
 	if err := validateWeight(key.Weight); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid weight: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid weight: %v", err)
 	}
 	if err := schemas.ValidateKeyServiceTier(baseProvider, key.ServiceTier); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid service_tier: %v", err))
-		return false
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid service_tier: %v", err)
 	}
 
-	return true
+	return 0, ""
 }
 
 // refreshProviderModels handles POST /api/providers/{provider}/refresh-models.
@@ -405,6 +422,10 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 
 	var request providerKeySelection
 	if len(ctx.PostBody()) != 0 {
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
+			SendError(ctx, fasthttp.StatusBadRequest, "A keyless provider has no selectable credentials")
+			return
+		}
 		if err := decodeProviderKeyBatch(ctx.PostBody(), &request); err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, "Invalid key selection")
 			return
@@ -1208,15 +1229,23 @@ func changedDialTargets(old *schemas.Key, next schemas.Key) []string {
 // passes, so bypassed callers can still edit weight, models and other non-endpoint fields.
 // On rejection this sends the response and returns true; callers should return immediately.
 func requireGenuineAuthForEndpointChange(ctx *fasthttp.RequestCtx, oldKey *schemas.Key, newKey schemas.Key) bool {
-	if !isAuthBypassed(ctx) {
+	reason := genuineAuthForEndpointChangeError(ctx, oldKey, newKey)
+	if reason == "" {
 		return false
+	}
+	SendError(ctx, fasthttp.StatusForbidden, reason)
+	return true
+}
+
+func genuineAuthForEndpointChangeError(ctx *fasthttp.RequestCtx, oldKey *schemas.Key, newKey schemas.Key) string {
+	if !isAuthBypassed(ctx) {
+		return ""
 	}
 	changed := changedDialTargets(oldKey, newKey)
 	if len(changed) == 0 {
-		return false
+		return ""
 	}
-	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Changing where a provider key dials (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", ")))
-	return true
+	return fmt.Sprintf("Changing where a provider key dials (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", "))
 }
 
 // validateVertexKeyAuth rejects Vertex keys that configure two identities at once: an

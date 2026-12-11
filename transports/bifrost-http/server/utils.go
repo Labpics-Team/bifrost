@@ -164,11 +164,11 @@ func MarshalPluginConfig[T any](source any) (*T, error) {
 // updateKeyStatus stores changed discovery results in SQL and replaces the
 // in-memory snapshot under the same lock as provider-key commits.
 func (s *BifrostHTTPServer) updateKeyStatus(ctx context.Context, statuses []schemas.KeyStatus) {
-	s.updateKeyStatusForGeneration(ctx, statuses, "", 0)
+	s.updateKeyStatusForGeneration(ctx, statuses, "", "", 0)
 }
 
-func (s *BifrostHTTPServer) updateKeyStatusForGeneration(ctx context.Context, statuses []schemas.KeyStatus, provider schemas.ModelProvider, generation uint64) {
+func (s *BifrostHTTPServer) updateKeyStatusForGeneration(ctx context.Context, statuses []schemas.KeyStatus, provider schemas.ModelProvider, keyID string, generation uint64) {
 	if s.Config != nil {
-		s.Config.UpdateKeyDiscoveryStatus(ctx, statuses, provider, generation)
+		s.Config.UpdateKeyDiscoveryStatus(ctx, statuses, provider, keyID, generation)
 	}
 }

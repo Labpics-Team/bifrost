@@ -27,8 +27,8 @@ var (
 	ErrProviderKeyCommitUncertain = errors.New("provider key transaction commit outcome is unknown")
 	// ErrProviderKeyVaultReference rejects newly supplied references to vault values managed by Bifrost.
 	ErrProviderKeyVaultReference = errors.New("provider key cannot newly reference a managed vault secret")
-	// ErrProviderKeyVaultUnavailable means a freshly written vault value could not be read back.
-	ErrProviderKeyVaultUnavailable   = errors.New("new provider key secret could not be read back from vault")
+	// ErrProviderKeyVaultUnavailable means a required Vault value could not be read back.
+	ErrProviderKeyVaultUnavailable   = errors.New("provider key secret could not be read back from vault")
 	errProviderKeyVaultScopeRequired = errors.New("provider key vault writes require a transaction scope")
 )
 
@@ -37,7 +37,6 @@ type providerKeyVaultChanges struct {
 	retired              map[string]struct{}
 	commitUncertain      bool
 	retirementUnverified bool
-	standalone           bool
 }
 
 // WithProviderKeyVaultChanges binds provider key operations to one SQL
@@ -204,6 +203,19 @@ func CheckStagedProviderKeySecrets(ctx context.Context, keys []schemas.Key) erro
 	return nil
 }
 
+// Readback must inspect both stored columns and reconstructed key settings:
+// an unavailable serialized OAuth setting otherwise becomes an absent config.
+func checkResolvedProviderKeySecrets(value any) error {
+	unresolved := false
+	visitKeyVaultRefs(reflect.ValueOf(value), func(secret schemas.SecretVar) {
+		unresolved = unresolved || secret.GetValue() == ""
+	})
+	if unresolved {
+		return ErrProviderKeyVaultUnavailable
+	}
+	return nil
+}
+
 func (changes *providerKeyVaultChanges) stagedSecretUnavailable(secret *schemas.SecretVar) bool {
 	if changes == nil || secret == nil || secret.GetValue() != "" {
 		return false
@@ -338,7 +350,6 @@ func (s *RDBConfigStore) providerKeyTransaction(ctx context.Context, fn func(con
 		return s.ExecuteTransaction(ctx, func(tx *gorm.DB) error { return fn(ctx, tx) })
 	}
 	ctx, finish := WithProviderKeyVaultChanges(ctx)
-	providerKeyVaultScope(ctx).standalone = true
 	defer finish(false)
 	err := s.ExecuteTransaction(ctx, func(tx *gorm.DB) error { return fn(ctx, tx) })
 	finish(err == nil)
