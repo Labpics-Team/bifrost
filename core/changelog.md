@@ -1,12 +1,7 @@
-- feat: Responses API for OpenAI models on Vertex's openai publisher (GPT-6 and later): create, stream, retrieve, delete and compact
-- feat: virtual_key_id on the Warp config schema for callers with no user identity
-- fix: retry once with thinking.block_binding drop_block when a thinking block is refused as bound to a different conversation (Anthropic and Bedrock)
-- fix: reuse upstream HTTP keep-alive connections across Anthropic and OpenAI SSE streams (thanks [@gordon-to](https://github.com/gordon-to)!)
-- fix: mirror x-mcp-header params into Mcp-Param-* headers on MCP 2026-07-28 tool calls (thanks [@aloneangel45](https://github.com/aloneangel45)!)
-- fix: trim trailing unsigned or orphaned reasoning items and flush pending function responses when resuming interrupted Gemini responses
-- fix: send Gemini streamed function call arguments in one delta and keep item ids short
-- fix: withhold deferred tools on Gemini generateContent until a client tool search loads them
-- fix: bound recursive tool schemas for Vertex Gemini
-- fix: bound Anthropic Responses item ids to 64 characters for OpenAI replay
-- fix: refetch saved agent cards with their stored credentials
-- chore: updated mcp-go to the latest fork tag
+- feat: code mode tells the model which code mode servers it can reach, with a one-line hint in the system message or instructions and a server catalogue in the listToolFiles description built from each MCP client's description; a code mode server called as a direct tool now gets guidance instead of ending the request
+- fix: Vertex passthrough on the meta and openai publisher Responses paths (Muse, GPT-6) now parses usage with the OpenAI parsers, so logs record tokens, cache reads/writes and cost
+- fix: added a neutral reasoning.block_binding field so /v1/responses, /v1/chat/completions, the Go SDK and Bedrock Converse callers can set Anthropic's prefix_mismatch_behavior; the drop_block retry is skipped when the thinking type takes no binding (disabled, between_tools)
+- fix: raw response capture on the Anthropic stream keeps the message_delta frame
+- fix: /bedrock InvokeModel routes forward Claude Code auto-mode safeguards and return stop_details and safeguard_results; guardrail blocks report end_turn instead of refusal, and unary stop reasons translate max_output_tokens and content_filter like the stream does
+- fix: Bedrock logs a one-time warning when a request is blocked because the endpoint resolves to a private IP and network_config.allow_private_network is off (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
+- fix: the Bedrock Converse stream metadata event now includes metrics.latencyMs
