@@ -8,6 +8,8 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"runtime"
 	"slices"
@@ -11496,6 +11498,22 @@ func TestResolveRawAdvisorToolAliases_AllocationScaling(t *testing.T) {
 // TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool pins that a request with no aliased
 // advisor tool pays nothing proportional to its tools array: nothing is built until a match is found.
 func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T) {
+	const childEnv = "BIFROST_TEST_ADVISOR_ALLOCS_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		// AllocsPerRun measures process-wide Mallocs. A fresh process excludes
+		// unrelated background work started by the other core tests.
+		cmd := exec.CommandContext(t.Context(), os.Args[0],
+			"-test.run=^TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool$",
+			"-test.count=1",
+			"-test.timeout=30s",
+		)
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated allocation check: %v\n%s", err, output)
+		}
+		return
+	}
+
 	aliases := schemas.KeyAliases{"advisor-alias": {ModelID: "claude-opus-4-8"}}
 	build := func(tools int) []byte {
 		var b strings.Builder
