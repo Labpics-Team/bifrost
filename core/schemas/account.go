@@ -77,7 +77,7 @@ func (wl WhiteList) Validate() error {
 	}
 	seen := make(map[string]struct{}, len(wl))
 	for _, v := range wl {
-		normalized := strings.ToLower(v)
+		normalized := ListEntryIdentity(v)
 		if _, ok := seen[normalized]; ok {
 			return fmt.Errorf("duplicate value '%s' in whitelist", v)
 		}
@@ -125,7 +125,7 @@ func (bl BlackList) Validate() error {
 	}
 	seen := make(map[string]struct{}, len(bl))
 	for _, v := range bl {
-		normalized := strings.ToLower(v)
+		normalized := ListEntryIdentity(v)
 		if _, ok := seen[normalized]; ok {
 			return fmt.Errorf("duplicate value '%s' in blacklist", v)
 		}

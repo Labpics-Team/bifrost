@@ -2007,6 +2007,25 @@ func TestExecuteRequestWithRetries_KeyRotation(t *testing.T) {
 	})
 }
 
+func BenchmarkConfiguredProviderLookup(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 2, 16)
+	client, err := Init(b.Context(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(client.Shutdown)
+	b.ReportAllocs()
+	for b.Loop() {
+		if client.getProviderByKey(schemas.OpenAI) == nil {
+			b.Fatal("configured provider missing")
+		}
+		if _, err := client.getProviderQueue(schemas.OpenAI); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Test UpdateProvider functionality
 func TestUpdateProvider(t *testing.T) {
 	t.Run("SuccessfulUpdate", func(t *testing.T) {
@@ -11537,5 +11556,54 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+func TestRemoveProviderDrainDoesNotHoldLifecycleLock(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 4)
+	account.AddProvider(schemas.Anthropic, 1, 4)
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	value, ok := client.waitGroups.Load(schemas.OpenAI)
+	if !ok {
+		t.Fatal("provider workers missing")
+	}
+	wg := value.(*sync.WaitGroup)
+	wg.Add(1)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(wg.Done) }
+	defer release()
+	retired := make(chan struct{})
+	removed := make(chan error, 1)
+	go func() { removed <- client.RemoveProviderWithCommit(schemas.OpenAI, nil, func() { close(retired) }) }()
+	select {
+	case <-retired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("provider did not retire before drain")
+	}
+	updated := make(chan error, 1)
+	go func() { updated <- client.UpdateProvider(schemas.Anthropic) }()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unrelated provider update waited for old workers")
+	}
+	// Re-creation owns new maps; finishing the old drain cannot delete them.
+	if err := client.UpdateProvider(schemas.OpenAI); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := client.requestQueues.Load(schemas.OpenAI); !ok {
+		t.Fatal("old drain removed the replacement queue")
 	}
 }

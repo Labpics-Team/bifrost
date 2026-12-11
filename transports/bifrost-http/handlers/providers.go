@@ -55,6 +55,8 @@ type ModelsManager interface {
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	OnKeysChanged(ctx context.Context, provider schemas.ModelProvider, changes []lib.ProviderKeyChange) error
+	RefreshLiveModelsForKeys(ctx context.Context, provider schemas.ModelProvider, keyIDs []string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
 	// refreshed.
@@ -275,8 +277,10 @@ func (h *ProviderHandler) RegisterRoutes(r *router.Router, middlewares ...schema
 	r.POST("/api/providers/{provider}/keys", lib.ChainMiddlewares(h.createProviderKey, middlewares...))
 	r.PUT("/api/providers/{provider}", lib.ChainMiddlewares(h.updateProvider, middlewares...))
 	r.PUT("/api/providers/{provider}/keys/{key_id}", lib.ChainMiddlewares(h.updateProviderKey, middlewares...))
+	r.PUT("/api/providers/{provider}/keys", lib.ChainMiddlewares(h.updateProviderKeyBatch, middlewares...))
 	r.DELETE("/api/providers/{provider}", lib.ChainMiddlewares(h.deleteProvider, middlewares...))
 	r.DELETE("/api/providers/{provider}/keys/{key_id}", lib.ChainMiddlewares(h.deleteProviderKey, middlewares...))
+	r.DELETE("/api/providers/{provider}/keys", lib.ChainMiddlewares(h.deleteProviderKeyBatch, middlewares...))
 	// On-demand model discovery. The catalog otherwise refreshes on the
 	// configured live_models_sync_interval, so these let an operator pick up a
 	// newly served model (or re-check a failing key) without waiting.

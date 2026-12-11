@@ -1110,9 +1110,18 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 			return s.UpdateProvider(ctx, provider, config, transaction)
 		})
 	}
+	return s.updateProvider(ctx, provider, config, tx[0], true)
+}
 
-	var txDB *gorm.DB
-	txDB = tx[0]
+// UpdateProviderSettings leaves the key rows and their grants untouched.
+func (s *RDBConfigStore) UpdateProviderSettings(ctx context.Context, provider schemas.ModelProvider, config ProviderConfig) error {
+	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		config.Keys = nil
+		return s.updateProvider(ctx, provider, config, tx, false)
+	})
+}
+
+func (s *RDBConfigStore) updateProvider(ctx context.Context, provider schemas.ModelProvider, config ProviderConfig, txDB *gorm.DB, replaceKeys bool) error {
 	// Find the existing provider
 	var dbProvider tables.TableProvider
 	if err := dbForUpdate(txDB.WithContext(ctx)).Where("name = ?", string(provider)).First(&dbProvider).Error; err != nil {
@@ -1149,6 +1158,9 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	// Save the updated provider
 	if err := txDB.WithContext(ctx).Save(&dbProvider).Error; err != nil {
 		return s.parseGormError(err)
+	}
+	if !replaceKeys {
+		return nil
 	}
 
 	// Lock VKPC rows for this provider BEFORE locking config_keys so that the
@@ -1588,15 +1600,51 @@ func (s *RDBConfigStore) GetProviderConfig(ctx context.Context, provider schemas
 	}, nil
 }
 
+// LockProviderKeyMutation takes the provider lock before comparing or changing
+// key rows. When deleting, it also locks the virtual-key provider config rows
+// first, matching the order used by full provider updates and deletes.
+func (s *RDBConfigStore) LockProviderKeyMutation(ctx context.Context, provider schemas.ModelProvider, deleting bool, tx *gorm.DB) error {
+	if tx == nil {
+		return errors.New("provider key mutation requires a transaction")
+	}
+	var dbProvider tables.TableProvider
+	if err := dbForUpdate(tx.WithContext(ctx)).Select("id").Where("name = ?", string(provider)).Take(&dbProvider).Error; err != nil {
+		return s.parseGormError(err)
+	}
+	if !deleting {
+		return nil
+	}
+	var ids []uint
+	return dbForUpdate(tx.WithContext(ctx)).Model(&tables.TableVirtualKeyProviderConfig{}).
+		Where("provider = ?", string(provider)).Order("id ASC").Pluck("id", &ids).Error
+}
+
 // GetProviderKeys retrieves all keys for a provider ordered by creation time.
 func (s *RDBConfigStore) GetProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	return s.getProviderKeys(ctx, provider, s.DB(), false)
+}
+
+// GetResolvedProviderKeys refuses a snapshot whose Vault credentials could
+// not be read, including serialized settings no longer visible after conversion.
+func (s *RDBConfigStore) GetResolvedProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	return s.getProviderKeys(ctx, provider, s.DB(), true)
+}
+
+func (s *RDBConfigStore) GetProviderKeysInTransaction(ctx context.Context, provider schemas.ModelProvider, tx *gorm.DB) ([]schemas.Key, error) {
+	if tx == nil {
+		return nil, errors.New("provider key read requires a transaction")
+	}
+	return s.getProviderKeys(ctx, provider, tx, false)
+}
+
+func (s *RDBConfigStore) getProviderKeys(ctx context.Context, provider schemas.ModelProvider, db *gorm.DB, requireResolved bool) ([]schemas.Key, error) {
 	var dbKeys []tables.TableKey
-	result := s.DB().WithContext(ctx).
+	result := db.WithContext(ctx).
 		Table("config_providers").
 		Select("config_keys.*").
 		Joins("LEFT JOIN config_keys ON config_keys.provider_id = config_providers.id").
 		Where("config_providers.name = ?", string(provider)).
-		Order("config_keys.created_at ASC").
+		Order("config_keys.created_at ASC, config_keys.id ASC").
 		Scan(&dbKeys)
 	if result.Error != nil {
 		return nil, result.Error
@@ -1613,18 +1661,36 @@ func (s *RDBConfigStore) GetProviderKeys(ctx context.Context, provider schemas.M
 		if dbKey.ID == 0 && dbKey.KeyID == "" {
 			continue
 		}
+		if providerKeyVaultScope(ctx).stagedSecretUnavailable(dbKey.OAuthSettingsJSON) {
+			return nil, ErrProviderKeyVaultUnavailable
+		}
+		if requireResolved {
+			if err := checkResolvedProviderKeySecrets(dbKey); err != nil {
+				return nil, err
+			}
+		}
 		if err := dbKey.AfterFind(nil); err != nil {
 			return nil, err
 		}
-		keys = append(keys, schemaKeyFromTableKey(dbKey))
+		key := schemaKeyFromTableKey(dbKey)
+		if requireResolved {
+			if err := checkResolvedProviderKeySecrets(key); err != nil {
+				return nil, err
+			}
+		}
+		keys = append(keys, key)
 	}
 
 	return keys, nil
 }
 
-func (s *RDBConfigStore) getProviderKeyByName(ctx context.Context, txDB *gorm.DB, provider schemas.ModelProvider, keyID string) (*tables.TableKey, error) {
+func (s *RDBConfigStore) getProviderKeyByName(ctx context.Context, txDB *gorm.DB, provider schemas.ModelProvider, keyID string, lock bool) (*tables.TableKey, error) {
 	var dbKey tables.TableKey
-	if err := dbForUpdate(txDB.WithContext(ctx)).
+	db := txDB.WithContext(ctx)
+	if lock && db.Dialector.Name() == "postgres" {
+		db = db.Clauses(clause.Locking{Strength: "UPDATE", Table: clause.Table{Name: "config_keys"}})
+	}
+	if err := db.
 		Table("config_keys").
 		Select("config_keys.*").
 		Joins("JOIN config_providers ON config_providers.id = config_keys.provider_id").
@@ -1640,9 +1706,23 @@ func (s *RDBConfigStore) getProviderKeyByName(ctx context.Context, txDB *gorm.DB
 
 // GetProviderKey retrieves a single key for a provider.
 func (s *RDBConfigStore) GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (*schemas.Key, error) {
-	dbKey, err := s.getProviderKeyByName(ctx, s.DB(), provider, keyID)
+	return s.getProviderKey(ctx, provider, keyID, s.DB(), false)
+}
+
+func (s *RDBConfigStore) GetProviderKeyInTransaction(ctx context.Context, provider schemas.ModelProvider, keyID string, tx *gorm.DB) (*schemas.Key, error) {
+	if tx == nil {
+		return nil, errors.New("provider key read requires a transaction")
+	}
+	return s.getProviderKey(ctx, provider, keyID, tx, true)
+}
+
+func (s *RDBConfigStore) getProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, db *gorm.DB, lock bool) (*schemas.Key, error) {
+	dbKey, err := s.getProviderKeyByName(ctx, db, provider, keyID, lock)
 	if err != nil {
 		return nil, err
+	}
+	if providerKeyVaultScope(ctx).stagedSecretUnavailable(dbKey.OAuthSettingsJSON) {
+		return nil, ErrProviderKeyVaultUnavailable
 	}
 
 	key := schemaKeyFromTableKey(*dbKey)
@@ -1652,9 +1732,12 @@ func (s *RDBConfigStore) GetProviderKey(ctx context.Context, provider schemas.Mo
 // CreateProviderKey creates a new key for an existing provider.
 func (s *RDBConfigStore) CreateProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, tx ...*gorm.DB) error {
 	if len(tx) == 0 {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		return s.providerKeyTransaction(ctx, func(ctx context.Context, transaction *gorm.DB) error {
 			return s.CreateProviderKey(ctx, provider, key, transaction)
 		})
+	}
+	if schemas.VaultStoreWriteEnabled() && providerKeyVaultScope(ctx) == nil {
+		return errProviderKeyVaultScopeRequired
 	}
 
 	var txDB *gorm.DB
@@ -1670,24 +1753,34 @@ func (s *RDBConfigStore) CreateProviderKey(ctx context.Context, provider schemas
 	if err != nil {
 		return err
 	}
-	if err := txDB.WithContext(ctx).Create(&dbKey).Error; err != nil {
+	if err := txDB.WithContext(providerKeyVaultWriteContext(ctx, nil)).Create(&dbKey).Error; err != nil {
 		return s.parseGormError(err)
 	}
-	return nil
+	providerKeyVaultScope(ctx).replace(nil, &dbKey)
+	return s.checkProviderKeyVaultWrite(ctx, txDB, provider, dbKey.KeyID)
 }
 
 // UpdateProviderKey updates a single key for an existing provider.
 func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key, tx ...*gorm.DB) error {
 	if len(tx) == 0 {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		return s.providerKeyTransaction(ctx, func(ctx context.Context, transaction *gorm.DB) error {
+			if err := s.LockProviderKeyMutation(ctx, provider, false, transaction); err != nil {
+				return err
+			}
 			return s.UpdateProviderKey(ctx, provider, keyID, key, transaction)
 		})
+	}
+	if schemas.VaultStoreWriteEnabled() && providerKeyVaultScope(ctx) == nil {
+		return errProviderKeyVaultScopeRequired
 	}
 
 	var txDB *gorm.DB
 	txDB = tx[0]
 
-	existingKey, err := s.getProviderKeyByName(ctx, txDB, provider, keyID)
+	if err := s.LockProviderKeyMutation(ctx, provider, false, txDB); err != nil {
+		return err
+	}
+	existingKey, err := s.getProviderKeyByName(ctx, txDB, provider, keyID, true)
 	if err != nil {
 		return err
 	}
@@ -1707,19 +1800,39 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	dbKey.EncryptionStatus = existingKey.EncryptionStatus
 	dbKey.CreatedAt = existingKey.CreatedAt // Preserve original creation timestamp
 
-	if err := txDB.WithContext(ctx).Save(&dbKey).Error; err != nil {
+	if err := txDB.WithContext(providerKeyVaultWriteContext(ctx, existingKey)).Save(&dbKey).Error; err != nil {
 		return s.parseGormError(err)
 	}
+	providerKeyVaultScope(ctx).replace(existingKey, &dbKey)
 
-	return nil
+	return s.checkProviderKeyVaultWrite(ctx, txDB, provider, dbKey.KeyID)
+}
+
+// Every caller must verify staged credentials before its SQL transaction can commit.
+func (s *RDBConfigStore) checkProviderKeyVaultWrite(ctx context.Context, tx *gorm.DB, provider schemas.ModelProvider, keyID string) error {
+	changes := providerKeyVaultScope(ctx)
+	if changes == nil || len(changes.staged) == 0 {
+		return nil
+	}
+	key, err := s.GetProviderKeyInTransaction(ctx, provider, keyID, tx)
+	if err != nil {
+		return err
+	}
+	return CheckStagedProviderKeySecrets(ctx, []schemas.Key{*key})
 }
 
 // DeleteProviderKey deletes a single key for an existing provider.
 func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
 	if len(tx) == 0 {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		return s.providerKeyTransaction(ctx, func(ctx context.Context, transaction *gorm.DB) error {
+			if err := s.LockProviderKeyMutation(ctx, provider, true, transaction); err != nil {
+				return err
+			}
 			return s.DeleteProviderKey(ctx, provider, keyID, transaction)
 		})
+	}
+	if schemas.VaultStoreWriteEnabled() && providerKeyVaultScope(ctx) == nil {
+		return errProviderKeyVaultScopeRequired
 	}
 
 	var txDB *gorm.DB
@@ -1755,6 +1868,7 @@ func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas
 	if result.RowsAffected == 0 {
 		return ErrNotFound
 	}
+	providerKeyVaultScope(ctx).replace(&dbKey, nil)
 
 	return nil
 }
@@ -8166,7 +8280,32 @@ func (s *RDBConfigStore) DeleteExpiredTempTokens(ctx context.Context, before tim
 
 // ExecuteTransaction executes a transaction.
 func (s *RDBConfigStore) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
-	return s.DB().WithContext(ctx).Transaction(fn)
+	db := s.DB().WithContext(ctx)
+	changes := providerKeyVaultScope(ctx)
+	if changes == nil {
+		return db.Transaction(fn)
+	}
+	var readyToCommit bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		err := fn(tx)
+		readyToCommit = err == nil
+		if readyToCommit {
+			if err := changes.retainReferencedSecrets(ctx, tx); err != nil {
+				// SQL errors may abort the whole PostgreSQL transaction. Do not
+				// proceed to COMMIT with a failed statement on its connection.
+				readyToCommit = false
+				return fmt.Errorf("could not verify stored provider key vault references: %w", err)
+			}
+		}
+		return err
+	})
+	if readyToCommit {
+		changes.recordCommitError(db.Dialector.Name(), err)
+		if changes.commitUncertain {
+			return fmt.Errorf("%w: %w", ErrProviderKeyCommitUncertain, err)
+		}
+	}
+	return err
 }
 
 // RetryOnNotFound retries a function up to 3 times with 1-second delays if it returns ErrNotFound

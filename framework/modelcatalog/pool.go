@@ -27,10 +27,10 @@ func (mc *ModelCatalog) UpsertLiveFromResponse(provider schemas.ModelProvider, k
 }
 
 // LiveGeneration returns the live cache's invalidation counter for the
-// provider. Read it before issuing a list-models fetch and pass it back to
+// provider settings and key. Read it before issuing a list-models fetch and pass it back to
 // UpsertLiveFromResponseIfCurrent when the response lands.
-func (mc *ModelCatalog) LiveGeneration(provider schemas.ModelProvider) uint64 {
-	return mc.live.Generation(provider)
+func (mc *ModelCatalog) LiveGeneration(provider schemas.ModelProvider, keyID string) uint64 {
+	return mc.live.Generation(provider, keyID)
 }
 
 // UpsertLiveFromResponseIfCurrent is UpsertLiveFromResponse with a staleness

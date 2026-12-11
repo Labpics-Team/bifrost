@@ -86,69 +86,53 @@ func RemoveOwnedVaultSecretVars(ctx context.Context, ownedPrefix string, model i
 	if VaultRemoveHook == nil {
 		return nil
 	}
-	rv := reflect.ValueOf(model)
-	if rv.Kind() == reflect.Ptr {
-		rv = rv.Elem()
-	}
-	if rv.Kind() != reflect.Struct {
-		return nil
-	}
-	rt := rv.Type()
 	var errs []error
-	for i := 0; i < rt.NumField(); i++ {
-		fv := rv.Field(i)
-		if fv.Type() == secretVarMapType {
-			iter := fv.MapRange()
-			for iter.Next() {
-				e := iter.Value().Interface().(SecretVar)
-				if err := removeOwnedVaultSecretVar(ctx, ownedPrefix, &e); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			continue
-		}
-		var field *SecretVar
-		switch fv.Type() {
-		case secretVarType:
-			field = fv.Addr().Interface().(*SecretVar)
-		case secretVarPtrType:
-			if !fv.IsNil() {
-				field = fv.Interface().(*SecretVar)
-			}
-		}
-		if err := removeOwnedVaultSecretVar(ctx, ownedPrefix, field); err != nil {
+	for _, path := range OwnedVaultSecretPaths(ownedPrefix, model) {
+		if err := VaultRemoveHook(ctx, path); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errs
 }
 
-// removeOwnedVaultSecretVar removes a single SecretVar's vault secret if it is a
-// vault-backed, non-fragment reference under ownedPrefix. Fragment refs (#key)
-// point at shared, externally-managed secrets and are never auto-deleted.
-func removeOwnedVaultSecretVar(ctx context.Context, ownedPrefix string, field *SecretVar) error {
-	path := field.GetRef()
-	if path == "" {
+// OwnedVaultSecretPaths lists a row's owned vault secrets for deferred cleanup.
+// Fragment refs (#key) point at shared secrets and are never auto-deleted.
+func OwnedVaultSecretPaths(ownedPrefix string, model any) []string {
+	var paths []string
+	prefix := ownedPrefix + "/"
+	_ = visitVaultSecretVars(model, func(_ string, field *SecretVar) error {
+		if path := ownedVaultSecretPath(prefix, field); path != "" {
+			paths = append(paths, path)
+		}
 		return nil
+	})
+	return paths
+}
+
+func ownedVaultSecretPath(prefix string, field *SecretVar) string {
+	path := field.VaultPath()
+	if strings.HasPrefix(path, prefix) && !strings.ContainsRune(path, '#') {
+		return path
 	}
-	if strings.IndexByte(path, '#') >= 0 {
-		return nil
-	}
-	if !strings.HasPrefix(path, ownedPrefix+"/") {
-		return nil
-	}
-	return VaultRemoveHook(ctx, path)
+	return ""
 }
 
 // StoreVaultSecretVar pushes a single plaintext SecretVar value into the vault at path
 // and converts the field to a vault reference. No-op when vault disabled, field
 // is nil, env/vault-sourced, empty, or redacted.
 func StoreVaultSecretVar(ctx context.Context, path string, e *SecretVar) error {
+	return storeVaultSecretVar(ctx, path, e, nil)
+}
+
+func storeVaultSecretVar(ctx context.Context, path string, e *SecretVar, beforePut func(string)) error {
 	if VaultStoreHook == nil || e == nil {
 		return nil
 	}
 	if e.IsFromSecret() || e.Val == "" || e.IsRedacted() {
 		return nil
+	}
+	if beforePut != nil {
+		beforePut(path)
 	}
 	if err := VaultStoreHook(ctx, path, &e.Val); err != nil {
 		return err
@@ -165,30 +149,62 @@ func StoreOwnedVaultSecretVars(ctx context.Context, basePath string, model inter
 	if VaultStoreHook == nil {
 		return nil
 	}
+	return visitVaultSecretVars(model, func(segment string, field *SecretVar) error {
+		return StoreVaultSecretVar(ctx, basePath+"/"+segment, field)
+	})
+}
+
+// StageOwnedVaultSecretVars writes new values under a fresh revision of a row's
+// owned path. The caller must provide a unique revision and remove recorded
+// paths after rollback, including puts with an ambiguous outcome.
+func StageOwnedVaultSecretVars(ctx context.Context, ownedPrefix, revision string, previous, model any, beforePut func(string)) error {
+	oldFields := make(map[string]SecretVar)
+	_ = visitVaultSecretVars(previous, func(segment string, field *SecretVar) error {
+		oldFields[segment] = *field
+		return nil
+	})
+	prefix := ownedPrefix + "/"
+	return visitVaultSecretVars(model, func(segment string, field *SecretVar) error {
+		// Keep unchanged plaintext (legacy rows) and already-owned references
+		// when a logical value is reconstructed from SQL, such as OAuth settings.
+		if old, ok := oldFields[segment]; ok && !field.IsFromSecret() && field.Val != "" && old.Val == field.Val &&
+			(!old.IsFromSecret() || ownedVaultSecretPath(prefix, &old) != "") {
+			*field = old
+			return nil
+		}
+		return storeVaultSecretVar(ctx, prefix+revision+"/"+segment, field, beforePut)
+	})
+}
+
+// visitVaultSecretVars visits flat SecretVar columns and maps as used by GORM
+// models. Provider-specific nested fields are flattened in their save hooks.
+func visitVaultSecretVars(model any, visit func(segment string, field *SecretVar) error) error {
 	rv := reflect.ValueOf(model)
 	if rv.Kind() == reflect.Ptr {
 		rv = rv.Elem()
 	}
-	if rv.Kind() != reflect.Struct {
+	if rv.Kind() != reflect.Struct || !rv.CanAddr() {
 		return nil
 	}
 	rt := rv.Type()
 	for i := 0; i < rt.NumField(); i++ {
 		fv := rv.Field(i)
-		seg := vaultFieldSegment(rt.Field(i))
 		// map[string]SecretVar (e.g. MCP Headers): each entry gets its own secret
 		// at basePath/<column>/<mapKey>. Map values are not addressable, so copy
 		// out, store (mutates the copy to a ref), then write back.
 		if fv.Type() == secretVarMapType {
+			seg := vaultFieldSegment(rt.Field(i))
 			iter := fv.MapRange()
 			for iter.Next() {
 				key := iter.Key()
-				e := iter.Value().Interface().(SecretVar)
-				path := basePath + "/" + seg + "/" + url.PathEscape(key.String())
-				if err := StoreVaultSecretVar(ctx, path, &e); err != nil {
+				original := iter.Value().Interface().(SecretVar)
+				e := original
+				if err := visit(seg+"/"+url.PathEscape(key.String()), &e); err != nil {
 					return fmt.Errorf("vault store field %s[%s]: %w", rt.Field(i).Name, key.String(), err)
 				}
-				fv.SetMapIndex(key, reflect.ValueOf(e))
+				if e != original {
+					fv.SetMapIndex(key, reflect.ValueOf(e))
+				}
 			}
 			continue
 		}
@@ -206,8 +222,7 @@ func StoreOwnedVaultSecretVars(ctx context.Context, basePath string, model inter
 		if field == nil {
 			continue
 		}
-		path := basePath + "/" + seg
-		if err := StoreVaultSecretVar(ctx, path, field); err != nil {
+		if err := visit(vaultFieldSegment(rt.Field(i)), field); err != nil {
 			return fmt.Errorf("vault store field %s: %w", rt.Field(i).Name, err)
 		}
 	}

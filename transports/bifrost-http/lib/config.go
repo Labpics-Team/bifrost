@@ -5,6 +5,7 @@ package lib
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -741,11 +742,13 @@ type GovernanceFileSync struct {
 //   - Support for provider-specific key configurations (Azure, Vertex, Bedrock)
 //   - Lock-free plugin reads via atomic.Pointer for minimal hot-path latency
 type Config struct {
-	Mu              sync.RWMutex // Exported for direct access from handlers (governance plugin)
-	muMCP           sync.RWMutex
-	muWebhooks      sync.RWMutex
-	muEnabledAgents sync.RWMutex
-	client          *bifrost.Bifrost
+	Mu                    sync.RWMutex                   // Exported for direct access from handlers (governance plugin)
+	providerWriteMu       sync.Mutex                     // Serializes management edits across the native runtime handoff.
+	providerKeysUncertain map[schemas.ModelProvider]bool // Guarded by Mu; never serve an unconfirmed key snapshot.
+	muMCP                 sync.RWMutex
+	muWebhooks            sync.RWMutex
+	muEnabledAgents       sync.RWMutex
+	client                *bifrost.Bifrost
 
 	configPath string
 
@@ -2146,7 +2149,9 @@ func syncAuthoritativeProvidersInStore(
 	existingProviders map[schemas.ModelProvider]configstore.ProviderConfig,
 	authoritativeProviders map[schemas.ModelProvider]configstore.ProviderConfig,
 ) error {
-	return store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+	ctx, finish := configstore.WithProviderKeyVaultChanges(ctx)
+	defer finish(false)
+	err := store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		for provider, existingConfig := range existingProviders {
 			newConfig, keepProvider := authoritativeProviders[provider]
 			if !keepProvider {
@@ -2171,6 +2176,8 @@ func syncAuthoritativeProvidersInStore(
 		}
 		return store.UpdateProvidersConfig(ctx, authoritativeProviders, tx)
 	})
+	finish(err == nil)
+	return err
 }
 
 // processProvider processes a single provider configuration from config file
@@ -8664,6 +8671,8 @@ func (c *Config) GetGlobalProxyConfig() *configstoreTables.GlobalProxyConfig {
 // no proxy_config of its own, so their clients pick up (or drop) the inherited proxy
 // without a restart. Providers with their own proxy are untouched: theirs always wins.
 func (c *Config) SetGlobalProxyConfig(proxyConfig *configstoreTables.GlobalProxyConfig) error {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
 	c.Mu.Lock()
 	c.ProxyConfig = proxyConfig
 	var inheriting []schemas.ModelProvider
@@ -9933,7 +9942,7 @@ func (c *Config) GetProviderKeysRedacted(provider schemas.ModelProvider) ([]sche
 		return nil, ErrNotFound
 	}
 
-	return append([]schemas.Key(nil), config.Redacted().Keys...), nil
+	return config.Redacted().Keys, nil
 }
 
 // GetProviderKeyRaw retrieves a single raw key configured for a provider.
@@ -10001,6 +10010,8 @@ func (c *Config) GetAllProviders() ([]schemas.ModelProvider, error) {
 //   - Stores the processed configuration in memory
 //   - Updates metadata and timestamps
 func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
 	// Check if provider already exists
@@ -10045,293 +10056,737 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 	return nil
 }
 
-// UpdateProviderConfig updates a provider configuration in memory with full environment
-// variable processing. This method is called when provider configurations are modified
-// via the HTTP API and ensures all data processing is done upfront.
-//
-// The method:
-//   - Processes environment variables in API keys, and key-level configs
-//   - Stores the processed configuration in memory
-//   - Updates metadata and timestamps
-//   - Thread-safe operation with write locks
-//
-// Note: Environment variable cleanup for deleted/updated keys is now handled automatically
-// by the mergeKeys function before this method is called.
-//
-// Parameters:
-//   - provider: The provider to update
-//   - config: The new configuration
+// UpdateProviderConfig applies provider settings through the native lifecycle.
+// Existing keys are owned by the key routes and are carried forward at publication.
 func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
-	c.Mu.Lock()
-	defer c.Mu.Unlock()
-	// Get existing configuration for validation
-	existingConfig, exists := c.Providers[provider]
-	if !exists {
-		return ErrNotFound
-	}
-	// Validate CustomProviderConfig if present, ensuring immutable fields are not changed
-	if err := ValidateCustomProviderUpdate(config, existingConfig, provider); err != nil {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
+	existing, err := c.GetProviderConfigRaw(provider)
+	if err != nil {
 		return err
 	}
-	// Preserve the existing ConfigHash - this is the original hash from config.json
-	// and must be retained so that on server restart, the hash comparison works correctly
-	// and user's key value changes are preserved (not overwritten by config.json)
-	config.ConfigHash = existingConfig.ConfigHash
-	// Update in-memory configuration first (so client can read updated config)
-	c.Providers[provider] = config
-	for i, key := range config.Keys {
-		if key.ID == "" {
-			config.Keys[i].ID = uuid.NewString()
-		}
+	if err := ValidateCustomProviderUpdate(config, *existing, provider); err != nil {
+		return err
 	}
-	skipDBUpdate := false
-	if ctx.Value(schemas.BifrostContextKeySkipDBUpdate) != nil {
-		if skip, ok := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool); ok {
-			skipDBUpdate = skip
-		}
+	config.ConfigHash = existing.ConfigHash
+	runtimeConfig, err := accountProviderConfig(provider, config, c.GetGlobalProxyConfig())
+	if err != nil {
+		return err
 	}
-	if c.ConfigStore != nil && !skipDBUpdate {
-		// Process environment variables in keys (including key-level configs)
-		// Update provider in database within a transaction
-		dbErr := c.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			if err := c.ConfigStore.UpdateProvider(ctx, provider, config, tx); err != nil {
+	if c.client == nil {
+		return errors.New("bifrost client not initialized")
+	}
+	return c.client.UpdateProviderWithCommit(provider, runtimeConfig, func() error {
+		config.Keys = existing.Keys
+		config.Status, config.Description = existing.Status, existing.Description
+		skipDBUpdate, _ := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool)
+		if c.ConfigStore != nil && !skipDBUpdate {
+			store, ok := c.ConfigStore.(interface {
+				UpdateProviderSettings(context.Context, schemas.ModelProvider, configstore.ProviderConfig) error
+			})
+			if !ok {
+				return errors.New("config store does not support settings-only provider updates")
+			}
+			if err := store.UpdateProviderSettings(ctx, provider, config); err != nil {
 				if errors.Is(err, configstore.ErrNotFound) {
 					return ErrNotFound
 				}
-				return fmt.Errorf("failed to update provider config in store: %w", err)
+				return fmt.Errorf("failed to update provider settings: %w", err)
 			}
-			return nil
+		}
+		return nil
+	}, func() {
+		c.Mu.Lock()
+		defer c.Mu.Unlock()
+		c.Providers[provider] = config
+		c.publishProviderCatalog(provider, config)
+	})
+}
+
+// ProviderKeyChange describes one change to the provider's key set. Before is
+// the key observed by the caller, and After is the new value. Creation has no
+// Before; deletion has no After. Updates keep their existing ID.
+type ProviderKeyChange struct {
+	Before          *schemas.Key
+	After           *schemas.Key
+	RejectDuplicate bool // Imports reject identical configurations regardless of name or ID.
+	CheckOnly       bool // Verify the selected snapshot even when the patch is a no-op.
+}
+
+// ProviderKeyMutation is the key snapshot and changes installed by one write.
+type ProviderKeyMutation struct {
+	Keys    []schemas.Key
+	Changes []ProviderKeyChange
+}
+
+// ErrProviderKeyChanged means a concurrent edit invalidated a key change.
+var ErrProviderKeyChanged = errors.New("provider key changed; refresh and try again")
+
+// ErrDuplicateProviderKey is returned when an import repeats a key configuration.
+var ErrDuplicateProviderKey = errors.New("duplicate provider key configuration")
+
+// A repeated configuration is not additional capacity. Names and IDs are not
+// part of this comparison; distinct provider-specific settings remain valid.
+// The digest is process-local and never returned, stored or logged.
+func providerKeyImportDigest(key schemas.Key) ([32]byte, error) {
+	key.ID, key.Name, key.ConfigHash, key.Description, key.Status = "", "", "", "", ""
+	key = canonicalProviderKey(key, true)
+	data, err := json.Marshal(key)
+	return sha256.Sum256(data), err
+}
+
+func canonicalProviderKey(key schemas.Key, compareResolvedSecrets bool) schemas.Key {
+	key.ConfigHash, key.Description, key.Status = "", "", ""
+	if key.Enabled == nil {
+		key.Enabled = bifrost.Ptr(true)
+	}
+	if key.UseForBatchAPI == nil {
+		key.UseForBatchAPI = bifrost.Ptr(false)
+	}
+	if key.UseAnthropicEndpoints == nil {
+		key.UseAnthropicEndpoints = bifrost.Ptr(false)
+	}
+	if key.UseOpenAIEndpoints == nil {
+		key.UseOpenAIEndpoints = bifrost.Ptr(false)
+	}
+	if len(key.Models) == 0 {
+		key.Models = nil
+	} else if compareResolvedSecrets {
+		key.Models = slices.Clone(key.Models)
+		for i, model := range key.Models {
+			key.Models[i] = schemas.ListEntryIdentity(model)
+		}
+		slices.Sort(key.Models)
+	}
+	if len(key.BlacklistedModels) == 0 {
+		key.BlacklistedModels = nil
+	} else if compareResolvedSecrets {
+		key.BlacklistedModels = slices.Clone(key.BlacklistedModels)
+		for i, model := range key.BlacklistedModels {
+			key.BlacklistedModels[i] = schemas.ListEntryIdentity(model)
+		}
+		slices.Sort(key.BlacklistedModels)
+	}
+	return canonicalKeyValue(reflect.ValueOf(key), compareResolvedSecrets).Interface().(schemas.Key)
+}
+
+// Walk typed key configuration so a user-owned string map cannot be mistaken
+// for a secret just because its keys are named value, ref or type.
+func canonicalKeyValue(value reflect.Value, compareResolvedSecrets bool) reflect.Value {
+	if secret, ok := value.Interface().(schemas.SecretVar); ok {
+		if secret.IsFromSecret() && (!compareResolvedSecrets || secret.Val == "") {
+			secret.Val = ""
+			return reflect.ValueOf(secret)
+		}
+		return reflect.ValueOf(schemas.SecretVar{Val: secret.Val, SecretType: schemas.SecretTypePlainText})
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return value
+		}
+		copy := reflect.New(value.Type()).Elem()
+		copy.Set(canonicalKeyValue(value.Elem(), compareResolvedSecrets))
+		return copy
+	case reflect.Ptr:
+		if value.IsNil() {
+			return value
+		}
+		copy := reflect.New(value.Type().Elem())
+		copy.Elem().Set(canonicalKeyValue(value.Elem(), compareResolvedSecrets))
+		return copy
+	case reflect.Slice:
+		if value.IsNil() {
+			return value
+		}
+		copy := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := range value.Len() {
+			copy.Index(i).Set(canonicalKeyValue(value.Index(i), compareResolvedSecrets))
+		}
+		return copy
+	case reflect.Struct:
+		copy := reflect.New(value.Type()).Elem()
+		copy.Set(value)
+		for i := range value.NumField() {
+			if copy.Field(i).CanSet() {
+				copy.Field(i).Set(canonicalKeyValue(value.Field(i), compareResolvedSecrets))
+			}
+		}
+		return copy
+	case reflect.Map:
+		if value.IsNil() {
+			return value
+		}
+		copy := reflect.MakeMapWithSize(value.Type(), value.Len())
+		for item := value.MapRange(); item.Next(); {
+			copy.SetMapIndex(item.Key(), canonicalKeyValue(item.Value(), compareResolvedSecrets))
+		}
+		return copy
+	}
+	return value
+}
+
+// ApplyProviderKeyChanges applies a set of key changes in one store transaction,
+// publishes one key snapshot and performs one native provider update. The caller
+// validates provider-specific settings before entering this method.
+func (c *Config) ApplyProviderKeyChanges(ctx context.Context, provider schemas.ModelProvider, changes []ProviderKeyChange) (ProviderKeyMutation, error) {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
+	c.Mu.RLock()
+	providers := maps.Clone(c.Providers)
+	c.Mu.RUnlock()
+	if _, exists := providers[provider]; !exists {
+		return ProviderKeyMutation{}, ErrNotFound
+	}
+	var result ProviderKeyMutation
+	var updated configstore.ProviderConfig
+	vaultCtx, finishVault := configstore.WithProviderKeyVaultChanges(ctx)
+	committed := false
+	defer func() { finishVault(committed) }()
+	commit := func() error {
+		var err error
+		updated, result, err = c.prepareProviderKeyMutation(vaultCtx, providers, provider, changes)
+		committed = err == nil
+		return err
+	}
+	publish := func() {
+		c.Mu.Lock()
+		defer c.Mu.Unlock()
+		if len(result.Changes) > 0 || !sameProviderKeySet(providers[provider].Keys, updated.Keys) {
+			c.Providers[provider] = updated
+			c.publishProviderKeyCatalog(provider, providers[provider].Keys, updated)
+		}
+		delete(c.providerKeysUncertain, provider)
+	}
+	var err error
+	if slices.ContainsFunc(changes, func(change ProviderKeyChange) bool { return !change.CheckOnly }) {
+		if c.client == nil {
+			return ProviderKeyMutation{}, errors.New("bifrost client not initialized")
+		}
+		err = c.client.UpdateProviderWithCommit(provider, nil, commit, publish)
+	} else {
+		err = commit()
+		if err == nil {
+			publish()
+		}
+	}
+	if err != nil {
+		if c.ConfigStore != nil && (errors.Is(err, ErrProviderKeyChanged) || errors.Is(err, configstore.ErrProviderKeyCommitUncertain)) {
+			c.Mu.Lock()
+			if c.providerKeysUncertain == nil {
+				c.providerKeysUncertain = make(map[schemas.ModelProvider]bool)
+			}
+			c.providerKeysUncertain[provider] = true
+			c.Mu.Unlock()
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerKeyReconcileTimeout)
+			_ = c.refreshProviderKeysLocked(readCtx, provider)
+			cancel()
+		}
+		return ProviderKeyMutation{}, err
+	}
+	return result, nil
+}
+
+// prepareProviderKeyMutation validates and commits against an immutable
+// snapshot while provider writes are serialized.
+func (c *Config) prepareProviderKeyMutation(ctx context.Context, providers map[schemas.ModelProvider]configstore.ProviderConfig, provider schemas.ModelProvider, changes []ProviderKeyChange) (configstore.ProviderConfig, ProviderKeyMutation, error) {
+	existing := providers[provider]
+	fail := func(err error) (configstore.ProviderConfig, ProviderKeyMutation, error) {
+		return configstore.ProviderConfig{}, ProviderKeyMutation{}, err
+	}
+	byID := make(map[string]schemas.Key, len(existing.Keys))
+	for _, key := range existing.Keys {
+		byID[key.ID] = key
+	}
+	selected := make(map[string]struct{}, len(changes))
+	applied := make([]ProviderKeyChange, 0, len(changes))
+	keyless := existing.CustomProviderConfig != nil && existing.CustomProviderConfig.IsKeyLess
+	for _, change := range changes {
+		before, after := change.Before, change.After
+		if before == nil {
+			if after == nil || change.CheckOnly {
+				return fail(errors.New("empty provider key change"))
+			}
+		} else {
+			current, exists := byID[before.ID]
+			if !exists {
+				return fail(ErrProviderKeyChanged)
+			}
+			if _, exists := selected[before.ID]; exists {
+				return fail(ErrAlreadyExists)
+			}
+			selected[before.ID] = struct{}{}
+			// Discovery updates status independently of provider key edits.
+			observed := *before
+			observed.Status, observed.Description = current.Status, current.Description
+			if !reflect.DeepEqual(observed, current) {
+				return fail(ErrProviderKeyChanged)
+			}
+			if change.CheckOnly {
+				if keyless {
+					return fail(ErrProviderKeyChanged)
+				}
+				continue
+			}
+			change.Before = &current
+		}
+		if after != nil {
+			if keyless {
+				return fail(ErrProviderKeyChanged)
+			}
+			next := *after
+			if current := change.Before; current != nil {
+				next.ID = current.ID
+				if strings.TrimSpace(next.Name) == "" {
+					next.Name = current.Name
+				}
+				next.Status, next.Description = current.Status, current.Description
+			}
+			change.After = &next
+		}
+		applied = append(applied, change)
+	}
+
+	names := make(map[string]string)
+	ids := make(map[string]struct{})
+	for _, config := range providers {
+		for _, key := range config.Keys {
+			names[key.Name] = key.ID
+			ids[key.ID] = struct{}{}
+		}
+	}
+	// Reserve explicit names before generating any.
+	for _, change := range applied {
+		if change.After == nil || strings.TrimSpace(change.After.Name) == "" {
+			continue
+		}
+		name := change.After.Name
+		if id, exists := names[name]; exists && (change.Before == nil || id != change.Before.ID) {
+			return fail(ErrAlreadyExists)
+		}
+		names[name] = change.After.ID
+	}
+	updates := make(map[string]*schemas.Key, len(applied))
+	added := make([]schemas.Key, 0, len(applied))
+	for _, change := range applied {
+		if change.Before != nil {
+			updates[change.Before.ID] = change.After
+			continue
+		}
+		after := change.After
+
+		if after.ID == "" {
+			after.ID = uuid.NewString()
+		}
+		if _, exists := ids[after.ID]; exists {
+			return fail(ErrAlreadyExists)
+		}
+		ids[after.ID] = struct{}{}
+		if strings.TrimSpace(after.Name) == "" {
+			for {
+				name := string(provider) + "-" + uuid.NewString()[:8]
+				if _, exists := names[name]; !exists {
+					after.Name = name
+					names[name] = after.ID
+					break
+				}
+			}
+		}
+		added = append(added, *after)
+	}
+	updated := existing
+	updated.Keys = make([]schemas.Key, 0, len(existing.Keys)+len(added))
+	for _, key := range existing.Keys {
+		if replacement, changed := updates[key.ID]; changed {
+			if replacement != nil {
+				updated.Keys = append(updated.Keys, *replacement)
+			}
+		} else {
+			updated.Keys = append(updated.Keys, key)
+		}
+	}
+	updated.Keys = append(updated.Keys, added...)
+
+	skipDBUpdate, _ := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool)
+	if (len(applied) > 0 || len(selected) > 0) && c.ConfigStore != nil && !skipDBUpdate {
+		store, ok := c.ConfigStore.(configstore.ProviderKeyTransactionStore)
+		if !ok {
+			return fail(errors.New("config store does not support provider key transactions"))
+		}
+		deleting := slices.ContainsFunc(applied, func(change ProviderKeyChange) bool { return change.After == nil })
+		err := c.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			if err := store.LockProviderKeyMutation(ctx, provider, deleting, tx); err != nil {
+				return err
+			}
+			// Check every selected ID in SQL, even when the patch is a no-op.
+			for _, id := range slices.Sorted(maps.Keys(selected)) {
+				persisted, err := store.GetProviderKeyInTransaction(ctx, provider, id, tx)
+				if errors.Is(err, configstore.ErrNotFound) {
+					return ErrProviderKeyChanged
+				}
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(canonicalProviderKey(byID[id], false), canonicalProviderKey(*persisted, false)) {
+					return ErrProviderKeyChanged
+				}
+				// Discovery can change these independently in the store. Keep the
+				// actual pre-transaction row for the audit record.
+				byID[id] = *persisted
+			}
+			for i := range applied {
+				change := &applied[i]
+				if change.Before != nil {
+					persisted := byID[change.Before.ID]
+					change.Before = &persisted
+					if change.After != nil {
+						change.After.Status, change.After.Description = persisted.Status, persisted.Description
+					}
+				}
+				var err error
+				switch {
+				case change.Before == nil:
+					err = c.ConfigStore.CreateProviderKey(ctx, provider, *change.After, tx)
+				case change.After == nil:
+					err = c.ConfigStore.DeleteProviderKey(ctx, provider, change.Before.ID, tx)
+				default:
+					err = c.ConfigStore.UpdateProviderKey(ctx, provider, change.Before.ID, *change.After, tx)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			// Publish the whole committed key set, including changes made by
+			// another process before we took the provider row lock.
+			keys, err := store.GetProviderKeysInTransaction(ctx, provider, tx)
+			if err != nil {
+				return err
+			}
+			if err := configstore.CheckStagedProviderKeySecrets(ctx, keys); err != nil {
+				return err
+			}
+			updated.Keys = keys
+			afterByID := make(map[string]*schemas.Key, len(keys))
+			for i := range keys {
+				afterByID[keys[i].ID] = &keys[i]
+			}
+			for i := range applied {
+				if after := applied[i].After; after != nil {
+					stored, ok := afterByID[after.ID]
+					if !ok {
+						return ErrProviderKeyChanged
+					}
+					applied[i].After = stored
+				}
+			}
+			// Compare what storage will actually commit. Some provider configs
+			// are normalized on readback and Vault replaces literal credentials.
+			return checkProviderKeyImportDuplicates(keys, applied)
 		})
-		if dbErr != nil {
-			// Rollback in-memory changes if database transaction failed
-			c.Providers[provider] = existingConfig
-			return dbErr
+		if errors.Is(err, configstore.ErrProviderKeyCommitUncertain) {
+			verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerKeyReconcileTimeout)
+			for attempt := 0; attempt < 3; attempt++ {
+				keys, readErr := store.GetResolvedProviderKeys(verifyCtx, provider)
+				if readErr == nil {
+					if configstore.CheckStagedProviderKeySecrets(ctx, keys) == nil && providerKeyChangesPersisted(applied, keys) {
+						updated.Keys = keys
+						err = nil
+					}
+					break
+				}
+				if verifyCtx.Err() != nil {
+					break
+				}
+			}
+			cancel()
+		}
+		if err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return configstore.ProviderConfig{}, ProviderKeyMutation{}, ErrNotFound
+			}
+			if errors.Is(err, configstore.ErrAlreadyExists) {
+				return configstore.ProviderConfig{}, ProviderKeyMutation{}, fmt.Errorf("%w: %w", ErrAlreadyExists, err)
+			}
+			return configstore.ProviderConfig{}, ProviderKeyMutation{}, fmt.Errorf("failed to write provider keys: %w", err)
+		}
+	} else if err := checkProviderKeyImportDuplicates(existing.Keys, applied); err != nil {
+		return fail(err)
+	}
+	return updated, ProviderKeyMutation{Keys: updated.Keys, Changes: applied}, nil
+}
+
+func sameProviderKeySet(expected, actual []schemas.Key) bool {
+	if len(expected) != len(actual) {
+		return false
+	}
+	byID := make(map[string]schemas.Key, len(expected))
+	for _, key := range expected {
+		byID[key.ID] = key
+	}
+	for _, key := range actual {
+		before, ok := byID[key.ID]
+		if !ok || !reflect.DeepEqual(canonicalProviderKey(before, false), canonicalProviderKey(key, false)) {
+			return false
 		}
 	}
-	// Release lock before calling client.UpdateProvider to avoid deadlock
-	// client.UpdateProvider will call GetConfigForProvider which needs RLock
-	c.Mu.Unlock()
+	return true
+}
 
-	// Update client provider - this may acquire its own locks
-	clientErr := c.client.UpdateProvider(provider)
-
-	// Re-acquire lock for cleanup (defer will unlock at function return)
-	c.Mu.Lock()
-
-	if clientErr != nil {
-		// Rollback in-memory changes if client update failed and the current config is still the one this call applied to
-		if reflect.DeepEqual(c.Providers[provider], config) {
-			c.Providers[provider] = existingConfig
-		}
-		// If database was updated, we can't rollback the transaction here
-		// but the in-memory state will be consistent
-		return fmt.Errorf("failed to update provider: %w", clientErr)
+func providerKeyChangesPersisted(changes []ProviderKeyChange, keys []schemas.Key) bool {
+	byID := make(map[string]schemas.Key, len(keys))
+	for _, key := range keys {
+		byID[key.ID] = key
 	}
+	for _, change := range changes {
+		if change.After == nil {
+			if _, exists := byID[change.Before.ID]; exists {
+				return false
+			}
+			continue
+		}
+		key, exists := byID[change.After.ID]
+		if !exists || !reflect.DeepEqual(canonicalProviderKey(*change.After, false), canonicalProviderKey(key, false)) {
+			return false
+		}
+	}
+	return true
+}
 
-	logger.Info("Updated configuration for provider: %s", provider)
+func checkProviderKeyImportDuplicates(existing []schemas.Key, changes []ProviderKeyChange) error {
+	var imported map[string]struct{}
+	for _, change := range changes {
+		if change.RejectDuplicate && change.Before == nil && change.After != nil {
+			if imported == nil {
+				imported = make(map[string]struct{}, len(changes))
+			}
+			imported[change.After.ID] = struct{}{}
+		}
+	}
+	if len(imported) == 0 {
+		return nil
+	}
+	seen := make(map[[32]byte]struct{}, len(existing)+len(imported))
+	for _, key := range existing {
+		if _, isImport := imported[key.ID]; isImport {
+			continue
+		}
+		hash, err := providerKeyImportDigest(key)
+		if err != nil {
+			return err
+		}
+		seen[hash] = struct{}{}
+	}
+	for _, change := range changes {
+		if change.After == nil {
+			continue
+		}
+		if _, isImport := imported[change.After.ID]; !isImport {
+			continue
+		}
+		hash, err := providerKeyImportDigest(*change.After)
+		if err != nil {
+			return err
+		}
+		if _, duplicate := seen[hash]; duplicate {
+			return ErrDuplicateProviderKey
+		}
+		seen[hash] = struct{}{}
+	}
 	return nil
 }
 
-// AddProviderKey adds a new key to an existing provider configuration.
+// UpdateKeyDiscoveryStatus persists fresh discovery status without holding the
+// account lock across SQL I/O.
+func (c *Config) UpdateKeyDiscoveryStatus(ctx context.Context, statuses []schemas.KeyStatus, provider schemas.ModelProvider, keyID string, generation uint64) {
+	if c.ConfigStore == nil || len(statuses) == 0 {
+		return
+	}
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
+	if provider != "" && c.ModelCatalog.LiveGeneration(provider, keyID) != generation {
+		return
+	}
+	for _, status := range statuses {
+		snapshot, err := c.GetProviderConfigRaw(status.Provider)
+		exists := err == nil
+		var cfg configstore.ProviderConfig
+		if exists {
+			cfg = *snapshot
+		}
+		keyless := cfg.CustomProviderConfig != nil && cfg.CustomProviderConfig.IsKeyLess
+		keyIndex := -1
+		if status.KeyID != "" {
+			keyIndex = slices.IndexFunc(cfg.Keys, func(key schemas.Key) bool { return key.ID == status.KeyID })
+		}
+		if provider != "" && (status.Provider != provider || status.KeyID != keyID || !exists || (status.KeyID == "" && !keyless) || (status.KeyID != "" && keyIndex == -1)) {
+			continue
+		}
+		description := ""
+		if status.Error != nil && status.Error.Error != nil {
+			description = status.Error.Error.Message
+		}
+		if status.KeyID == "" && keyless {
+			if cfg.Status == string(status.Status) && cfg.Description == description {
+				continue
+			}
+		} else if keyIndex >= 0 {
+			key := cfg.Keys[keyIndex]
+			if key.Status == status.Status && key.Description == description {
+				continue
+			}
+		}
+		if err := c.ConfigStore.UpdateStatus(ctx, status.Provider, status.KeyID, string(status.Status), description); err != nil {
+			logger.Error("failed to update model discovery status for provider %s key %s: %v", status.Provider, status.KeyID, err)
+			continue
+		}
+		if status.KeyID == "" && keyless {
+			cfg.Status, cfg.Description = string(status.Status), description
+		} else if keyIndex >= 0 {
+			cfg.Keys = slices.Clone(cfg.Keys)
+			cfg.Keys[keyIndex].Status, cfg.Keys[keyIndex].Description = status.Status, description
+		} else {
+			continue
+		}
+		c.Mu.Lock()
+		c.Providers[status.Provider] = cfg
+		c.Mu.Unlock()
+	}
+}
+
+// RefreshProviderCatalog republishes the current settings and invalidates stale
+// discovery, ordered with provider management writes and status publication.
+func (c *Config) RefreshProviderCatalog(provider schemas.ModelProvider) ([]schemas.Key, error) {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
+	var keys []schemas.Key
+	err := c.WithProviderCatalogSnapshot(provider, func(config configstore.ProviderConfig) {
+		keys = config.Keys
+		c.publishProviderCatalog(provider, config)
+	})
+	return keys, err
+}
+
+func (c *Config) InvalidateProviderKeyDiscovery(provider schemas.ModelProvider, keyID string) error {
+	c.providerWriteMu.Lock()
+	defer c.providerWriteMu.Unlock()
+	return c.WithProviderCatalogSnapshot(provider, func(config configstore.ProviderConfig) {
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
+			keyID = ""
+			c.ModelCatalog.SetKeyConfigForKeylessProvider(provider, config.Keys)
+		} else {
+			c.ModelCatalog.SetKeyConfigForProvider(provider, config.Keys)
+		}
+		c.ModelCatalog.InvalidateLive(provider, keyID)
+	})
+}
+
+// WithProviderCatalogSnapshot orders catalog publication with key mutations.
+// The callback must only publish local catalog state, without doing discovery.
+func (c *Config) WithProviderCatalogSnapshot(provider schemas.ModelProvider, publish func(configstore.ProviderConfig)) error {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	config, ok := c.Providers[provider]
+	if !ok {
+		return ErrNotFound
+	}
+	publish(config)
+	return nil
+}
+
+// publishProviderCatalog installs the settings update and invalidates discovery
+// started under the old settings while retaining enabled keys' last results.
+func (c *Config) publishProviderCatalog(provider schemas.ModelProvider, config configstore.ProviderConfig) {
+	catalog := c.ModelCatalog
+	if catalog == nil {
+		return
+	}
+	catalog.SetIgnoreProviderCost(provider, config.IgnoreProviderCost)
+	keep := make(map[string]struct{}, len(config.Keys)+1)
+	if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
+		catalog.SetKeyConfigForKeylessProvider(provider, config.Keys)
+		keep[""] = struct{}{}
+	} else {
+		catalog.SetKeyConfigForProvider(provider, config.Keys)
+		for _, key := range config.Keys {
+			if key.Enabled == nil || *key.Enabled {
+				keep[key.ID] = struct{}{}
+			}
+		}
+	}
+	catalog.RetainLiveKeys(provider, keep)
+}
+
+func (c *Config) publishProviderKeyCatalog(provider schemas.ModelProvider, before []schemas.Key, config configstore.ProviderConfig) {
+	catalog := c.ModelCatalog
+	if catalog == nil {
+		return
+	}
+	keyless := config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess
+	if keyless {
+		catalog.SetKeyConfigForKeylessProvider(provider, config.Keys)
+		return
+	}
+	next := make(map[string]schemas.Key, len(config.Keys))
+	for _, key := range config.Keys {
+		next[key.ID] = key
+	}
+	for _, key := range before {
+		after, exists := next[key.ID]
+		after.ConfigHash, after.Status, after.Description = key.ConfigHash, key.Status, key.Description
+		if !exists || !reflect.DeepEqual(key, after) {
+			catalog.InvalidateLive(provider, key.ID)
+		}
+	}
+	catalog.SetKeyConfigForProvider(provider, config.Keys)
+}
+
+// AddProviderKey adds a key to an existing provider.
 func (c *Config) AddProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
-	c.Mu.Lock()
-	defer c.Mu.Unlock()
-
-	existingConfig, exists := c.Providers[provider]
-	if !exists {
-		return ErrNotFound
-	}
-
-	if key.ID == "" {
-		key.ID = uuid.NewString()
-	}
-
-	updatedConfig := existingConfig
-	updatedConfig.Keys = append(append([]schemas.Key(nil), existingConfig.Keys...), key)
-
-	skipDBUpdate := false
-	if ctx.Value(schemas.BifrostContextKeySkipDBUpdate) != nil {
-		if skip, ok := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool); ok {
-			skipDBUpdate = skip
-		}
-	}
-	if c.ConfigStore != nil && !skipDBUpdate {
-		if err := c.ConfigStore.CreateProviderKey(ctx, provider, key); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return ErrNotFound
-			}
-			if errors.Is(err, configstore.ErrAlreadyExists) {
-				// Wrap rather than discard: parseGormError's message names the
-				// constraint that actually fired (key name vs. key ID), which a bare
-				// ErrAlreadyExists would otherwise erase from the warn log below.
-				return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
-			}
-			return fmt.Errorf("failed to create provider key in store: %w", err)
-		}
-		// The vault store callback rewrites the secret into a vault reference
-		// during the DB write, but only on the store-side row copy. Re-read so the
-		// in-memory key (and API responses) carry FromVault/VaultRef instead of the
-		// original plaintext.
-		storedKey, err := c.ConfigStore.GetProviderKey(ctx, provider, key.ID)
-		if err != nil {
-			// The DB write succeeded but we could not re-read the vault-rewritten
-			// key. Failing here avoids committing the original plaintext into
-			// c.Providers (and serving it via the keys API) on vault deployments.
-			logger.Error("failed to re-read stored key %s for provider %s after create: %v", key.ID, provider, err)
-			return fmt.Errorf("failed to re-read provider key after create: %w", err)
-		}
-		if idx := slices.IndexFunc(updatedConfig.Keys, func(k schemas.Key) bool { return k.ID == key.ID }); idx != -1 {
-			updatedConfig.Keys[idx] = *storedKey
-		}
-	}
-
-	c.Providers[provider] = updatedConfig
-
-	c.Mu.Unlock()
-	clientErr := c.client.UpdateProvider(provider)
-	c.Mu.Lock()
-
-	if clientErr != nil {
-		if reflect.DeepEqual(c.Providers[provider], updatedConfig) {
-			c.Providers[provider] = existingConfig
-		}
-		return fmt.Errorf("failed to update provider: %w", clientErr)
-	}
-
-	logger.Info("Added key %s to provider: %s", key.ID, provider)
-	return nil
+	_, err := c.ApplyProviderKeyChanges(ctx, provider, []ProviderKeyChange{{After: &key}})
+	return err
 }
 
-// UpdateProviderKey updates a single key on an existing provider configuration.
+// UpdateProviderKey updates a key on an existing provider.
 func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key) error {
-	c.Mu.Lock()
-	defer c.Mu.Unlock()
-
-	existingConfig, exists := c.Providers[provider]
-	if !exists {
-		return ErrNotFound
+	before, err := c.GetProviderKeyRaw(provider, keyID)
+	if err != nil {
+		return err
 	}
-
-	index := slices.IndexFunc(existingConfig.Keys, func(existingKey schemas.Key) bool {
-		return existingKey.ID == keyID
-	})
-	if index == -1 {
-		return ErrNotFound
-	}
-
-	updatedConfig := existingConfig
-	updatedConfig.Keys = append([]schemas.Key(nil), existingConfig.Keys...)
 	key.ID = keyID
-	updatedConfig.Keys[index] = key
-
-	skipDBUpdate := false
-	if ctx.Value(schemas.BifrostContextKeySkipDBUpdate) != nil {
-		if skip, ok := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool); ok {
-			skipDBUpdate = skip
-		}
-	}
-	if c.ConfigStore != nil && !skipDBUpdate {
-		if err := c.ConfigStore.UpdateProviderKey(ctx, provider, keyID, key); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return ErrNotFound
-			}
-			if errors.Is(err, configstore.ErrAlreadyExists) {
-				// Wrap rather than discard: parseGormError's message names the
-				// constraint that actually fired (key name vs. key ID), which a bare
-				// ErrAlreadyExists would otherwise erase from the warn log below.
-				return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
-			}
-			return fmt.Errorf("failed to update provider key in store: %w", err)
-		}
-		// The vault store callback rewrites the secret into a vault reference
-		// during the DB write, but only on the store-side row copy. Re-read so the
-		// in-memory key (and API responses) carry FromVault/VaultRef instead of the
-		// original plaintext.
-		storedKey, err := c.ConfigStore.GetProviderKey(ctx, provider, keyID)
-		if err != nil {
-			// The DB write succeeded but we could not re-read the vault-rewritten
-			// key. Failing here avoids committing the original plaintext into
-			// c.Providers (and serving it via the keys API) on vault deployments.
-			logger.Error("failed to re-read stored key %s for provider %s after update: %v", keyID, provider, err)
-			return fmt.Errorf("failed to re-read provider key after update: %w", err)
-		}
-		updatedConfig.Keys[index] = *storedKey
-	}
-
-	c.Providers[provider] = updatedConfig
-
-	c.Mu.Unlock()
-	clientErr := c.client.UpdateProvider(provider)
-	c.Mu.Lock()
-
-	if clientErr != nil {
-		if reflect.DeepEqual(c.Providers[provider], updatedConfig) {
-			c.Providers[provider] = existingConfig
-		}
-		return fmt.Errorf("failed to update provider: %w", clientErr)
-	}
-
-	logger.Info("Updated key %s for provider: %s", keyID, provider)
-	return nil
+	_, err = c.ApplyProviderKeyChanges(ctx, provider, []ProviderKeyChange{{Before: before, After: &key}})
+	return err
 }
 
-// RemoveProviderKey removes a single key from an existing provider configuration.
+// RemoveProviderKey removes a key from an existing provider.
 func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
-	c.Mu.Lock()
-	defer c.Mu.Unlock()
-
-	existingConfig, exists := c.Providers[provider]
-	if !exists {
-		return ErrNotFound
+	before, err := c.GetProviderKeyRaw(provider, keyID)
+	if err != nil {
+		return err
 	}
-
-	index := slices.IndexFunc(existingConfig.Keys, func(existingKey schemas.Key) bool {
-		return existingKey.ID == keyID
-	})
-	if index == -1 {
-		return ErrNotFound
-	}
-
-	updatedConfig := existingConfig
-	updatedConfig.Keys = append([]schemas.Key(nil), existingConfig.Keys[:index]...)
-	updatedConfig.Keys = append(updatedConfig.Keys, existingConfig.Keys[index+1:]...)
-
-	skipDBUpdate := false
-	if ctx.Value(schemas.BifrostContextKeySkipDBUpdate) != nil {
-		if skip, ok := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool); ok {
-			skipDBUpdate = skip
-		}
-	}
-	if c.ConfigStore != nil && !skipDBUpdate {
-		if err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return ErrNotFound
-			}
-			return fmt.Errorf("failed to delete provider key from store: %w", err)
-		}
-	}
-
-	c.Providers[provider] = updatedConfig
-
-	c.Mu.Unlock()
-	clientErr := c.client.UpdateProvider(provider)
-	c.Mu.Lock()
-
-	if clientErr != nil {
-		if reflect.DeepEqual(c.Providers[provider], updatedConfig) {
-			c.Providers[provider] = existingConfig
-		}
-		return fmt.Errorf("failed to update provider: %w", clientErr)
-	}
-
-	logger.Info("Removed key %s from provider: %s", keyID, provider)
-	return nil
+	_, err = c.ApplyProviderKeyChanges(ctx, provider, []ProviderKeyChange{{Before: before}})
+	return err
 }
 
 // RemoveProvider removes a provider configuration from memory.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	c.Mu.Lock()
-	defer c.Mu.Unlock()
+	c.providerWriteMu.Lock()
+	locked := true
+	release := func() {
+		if locked {
+			locked = false
+			c.providerWriteMu.Unlock()
+		}
+	}
+	defer release()
+	if c.client != nil {
+		return c.client.RemoveProviderWithCommit(provider, func() error {
+			return c.removeProviderConfig(ctx, provider)
+		}, release)
+	}
+	return c.removeProviderConfig(ctx, provider)
+}
+
+func (c *Config) removeProviderConfig(ctx context.Context, provider schemas.ModelProvider) error {
 	// Delete from DB first to avoid memory/DB inconsistency if DB delete fails
 	skipDBUpdate := false
 	if ctx.Value(schemas.BifrostContextKeySkipDBUpdate) != nil {
@@ -10344,10 +10799,18 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 			return fmt.Errorf("failed to delete provider config from store: %w", err)
 		}
 	}
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
 	if _, exists := c.Providers[provider]; !exists {
 		return nil
 	}
 	delete(c.Providers, provider)
+	delete(c.providerKeysUncertain, provider)
+	if catalog := c.ModelCatalog; catalog != nil {
+		catalog.InvalidateLiveProvider(provider)
+		catalog.RemoveKeyConfigForProvider(provider)
+		catalog.SetIgnoreProviderCost(provider, false)
+	}
 	logger.Info("Removed provider: %s", provider)
 	return nil
 }

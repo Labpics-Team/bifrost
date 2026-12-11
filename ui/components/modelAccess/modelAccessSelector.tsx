@@ -30,6 +30,8 @@ export interface ModelAccessSelectorProps {
 	keys?: string[];
 	/** Offer the "All Models" (*) option in the picker. Defaults to true. */
 	allowAllOption?: boolean;
+	/** Placeholder for an empty list of entries to add or remove in a bulk edit. */
+	emptyPlaceholder?: string;
 	/** Bypass governance filtering when loading suggestions (provider key form). */
 	unfiltered?: boolean;
 	disabled?: boolean;
@@ -60,6 +62,7 @@ export function ModelAccessSelector({
 	provider,
 	keys,
 	allowAllOption = true,
+	emptyPlaceholder,
 	unfiltered,
 	disabled,
 	label,
@@ -135,7 +138,7 @@ export function ModelAccessSelector({
 					disabled={disabled || !provider}
 					value={hasWildcard ? [MODEL_WILDCARD] : models}
 					onChange={(next: string[]) => onChange(replaceModels(list, next))}
-					placeholder={modelAccessPlaceholder(list, mode)}
+					placeholder={list.length === 0 && emptyPlaceholder ? emptyPlaceholder : modelAccessPlaceholder(list, mode)}
 					emptyMessage={provider ? t("modelAccess.noneForProvider") : t("modelAccess.selectProviderFirst")}
 					renderValueLabel={(entry) => <ModelAccessChipLabel entry={entry} />}
 				/>

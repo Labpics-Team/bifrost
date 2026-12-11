@@ -305,7 +305,7 @@ func TestUpsertOverwritesSameKey(t *testing.T) {
 // a plain Upsert.
 func TestUpsertIfCurrentAcceptsUnchangedGeneration(t *testing.T) {
 	s := New(nil)
-	gen := s.Generation(openai)
+	gen := s.Generation(openai, "k1")
 
 	if !s.UpsertIfCurrent(openai, "k1", false, []string{"gpt-4o"}, nil, gen) {
 		t.Fatal("UpsertIfCurrent reported a dropped write with no intervening invalidation")
@@ -325,7 +325,7 @@ func TestUpsertIfCurrentDropsWriteAfterInvalidate(t *testing.T) {
 	s := New(nil)
 	upsertFiltered(s, openai, "k1", []string{"gpt-4o"})
 
-	gen := s.Generation(openai) // refresh pass starts here
+	gen := s.Generation(openai, "k1") // refresh pass starts here
 
 	s.Invalidate(openai, "k1") // key deleted while the fetch is in flight
 
@@ -343,7 +343,7 @@ func TestUpsertIfCurrentDropsWriteAfterInvalidate(t *testing.T) {
 // when an entry existed would leave that write unguarded.
 func TestInvalidateBumpsGenerationWithNoCachedEntry(t *testing.T) {
 	s := New(nil)
-	gen := s.Generation(openai)
+	gen := s.Generation(openai, "k1")
 
 	s.Invalidate(openai, "k1") // nothing cached for k1 yet
 
@@ -366,7 +366,7 @@ func TestInvalidateProviderAndRetainKeysBumpGeneration(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := New(nil)
-			gen := s.Generation(openai)
+			gen := s.Generation(openai, "k1")
 
 			tt.invalidate(s)
 
@@ -383,7 +383,7 @@ func TestInvalidateProviderAndRetainKeysBumpGeneration(t *testing.T) {
 // would make every key edit anywhere cost a whole refresh cycle.
 func TestGenerationIsPerProvider(t *testing.T) {
 	s := New(nil)
-	gen := s.Generation(anthropic)
+	gen := s.Generation(anthropic, "k1")
 
 	s.Invalidate(openai, "k1")
 
@@ -401,7 +401,7 @@ func TestGenerationIsPerProvider(t *testing.T) {
 // re-added, which is the exact write the guard exists to stop.
 func TestGenerationSurvivesProviderRemoval(t *testing.T) {
 	s := New(nil)
-	gen := s.Generation(openai) // fetch starts against the original provider
+	gen := s.Generation(openai, "k1") // fetch starts against the original provider
 
 	s.InvalidateProvider(openai) // provider deleted...
 	upsertFiltered(s, openai, "k1", []string{"o1"})
@@ -417,7 +417,7 @@ func TestGenerationSurvivesProviderRemoval(t *testing.T) {
 func TestUpsertIfCurrentCopiesInputSlice(t *testing.T) {
 	s := New(nil)
 	input := []string{"gpt-4o"}
-	s.UpsertIfCurrent(openai, "k1", false, input, nil, s.Generation(openai))
+	s.UpsertIfCurrent(openai, "k1", false, input, nil, s.Generation(openai, "k1"))
 
 	input[0] = "MUTATED"
 
@@ -441,7 +441,7 @@ func TestConcurrentInvalidateAndGuardedUpsertAreRaceFree(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for range iterations {
-				gen := s.Generation(openai)
+				gen := s.Generation(openai, "k1")
 				if i%2 == 0 {
 					s.Invalidate(openai, "k1")
 					continue
@@ -452,4 +452,25 @@ func TestConcurrentInvalidateAndGuardedUpsertAreRaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestKeyInvalidationKeepsOtherInFlightDiscovery(t *testing.T) {
+	s := New(nil)
+	first := s.Generation(openai, "k1")
+	second := s.Generation(openai, "k2")
+	s.Invalidate(openai, "k2")
+	if !s.UpsertIfCurrent(openai, "k1", false, []string{"first"}, nil, first) {
+		t.Fatal("an unrelated key edit discarded a successful discovery")
+	}
+	if s.UpsertIfCurrent(openai, "k2", false, []string{"stale"}, nil, second) {
+		t.Fatal("an edited key accepted its stale discovery")
+	}
+	current := s.Generation(openai, "k2")
+	s.InvalidateProvider(openai)
+	if s.UpsertIfCurrent(openai, "k2", false, []string{"stale"}, nil, current) {
+		t.Fatal("provider replacement accepted old key discovery")
+	}
+	if s.Generation(openai, "k2") == current {
+		t.Fatal("provider invalidation reused a prior key generation")
+	}
 }

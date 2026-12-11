@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -64,6 +65,15 @@ func (h *ProviderHandler) listProviderKeys(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if err := h.inMemoryStore.ReconcileProviderKeys(ctx, provider); err != nil {
+		if errors.Is(err, lib.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
+			return
+		}
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "Could not refresh provider keys; try again")
+		return
+	}
+
 	keys, err := h.inMemoryStore.GetProviderKeysRedacted(provider)
 	if err != nil {
 		if errors.Is(err, lib.ErrNotFound) {
@@ -90,6 +100,15 @@ func (h *ProviderHandler) getProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if err := h.inMemoryStore.ReconcileProviderKeys(ctx, provider); err != nil {
+		if errors.Is(err, lib.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
+			return
+		}
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "Could not refresh provider keys; try again")
+		return
+	}
+
 	key, err := h.inMemoryStore.GetProviderKeyRedacted(provider, keyID)
 	if err != nil {
 		if errors.Is(err, lib.ErrNotFound) {
@@ -104,6 +123,10 @@ func (h *ProviderHandler) getProviderKey(ctx *fasthttp.RequestCtx) {
 }
 
 func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
+	if gjson.GetBytes(ctx.PostBody(), "keys").Exists() {
+		h.createProviderKeyBatch(ctx)
+		return
+	}
 	provider, err := getProviderFromCtx(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid provider: %v", err))
@@ -144,50 +167,13 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 		baseProvider = providerConfig.CustomProviderConfig.BaseProviderType
 	}
 
-	if requireGenuineAuthForEndpointChange(ctx, nil, key) {
-		return
-	}
-
-	if !bifrost.CanProviderKeyValueBeEmpty(baseProvider) && key.Value.GetValue() == "" && key.OAuthKeyConfig == nil && !key.AnthropicKeyConfig.HasWorkloadIdentity() {
-		SendError(ctx, fasthttp.StatusBadRequest, "Key value must not be empty")
-		return
-	}
-
-	if err := validateProviderKeyURL(baseProvider, key); err != nil {
+	key, err = h.mergeUpdatedKey(schemas.Key{}, key)
+	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := validateProviderKeyServerURLs(key); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err))
-		return
-	}
-
-	if err := validateVertexKeyAuth(baseProvider, key); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-
-	if err := key.Models.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid models: %v", err))
-		return
-	}
-	if err := key.BlacklistedModels.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid blacklisted_models: %v", err))
-		return
-	}
-
-	if err := key.Aliases.Validate(baseProvider); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid aliases: %v", err))
-		return
-	}
-
-	if err := validateWeight(key.Weight); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid weight: %v", err))
-		return
-	}
-	if err := schemas.ValidateKeyServiceTier(baseProvider, key.ServiceTier); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid service_tier: %v", err))
+	if !validateProviderKeyWrite(ctx, baseProvider, nil, key) {
 		return
 	}
 
@@ -198,35 +184,27 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 		key.Enabled = bifrost.Ptr(true)
 	}
 
-	if err := h.inMemoryStore.AddProviderKey(ctx, provider, key); err != nil {
-		logger.Warn("Failed to create key for provider %s: %v", provider, err)
+	mutation, err := h.inMemoryStore.ApplyProviderKeyChanges(ctx, provider, []lib.ProviderKeyChange{{After: &key}})
+	if err != nil {
+		logger.Warn("Failed to create key for provider %s", provider)
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", err))
+			return
+		}
+		if errors.Is(err, lib.ErrProviderKeyChanged) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
 		}
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create provider key: %v", err))
+		sendProviderKeyBatchError(ctx, err)
 		return
 	}
 
-	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyAdded(ctx, provider, key); err != nil {
-			logger.Warn("Catalog refresh failed for provider %s after key create: %v", provider, err)
-		}
-	}
-	h.rearmComplexitySemanticClassifier(provider)
-
-	redactedKey, err := h.inMemoryStore.GetProviderKeyRedacted(provider, key.ID)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get created provider key: %v", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", redactedKey.ID, redactedKey.Name, nil, redactedKey)
-	SendJSON(ctx, redactedKey)
+	h.finishProviderKeyMutation(ctx, provider, mutation.Changes)
+	SendJSON(ctx, h.providerKeyResponse(provider, *mutation.Changes[0].After))
 }
 
 func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
@@ -266,10 +244,6 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get provider key: %v", err))
 		return
 	}
-	var before json.RawMessage
-	if oldRedactedKey, err := h.inMemoryStore.GetProviderKeyRedacted(provider, keyID); err == nil {
-		before = lib.AuditSnapshot(oldRedactedKey)
-	}
 
 	if err := rejectUnknownOAuthKeyConfigFields(ctx.PostBody()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -296,82 +270,44 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		baseProvider = providerConfig.CustomProviderConfig.BaseProviderType
 	}
 
-	if requireGenuineAuthForEndpointChange(ctx, oldRawKey, mergedKey) {
+	if !validateProviderKeyWrite(ctx, baseProvider, oldRawKey, mergedKey) {
 		return
 	}
 
-	if !bifrost.CanProviderKeyValueBeEmpty(baseProvider) && mergedKey.Value.GetValue() == "" && mergedKey.OAuthKeyConfig == nil && !mergedKey.AnthropicKeyConfig.HasWorkloadIdentity() {
-		SendError(ctx, fasthttp.StatusBadRequest, "Key value must not be empty")
-		return
-	}
-
-	if err := mergedKey.Models.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid models: %v", err))
-		return
-	}
-	if err := mergedKey.BlacklistedModels.Validate(); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid blacklisted_models: %v", err))
-		return
-	}
-
-	if err := mergedKey.Aliases.Validate(baseProvider); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid aliases: %v", err))
-		return
-	}
-
-	if err := validateWeight(mergedKey.Weight); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid weight: %v", err))
-		return
-	}
-	if err := schemas.ValidateKeyServiceTier(baseProvider, mergedKey.ServiceTier); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid service_tier: %v", err))
-		return
-	}
-
-	if err := validateProviderKeyURL(baseProvider, mergedKey); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-
-	if err := validateProviderKeyServerURLs(mergedKey); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err))
-		return
-	}
-
-	if err := validateVertexKeyAuth(baseProvider, mergedKey); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-
-	if err := h.inMemoryStore.UpdateProviderKey(ctx, provider, keyID, mergedKey); err != nil {
-		logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
+	mutation, err := h.inMemoryStore.ApplyProviderKeyChanges(ctx, provider, []lib.ProviderKeyChange{{Before: oldRawKey, After: &mergedKey}})
+	if err != nil {
+		logger.Warn("Failed to update key %s for provider %s", keyID, provider)
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
+			return
+		}
+		if errors.Is(err, lib.ErrProviderKeyChanged) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
 		}
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))
+		sendProviderKeyBatchError(ctx, err)
 		return
 	}
 
-	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
-			logger.Warn("Catalog refresh failed for provider %s after key update: %v", provider, err)
+	h.finishProviderKeyMutation(ctx, provider, mutation.Changes)
+	SendJSON(ctx, h.providerKeyResponse(provider, *mutation.Changes[0].After))
+}
+
+// Keep the single-key response's discovery status when the committed key is
+// still current. A newer edit must not appear in the first caller's response.
+func (h *ProviderHandler) providerKeyResponse(provider schemas.ModelProvider, committed schemas.Key) *schemas.Key {
+	if current, err := h.inMemoryStore.GetProviderKeyRaw(provider, committed.ID); err == nil {
+		candidate := *current
+		candidate.Status, candidate.Description = committed.Status, committed.Description
+		if reflect.DeepEqual(candidate, committed) {
+			committed.Status, committed.Description = current.Status, current.Description
 		}
 	}
-	h.rearmComplexitySemanticClassifier(provider)
-
-	redactedKey, err := h.inMemoryStore.GetProviderKeyRedacted(provider, keyID)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get updated provider key: %v", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", redactedKey.ID, redactedKey.Name, before, redactedKey)
-	SendJSON(ctx, redactedKey)
+	return redactProviderKey(&committed)
 }
 
 func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
@@ -398,33 +334,70 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	redactedKey, err := h.inMemoryStore.GetProviderKeyRedacted(provider, keyID)
+	before, err := h.inMemoryStore.GetProviderKeyRaw(provider, keyID)
 	if err != nil {
-		if errors.Is(err, lib.ErrNotFound) {
-			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
-			return
-		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get provider key: %v", err))
+		sendProviderKeyBatchError(ctx, err)
 		return
 	}
-
-	if err := h.inMemoryStore.RemoveProviderKey(ctx, provider, keyID); err != nil {
-		logger.Warn("Failed to delete key %s for provider %s: %v", keyID, provider, err)
-		if errors.Is(err, lib.ErrNotFound) {
-			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
-			return
-		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete provider key: %v", err))
+	mutation, err := h.inMemoryStore.ApplyProviderKeyChanges(ctx, provider, []lib.ProviderKeyChange{{Before: before}})
+	if err != nil {
+		sendProviderKeyBatchError(ctx, err)
 		return
 	}
+	h.finishProviderKeyMutation(ctx, provider, mutation.Changes)
+	SendJSON(ctx, redactProviderKey(mutation.Changes[0].Before))
+}
 
-	if err := h.modelsManager.OnKeyDeleted(ctx, provider, keyID); err != nil {
-		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, err)
+// validateProviderKeyWrite applies native validation before persistence.
+func validateProviderKeyWrite(ctx *fasthttp.RequestCtx, baseProvider schemas.ModelProvider, before *schemas.Key, key schemas.Key) bool {
+	status, reason := providerKeyWriteValidation(ctx, baseProvider, before, key)
+	if reason != "" {
+		SendError(ctx, status, reason)
+		return false
 	}
-	h.rearmComplexitySemanticClassifier(provider)
+	return true
+}
 
-	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
-	SendJSON(ctx, redactedKey)
+func providerKeyWriteValidation(ctx *fasthttp.RequestCtx, baseProvider schemas.ModelProvider, before *schemas.Key, key schemas.Key) (int, string) {
+	if reason := genuineAuthForEndpointChangeError(ctx, before, key); reason != "" {
+		return fasthttp.StatusForbidden, reason
+	}
+
+	if !bifrost.CanProviderKeyValueBeEmpty(baseProvider) && key.Value.GetValue() == "" && key.OAuthKeyConfig == nil && !key.AnthropicKeyConfig.HasWorkloadIdentity() {
+		return fasthttp.StatusBadRequest, "Key value must not be empty"
+	}
+
+	if err := validateProviderKeyURL(baseProvider, key); err != nil {
+		return fasthttp.StatusBadRequest, err.Error()
+	}
+
+	if err := validateProviderKeyServerURLs(key); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err)
+	}
+
+	if err := validateVertexKeyAuth(baseProvider, key); err != nil {
+		return fasthttp.StatusBadRequest, err.Error()
+	}
+
+	if err := key.Models.Validate(); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid models: %v", err)
+	}
+	if err := key.BlacklistedModels.Validate(); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid blacklisted_models: %v", err)
+	}
+
+	if err := key.Aliases.Validate(baseProvider); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid aliases: %v", err)
+	}
+
+	if err := validateWeight(key.Weight); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid weight: %v", err)
+	}
+	if err := schemas.ValidateKeyServiceTier(baseProvider, key.ServiceTier); err != nil {
+		return fasthttp.StatusBadRequest, fmt.Sprintf("Invalid service_tier: %v", err)
+	}
+
+	return 0, ""
 }
 
 // refreshProviderModels handles POST /api/providers/{provider}/refresh-models.
@@ -437,7 +410,8 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if _, err := h.inMemoryStore.GetProviderConfigRaw(provider); err != nil {
+	config, err := h.inMemoryStore.GetProviderConfigRaw(provider)
+	if err != nil {
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", err))
 			return
@@ -446,7 +420,33 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.RefreshLiveModelsForAllKeys(ctx, provider); err != nil {
+	var request providerKeySelection
+	if len(ctx.PostBody()) != 0 {
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
+			SendError(ctx, fasthttp.StatusBadRequest, "A keyless provider has no selectable credentials")
+			return
+		}
+		if err := decodeProviderKeyBatch(ctx.PostBody(), &request); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, "Invalid key selection")
+			return
+		}
+		if _, err := selectedProviderKeys(config, request.KeyIDs); err != nil {
+			if errors.Is(err, lib.ErrNotFound) {
+				sendProviderKeyBatchError(ctx, err)
+			} else {
+				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			}
+			return
+		}
+		err = h.modelsManager.RefreshLiveModelsForKeys(ctx, provider, request.KeyIDs)
+	} else {
+		err = h.modelsManager.RefreshLiveModelsForAllKeys(ctx, provider)
+	}
+	if err != nil {
+		if errors.Is(err, lib.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Selected key not found")
+			return
+		}
 		if errors.Is(err, ErrRefreshInProgress) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
@@ -1229,15 +1229,23 @@ func changedDialTargets(old *schemas.Key, next schemas.Key) []string {
 // passes, so bypassed callers can still edit weight, models and other non-endpoint fields.
 // On rejection this sends the response and returns true; callers should return immediately.
 func requireGenuineAuthForEndpointChange(ctx *fasthttp.RequestCtx, oldKey *schemas.Key, newKey schemas.Key) bool {
-	if !isAuthBypassed(ctx) {
+	reason := genuineAuthForEndpointChangeError(ctx, oldKey, newKey)
+	if reason == "" {
 		return false
+	}
+	SendError(ctx, fasthttp.StatusForbidden, reason)
+	return true
+}
+
+func genuineAuthForEndpointChangeError(ctx *fasthttp.RequestCtx, oldKey *schemas.Key, newKey schemas.Key) string {
+	if !isAuthBypassed(ctx) {
+		return ""
 	}
 	changed := changedDialTargets(oldKey, newKey)
 	if len(changed) == 0 {
-		return false
+		return ""
 	}
-	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Changing where a provider key dials (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", ")))
-	return true
+	return fmt.Sprintf("Changing where a provider key dials (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", "))
 }
 
 // validateVertexKeyAuth rejects Vertex keys that configure two identities at once: an

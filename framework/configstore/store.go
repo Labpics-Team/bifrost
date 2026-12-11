@@ -276,6 +276,15 @@ type PricingOverridesQueryParams struct {
 	ProviderKeyID *string
 }
 
+// ProviderKeyTransactionStore provides locked management reads and strict
+// readback before publishing a recovered credential snapshot.
+type ProviderKeyTransactionStore interface {
+	GetResolvedProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error)
+	LockProviderKeyMutation(ctx context.Context, provider schemas.ModelProvider, deleting bool, tx *gorm.DB) error
+	GetProviderKeysInTransaction(ctx context.Context, provider schemas.ModelProvider, tx *gorm.DB) ([]schemas.Key, error)
+	GetProviderKeyInTransaction(ctx context.Context, provider schemas.ModelProvider, keyID string, tx *gorm.DB) (*schemas.Key, error)
+}
+
 // ConfigStore is the interface for the config store.
 type ConfigStore interface {
 	// Health check

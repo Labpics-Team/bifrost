@@ -72,6 +72,9 @@
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestNativeBetaHeaders",
+      "TestProviderKeyBatchManagement",
+      "TestProviderKeyBatchRoutesUseManagementAuthorization",
+      "TestProviderKeyMutationPublishesOnlyCommittedState",
       "TestTracingMiddleware_StreamingRootSpanEndsAfterLLMSpan",
       "TestTracingMiddleware_RootSpanCarriesStableHTTPSemconv",
       "TestStreamingResponseSkipsDoneAfterErrorChunk",
@@ -191,6 +194,7 @@
       "TestWarpSearchDeclaresItsQueryFilterIndexes"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/server": [
+      "TestProviderKeyCatalogRejectsLateDiscovery",
       "TestRoutingModelsHTTPAdmission",
       "TestUnifiedModelCatalogHTTP",
       "TestUnifiedModelCatalogProviderFailure",

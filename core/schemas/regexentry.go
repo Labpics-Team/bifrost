@@ -22,6 +22,21 @@ func IsRegexEntry(entry string) bool {
 	return strings.HasPrefix(entry, RegexEntryPrefix)
 }
 
+// ListEntryIdentity compares regex patterns by their exact text and literal
+// entries by the same Unicode case folding used for model matching.
+func ListEntryIdentity(entry string) string {
+	if IsRegexEntry(entry) {
+		return entry
+	}
+	return "literal:" + strings.Map(func(r rune) rune {
+		first := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			first = min(first, next)
+		}
+		return first
+	}, entry)
+}
+
 // compileRegexEntry compiles the pattern behind the prefix as a full, case-insensitive match.
 func compileRegexEntry(entry string) (*regexp.Regexp, error) {
 	if cached, ok := regexEntryCache.Load(entry); ok {

@@ -120,6 +120,19 @@ func (m *mockModelsManager) OnKeyDeleted(_ context.Context, _ schemas.ModelProvi
 	return nil
 }
 
+func (m *mockModelsManager) OnKeysChanged(_ context.Context, _ schemas.ModelProvider, _ []lib.ProviderKeyChange) error {
+	return nil
+}
+
+func (m *mockModelsManager) RefreshLiveModelsForKeys(ctx context.Context, provider schemas.ModelProvider, keyIDs []string) error {
+	for _, id := range keyIDs {
+		if err := m.RefreshLiveModelsForKey(ctx, provider, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *mockModelsManager) RefreshLiveModelsForKey(_ context.Context, provider schemas.ModelProvider, keyID string) error {
 	m.refreshKeyCalls = append(m.refreshKeyCalls, providerKeyRef{provider: provider, keyID: keyID})
 	return m.refreshErr

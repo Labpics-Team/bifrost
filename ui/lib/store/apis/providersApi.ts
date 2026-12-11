@@ -266,6 +266,25 @@ const DEFAULT_MODEL_PARAMETERS: ModelDatasheetResponse = {
 	],
 };
 
+export interface ProviderKeyModelListEdit {
+	operation: "replace" | "add" | "remove";
+	values: string[];
+}
+
+export interface ProviderKeyBatchPatch {
+	enabled?: boolean;
+	weight?: number;
+	use_for_batch_api?: boolean;
+	service_tier?: ModelProviderKey["service_tier"];
+	models?: ProviderKeyModelListEdit;
+	blacklisted_models?: ProviderKeyModelListEdit;
+}
+
+export type ProviderKeyBatchChange =
+	| { action: "import"; keys: Record<string, unknown>[] }
+	| { action: "update"; ids: string[]; patch: ProviderKeyBatchPatch }
+	| { action: "delete" | "refresh"; ids: string[] };
+
 export const providersApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
 		// Get all providers
@@ -348,6 +367,23 @@ export const providersApi = baseApi.injectEndpoints({
 					dispatch(providersApi.util.updateQueryData("getProvider", arg.name, () => updatedProvider));
 				} catch {}
 			},
+		}),
+
+		batchProviderKeys: builder.mutation<ListProviderKeysResponse, { provider: string; change: ProviderKeyBatchChange }>({
+			query: ({ provider, change }) => {
+				const url = `/providers/${encodeURIComponent(provider)}/keys`;
+				switch (change.action) {
+					case "import":
+						return { url, method: "POST", body: { keys: change.keys } };
+					case "update":
+						return { url, method: "PUT", body: { key_ids: change.ids, patch: change.patch } };
+					case "delete":
+						return { url, method: "DELETE", body: { key_ids: change.ids } };
+					case "refresh":
+						return { url: `/providers/${encodeURIComponent(provider)}/refresh-models`, method: "POST", body: { key_ids: change.ids } };
+				}
+			},
+			invalidatesTags: (_result, _error, { provider }) => [{ type: "ProviderKeys", id: provider }, "DBKeys", "VirtualKeys", "Models"],
 		}),
 
 		createProviderKey: builder.mutation<ModelProviderKey, { provider: string; key: CreateProviderKeyRequest }>({
@@ -681,6 +717,7 @@ export const {
 	useCreateProviderMutation,
 	useUpdateProviderMutation,
 	useCreateProviderKeyMutation,
+	useBatchProviderKeysMutation,
 	useUpdateProviderKeyMutation,
 	useDeleteProviderKeyMutation,
 	useRefreshProviderModelsMutation,

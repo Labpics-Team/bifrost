@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -959,5 +960,107 @@ func TestAdaptiveRecentReleaseMemoryIsBounded(t *testing.T) {
 	}
 	if c.holdLocked(routeID{Provider: "p1", Model: "m", KeyID: "a"}, *now) != held {
 		t.Fatal("disposable history evicted an active hold")
+	}
+}
+
+func TestAdaptiveBulkResetsUseOneTransition(t *testing.T) {
+	c, _ := providerController()
+	s := newSettingsStore(t)
+	attachStore(t, c, s)
+	configured := []schemas.Key{{ID: "a", Value: *schemas.NewSecretVar("before")}}
+	c.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return configured, nil }, nil)
+	observe(c, "p1", "m", "a", responseError(401))
+	configured[0].Value = *schemas.NewSecretVar("after")
+	before := c.revision
+	keys := make([]string, 1000)
+	keys[0] = "a"
+	for i := 1; i < len(keys); i++ {
+		keys[i] = fmt.Sprintf("unused-%d", i)
+	}
+	c.QueueKeyResets("p1", keys)
+	if len(c.pendingResets) != len(keys) || c.revision != before {
+		t.Fatal("enqueue persisted synchronously or lost keys")
+	}
+	if err := c.retryResets(context.Background(), c.pendingResets); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.pendingResets) != 0 || len(c.conditions) != 0 || c.revision != before+1 {
+		t.Fatalf("bulk reset did not commit once: pending=%d revision=%d -> %d", len(c.pendingResets), before, c.revision)
+	}
+}
+
+func TestAdaptiveQueuedResetPreservesNewCredentialFailure(t *testing.T) {
+	for _, lateCallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("callback_after_new_observation=%v", lateCallback), func(t *testing.T) {
+			c, _ := providerController()
+			store := newSettingsStore(t)
+			attachStore(t, c, store)
+			key := schemas.Key{ID: "a", Value: *schemas.NewSecretVar("old")}
+			c.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return []schemas.Key{key}, nil }, nil)
+			observe(c, "p1", "m", "a", responseError(401))
+			key.Value = *schemas.NewSecretVar("new")
+			if !lateCallback {
+				c.QueueKeyResets("p1", []string{"a"})
+			}
+			observe(c, "p1", "m", "a", responseError(401))
+			id := routeID{Provider: "p1", KeyID: "a"}
+			held := c.conditions[id]
+			if held == nil || held.KeyRevision != credentialRevision(key, "") {
+				t.Fatal("new credential refusal was not recorded")
+			}
+			if lateCallback {
+				c.QueueKeyResets("p1", []string{"a"})
+			}
+			if err := c.maintain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if c.conditions[id] != held || len(c.pendingResets) != 0 {
+				t.Fatal("queued reset discarded a refusal observed for the new credential")
+			}
+		})
+	}
+}
+
+func TestAdaptiveResetCommitKeepsFirstObservationDuringSQL(t *testing.T) {
+	c, _ := providerController()
+	store := newSettingsStore(t)
+	attachStore(t, c, store)
+	c.QueueKeyResets("p1", []string{"a"})
+	pending := make(map[routeID]uint64, len(c.pendingResets))
+	for id, generation := range c.pendingResets {
+		pending[id] = generation
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var pause sync.Once
+	if err := store.DB().Callback().Update().Before("gorm:update").Register("test:pause_key_reset", func(tx *gorm.DB) {
+		if tx.Statement.Table == "adaptive_routing_state" {
+			pause.Do(func() { close(entered); <-release })
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resetDone := make(chan error, 1)
+	go func() { resetDone <- c.retryResets(context.Background(), pending) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("reset did not enter its SQL write")
+	}
+	// With no previous state, the first real attempt adopts the current
+	// credential without a durable transition while reset SQL is in flight.
+	attempt := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
+	if attempt == nil {
+		t.Fatal("first current credential attempt was rejected")
+	}
+	unblock()
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
+	}
+	attempt.Observe(nil, responseError(401))
+	attempt.End()
+	if held := c.conditions[routeID{Provider: "p1", KeyID: "a"}]; held == nil || held.KeyRevision != credentialRevision(testKeys[0], "") {
+		t.Fatal("completed reset discarded the first attempt of the current credential")
 	}
 }

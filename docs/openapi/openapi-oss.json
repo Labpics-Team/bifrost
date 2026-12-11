@@ -307,6 +307,98 @@
         ]
       }
     },
+    "/v1/routing/models": {
+      "get": {
+        "operationId": "listRoutingModels",
+        "summary": "List public routing model names",
+        "description": "Lists public model names declared by enabled, global, terminal routing rules\nwhose condition is an equality between `model` and a string literal.\nConditional, chained and scoped rules are not advertised. Names are sorted\nand deduplicated using the first declaration with a selectable target in\nrouting priority order. A denied first selectable declaration does not\nexpose a later declaration of the same name.\n\nGovernance validates the caller's identity and required headers, and filters out names whose\nselectable targets are not all allowed by the caller's provider, model and\nkey restrictions. This metadata read does not consume inference quota and\nremains available when an otherwise valid caller exhausts a budget or rate\nlimit. It does not call providers or guarantee that inference will succeed.\n",
+        "tags": [
+          "Models"
+        ],
+        "parameters": [
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Maximum number of names to return; zero or omitted returns all names",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "description": "Continuation token returned by the previous page",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public routing names visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListModelsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Routing model catalog unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "VirtualKeyAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/v1/chat/completions": {
       "post": {
         "operationId": "createChatCompletion",
@@ -39881,7 +39973,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Public endpoint - no authentication required |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Health check",
-        "description": "Returns the health status of the Bifrost server. Checks connectivity to config store,\nlog store, and vector store if configured.\nUnauthenticated by design - `/health` is in the auth middleware's system whitelist.\n",
+        "description": "Returns the health status of the Bifrost server. Checks connectivity to config store,\nlog store, and vector store if configured.\nUnauthenticated by design - `/health` is in the auth middleware's system whitelist.\nUse `/readyz` for readiness when an optional vector-store outage should not\nremove the gateway from service.\n",
         "tags": [
           "Health"
         ],
@@ -39899,6 +39991,45 @@
           },
           "503": {
             "description": "Service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "getReadiness",
+        "summary": "Readiness check",
+        "description": "Checks the configured config store and log store required to accept requests.\nReturns 503 when either check fails. The optional vector store and response\ncache do not affect readiness; `/health` remains the diagnostic check that\nincludes vector-store connectivity.\n\nRequired store checks still run when `disable_db_pings_in_health` is enabled.\nOnly the exact `/readyz` path is publicly accessible through the auth\nmiddleware; this does not grant access to management APIs.\n",
+        "tags": [
+          "Health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Required stores are available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                },
+                "example": {
+                  "status": "ok",
+                  "components": {
+                    "db_pings": "ok"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A required store is unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -41401,7 +41532,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Refresh models for a provider",
-        "description": "Re-runs model discovery (list models) across every enabled key of the provider, without\nwaiting for the periodic sync. Returns the provider's keys with the discovery status\nthis refresh produced.\n",
+        "description": "Re-runs model discovery for enabled keys without waiting for periodic sync. Omit the body\nto refresh the whole provider or send `key_ids` to refresh a selection. Duplicate or missing\nIDs reject the selection. Returns the full redacted provider key list with discovery statuses.\n",
         "tags": [
           "Providers"
         ],
@@ -41416,6 +41547,31 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "key_ids"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "key_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "security": [
           {
             "ManagementBearerAuth": []
@@ -41445,8 +41601,28 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "Provider not found",
+            "description": "Provider or selected key not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -41557,7 +41733,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create a key for a provider",
-        "description": "Creates a new API key for the specified provider. The key `id` is auto-generated\nif omitted. `enabled` defaults to `true` if omitted. `value` is required and must\nnot be empty. Keys cannot be created on keyless providers.\nSetting any field that chooses the host Bifrost sends this key's credentials to\nrequires a genuinely authenticated admin session - it is refused with 403 if dashboard\nauthentication is disabled or unconfigured, even though other management endpoints\nremain reachable in that state. ollama_key_config.url, sgl_key_config.url and\nvllm_key_config.url also follow the provider base_url destination rule: private and\nloopback hosts are accepted, link-local and unspecified addresses are refused with 400.\nKey-level and per-alias regions must be vendor region identifiers (lowercase letters,\ndigits and hyphens, e.g. us-east-1); any other value is refused with 400.\nGuarded fields: ollama_key_config.url, sgl_key_config.url, vllm_key_config.url,\nazure_key_config.endpoint, databricks_key_config.workspace_url,\nbedrock_key_config.endpoints.*, bedrock_mantle_key_config.endpoints.*,\nsagemaker_key_config.endpoints.runtime, and\naliases.<name>.endpoint.\n",
+        "description": "Creates a new API key for the specified provider. The key `id` is auto-generated\nif omitted. An omitted or blank name is generated automatically. `enabled` defaults\nto `true` if omitted. Provider-specific authentication requirements apply.\nAn omitted `models` list allows no models. Send `models: [\"*\"]` to allow every model.\nSend an object with a `keys` array of 1 to 1000 key configurations to import them\nin one transaction. Any invalid row, conflicting ID or name, or duplicate configuration\nrejects the entire import. Bulk imports return the provider's full redacted key list.\nKeys cannot be created on keyless providers.\nSetting any field that chooses the host Bifrost sends this key's credentials to\nrequires a genuinely authenticated admin session - it is refused with 403 if dashboard\nauthentication is disabled or unconfigured, even though other management endpoints\nremain reachable in that state. ollama_key_config.url, sgl_key_config.url and\nvllm_key_config.url also follow the provider base_url destination rule: private and\nloopback hosts are accepted, link-local and unspecified addresses are refused with 400.\nKey-level and per-alias regions must be vendor region identifiers (lowercase letters,\ndigits and hyphens, e.g. us-east-1); any other value is refused with 400.\nGuarded fields: ollama_key_config.url, sgl_key_config.url, vllm_key_config.url,\nazure_key_config.endpoint, databricks_key_config.workspace_url,\nbedrock_key_config.endpoints.*, bedrock_mantle_key_config.endpoints.*,\nsagemaker_key_config.endpoints.runtime, and\naliases.<name>.endpoint.\n",
         "tags": [
           "Providers"
         ],
@@ -41577,7 +41753,35 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Key"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Key"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "keys": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1000,
+                        "items": {
+                          "$ref": "#/components/schemas/Key"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "if": {
+                  "required": [
+                    "keys"
+                  ]
+                },
+                "then": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "keys": {}
+                  }
+                }
               }
             }
           }
@@ -41592,11 +41796,28 @@
         ],
         "responses": {
           "200": {
-            "description": "Key created successfully",
+            "description": "Key created or batch imported successfully (redacted)",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Key"
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Key"
+                        },
+                        {
+                          "required": [
+                            "id",
+                            "name"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "$ref": "#/components/schemas/ListProviderKeysResponse"
+                    }
+                  ]
                 }
               }
             }
@@ -41611,8 +41832,25 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "A key endpoint field was set, changed, or removed and dashboard authentication is disabled or unconfigured (the request was not genuinely authenticated)"
+            "description": "Permission denied, or a key endpoint field was set without genuine authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           },
           "404": {
             "description": "Provider not found",
@@ -41625,7 +41863,7 @@
             }
           },
           "409": {
-            "description": "Key ID already exists",
+            "description": "A key ID or name already exists, a bulk configuration is a duplicate, or the provider changed concurrently",
             "content": {
               "application/json": {
                 "schema": {
@@ -41635,7 +41873,332 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Failed to prepare or commit the key write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateProviderKeys",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Update selected provider keys",
+        "description": "Applies the patch to all selected keys in one transaction. The `patch` object is\nrequired and `{}` leaves all fields as they are. Existing credentials and omitted fields\nare preserved. Send `service_tier: null` to clear the key's tier. A missing key or a\nconcurrent change to any selected key rejects the entire update.\nA `*` entry must stand alone. Adding `*` replaces a list with the wildcard. Removing a\nspecific entry from a wildcard list returns 400. Use the blacklist to exclude a specific\nmodel from a wildcard allowlist, or replace the allowlist with explicit entries. Removing\n`*` leaves an empty list. An empty allowlist allows no models, and an empty blacklist\nblocks none.\n",
+        "tags": [
+          "Providers"
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "key_ids",
+                  "patch"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "key_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "patch": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "weight": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "use_for_batch_api": {
+                        "type": "boolean"
+                      },
+                      "service_tier": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "models": {
+                        "type": "object",
+                        "required": [
+                          "operation",
+                          "values"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "operation": {
+                            "type": "string",
+                            "enum": [
+                              "replace",
+                              "add",
+                              "remove"
+                            ]
+                          },
+                          "values": {
+                            "type": "array",
+                            "description": "Literal model names compare case-insensitively. A `regex:` entry compares by its exact text during an edit.",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "blacklisted_models": {
+                        "type": "object",
+                        "required": [
+                          "operation",
+                          "values"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "operation": {
+                            "type": "string",
+                            "enum": [
+                              "replace",
+                              "add",
+                              "remove"
+                            ]
+                          },
+                          "values": {
+                            "type": "array",
+                            "description": "Literal model names compare case-insensitively. A `regex:` entry compares by its exact text during an edit.",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full redacted provider key list from the committed update",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProviderKeysResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Provider or selected key not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key selection or configuration changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to prepare or commit the key update",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteProviderKeys",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Delete selected provider keys",
+        "description": "Deletes all selected keys in one transaction. A missing key or a concurrent change to\nany selected key rejects the entire deletion.\n",
+        "tags": [
+          "Providers"
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "key_ids"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "key_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full redacted provider key list remaining after the committed deletion. If no keys remain, `keys` is an empty array.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProviderKeysResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Provider or selected key not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key selection or configuration changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to prepare or commit the key deletion",
             "content": {
               "application/json": {
                 "schema": {
@@ -101441,7 +102004,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Model ID in provider/model format"
+            "description": "Model ID in provider/model format for provider listings, or a public name from the routing catalog"
           },
           "canonical_slug": {
             "type": "string"
@@ -119566,18 +120129,24 @@
             ]
           },
           "models": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "string"
             },
-            "description": "List of models this key can access (whitelist). `[\"*\"]` allows every model. An entry starting with `regex:` is an RE2 pattern matched case-insensitively against the whole model name; an empty pattern, `regex:*`, or a pattern that does not compile is rejected with 400. `blacklisted_models` wins over this list."
+            "description": "List of models this key can access (whitelist). `[\"*\"]` allows every model. An empty list or `null` allows no models. An entry starting with `regex:` uses an RE2 pattern that matches the whole model name and defaults to case-insensitive matching. An empty pattern, `regex:*`, or a pattern that fails to compile returns 400. `blacklisted_models` wins over this list."
           },
           "blacklisted_models": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "string"
             },
-            "description": "List of models this key cannot access (blacklist), which wins over `models`. `[\"*\"]` blocks every model. An entry starting with `regex:` is an RE2 pattern matched case-insensitively against the whole model name; an empty pattern, `regex:*`, or a pattern that does not compile is rejected with 400."
+            "description": "List of models this key cannot access (blacklist), which wins over `models`. `[\"*\"]` blocks every model. An empty list or `null` blocks no models. An entry starting with `regex:` uses an RE2 pattern that matches the whole model name and defaults to case-insensitive matching. An empty pattern, `regex:*`, or a pattern that fails to compile returns 400."
           },
           "weight": {
             "type": "number",
@@ -119590,10 +120159,26 @@
               "minLength": 1
             },
             "additionalProperties": {
-              "type": "string",
-              "minLength": 1
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "model_id"
+                  ],
+                  "properties": {
+                    "model_id": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              ]
             },
-            "description": "Model alias mappings - maps a user-facing model name to a provider-specific identifier (deployment name, inference profile ID, fine-tuned model ID, etc.)"
+            "description": "Maps a user-facing model name to a provider-specific identifier. An alias can be a string or an object with `model_id` and per-alias configuration."
           },
           "azure_key_config": {
             "type": "object",
@@ -121755,6 +122340,10 @@
       "ListProviderKeysResponse": {
         "type": "object",
         "description": "Response for listing keys for a provider",
+        "required": [
+          "keys",
+          "total"
+        ],
         "properties": {
           "keys": {
             "type": "array",
