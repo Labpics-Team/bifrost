@@ -207,7 +207,15 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal compat plugin config: %w", err)
 		}
-		return compat.Init(*compatConfig, logger, bifrostConfig.ModelCatalog)
+		plugin, err := compat.Init(*compatConfig, logger, bifrostConfig.ModelCatalog)
+		if err != nil {
+			return nil, err
+		}
+		plugin.SetOperationAllowedCheck(func(provider schemas.ModelProvider, operation schemas.RequestType) bool {
+			config, err := bifrostConfig.GetProviderConfigRaw(provider)
+			return err != nil || config == nil || config.CustomProviderConfig.IsOperationAllowed(operation)
+		})
+		return plugin, nil
 
 	case modelcatalogresolver.PluginName:
 		return modelcatalogresolver.Init(bifrostConfig.ModelCatalog, logger)

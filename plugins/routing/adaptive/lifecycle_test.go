@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -1017,5 +1018,49 @@ func TestAdaptiveQueuedResetPreservesNewCredentialFailure(t *testing.T) {
 				t.Fatal("queued reset discarded a refusal observed for the new credential")
 			}
 		})
+	}
+}
+
+func TestAdaptiveResetCommitKeepsFirstObservationDuringSQL(t *testing.T) {
+	c, _ := providerController()
+	store := newSettingsStore(t)
+	attachStore(t, c, store)
+	c.QueueKeyResets("p1", []string{"a"})
+	pending := make(map[routeID]uint64, len(c.pendingResets))
+	for id, generation := range c.pendingResets {
+		pending[id] = generation
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var pause sync.Once
+	if err := store.DB().Callback().Update().Before("gorm:update").Register("test:pause_key_reset", func(tx *gorm.DB) {
+		if tx.Statement.Table == "adaptive_routing_state" {
+			pause.Do(func() { close(entered); <-release })
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resetDone := make(chan error, 1)
+	go func() { resetDone <- c.retryResets(context.Background(), pending) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("reset did not enter its SQL write")
+	}
+	// With no previous state, the first real attempt adopts the current
+	// credential without a durable transition while reset SQL is in flight.
+	attempt := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
+	if attempt == nil {
+		t.Fatal("first current credential attempt was rejected")
+	}
+	unblock()
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
+	}
+	attempt.Observe(nil, responseError(401))
+	attempt.End()
+	if held := c.conditions[routeID{Provider: "p1", KeyID: "a"}]; held == nil || held.KeyRevision != credentialRevision(testKeys[0], "") {
+		t.Fatal("completed reset discarded the first attempt of the current credential")
 	}
 }

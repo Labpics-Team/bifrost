@@ -33,6 +33,11 @@ const behaviours = {
 };
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
+// upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
+// the content and a usage frame, then the body ends with no finish_reason and no [DONE]: a provider that
+// reported usage and then failed the turn. The datasheet below prices this model, so the cost the gateway
+// records (or does not record) for it is visible.
+behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"](), truncateAfterUsage: true });
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
@@ -79,6 +84,30 @@ const REASONING_ID = "rs_fixture_original";
 const REASONING_TOKEN = "enc-token-fixture";
 const responsesFor = (body, count) => {
 	const input = Array.isArray(body.input) ? body.input : [];
+	const recovery = body.instructions === "reasoning-recovery-fixture";
+	const recoveryMode = body.stream === true ? "stream" : "unary";
+	if (recovery) {
+		const [window, user, reasoning] = input;
+		if (input.length !== 3 || window?.type !== "compaction" || window.id !== "cmp_fixture_window" ||
+			window.encrypted_content !== "fixture-window" || user?.role !== "user" ||
+			reasoning?.type !== "reasoning" || reasoning.summary?.[0]?.text !== "fixture summary") {
+			return { status: 400, headers: {}, body: errorBody("context window changed", "invalid_request_error", "fixture_context_changed") };
+		}
+		if (reasoning.encrypted_content === "fixture-foreign-token") {
+			count("reasoning-recovery-" + recoveryMode + "-refused");
+			const code = "invalid_encrypted_content", message = "Provider returned error";
+			if (body.stream === true) {
+				return { status: 200, headers: { "Content-Type": "text/event-stream" },
+					body: "data: " + JSON.stringify({ type: "response.failed", response: { object: "response", status: "failed", error: { code, message } } }) + "\n\n" };
+			}
+			return { status: 400, headers: {}, body: errorBody(message, "invalid_request_error", code) };
+		}
+		if (Object.hasOwn(reasoning, "encrypted_content")) {
+			return { status: 400, headers: {}, body: errorBody("unexpected token", "invalid_request_error", "fixture_token_changed") };
+		}
+		count("reasoning-recovery-" + recoveryMode + "-accepted");
+	}
+
 	for (const item of input) {
 		if (item && item.type === "reasoning" && item.encrypted_content === REASONING_TOKEN) {
 			if (item.id !== REASONING_ID) {
@@ -88,22 +117,27 @@ const responsesFor = (body, count) => {
 			count("replay-id-ok");
 		}
 	}
-	return {
-		status: 200,
-		headers: {},
-		body: JSON.stringify({
-			id: "resp_fixture_1",
-			object: "response",
-			created_at: 1,
-			status: "completed",
-			model: "gpt-5-pro",
-			output: [
-				{ id: REASONING_ID, type: "reasoning", summary: [{ type: "summary_text", text: "thought it through" }], encrypted_content: REASONING_TOKEN },
-				{ id: "msg_fixture_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] },
-			],
-			usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-		}),
+	const response = {
+		id: "resp_fixture_1",
+		object: "response",
+		created_at: 1,
+		status: "completed",
+		model: "gpt-5-pro",
+		output: [
+			{ id: REASONING_ID, type: "reasoning", summary: [{ type: "summary_text", text: "thought it through" }], encrypted_content: REASONING_TOKEN },
+			{ id: "msg_fixture_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] },
+		],
+		usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
 	};
+	if (recovery && body.stream === true) {
+		const events = [
+			{ type: "response.output_text.delta", sequence_number: 0, output_index: 1, content_index: 0, item_id: "msg_fixture_1", delta: "hello" },
+			{ type: "response.completed", sequence_number: 1, response },
+		];
+		return { status: 200, headers: { "Content-Type": "text/event-stream" },
+			body: events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join("") };
+	}
+	return { status: 200, headers: {}, body: JSON.stringify(response) };
 };
 
 // Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.
@@ -119,7 +153,9 @@ const server = http.createServer((req, res) => {
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
 	if (req.method === "GET" && path === "/pricing.json") {
-		return send(200, {}, JSON.stringify({}));
+		return send(200, {}, JSON.stringify({
+			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+		}));
 	}
 	if (req.method === "GET" && path === "/model-parameters.json") {
 		// supported_endpoints/mode feed the catalog's per-model request types: gpt-5-pro answers on /v1/responses only.
@@ -271,6 +307,17 @@ const server = http.createServer((req, res) => {
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 				res.write(first);
 				return setTimeout(() => req.socket.destroy(), 100);
+			}
+			if (r.truncateAfterUsage && parsed.stream === true) {
+				const completion = JSON.parse(r.body);
+				const base = { id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model };
+				const frames = [
+					{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+					{ ...base, choices: [{ index: 0, delta: { content: completion.choices[0].message.content }, finish_reason: null }] },
+					{ ...base, choices: [], usage: completion.usage },
+				];
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(frames.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""));
 			}
 			if (parsed.stream === true && r.status === 200 && path !== "/v1/responses") {
 				const completion = JSON.parse(r.body);

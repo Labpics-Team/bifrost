@@ -1,14 +1,15 @@
 {
   "upstream": {
     "repository": "https://github.com/maximhq/bifrost.git",
-    "commit": "310ffd6e4a27231083399c5f206b5ef8265f95e4",
-    "version": "2.8.0"
+    "commit": "b87ffc62b8d40d4f3128189f620f639fb0f5d824",
+    "version": "2.9.1"
   },
   "required_tests": {
     "github.com/maximhq/bifrost/framework/logstore": [
       "TestSQLiteFilterIndexesPreserveResultsAndCoverQueries"
     ],
     "github.com/maximhq/bifrost/core/providers/openai": [
+      "TestResponsesStreamError_CarriesGatewayStatus",
       "TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID",
       "TestToOpenAIResponsesRequest_NamedOutputCallIDVariants",
       "TestToOpenAIResponsesRequest_StripsGeminiResidueFromResponsesInput",
@@ -120,6 +121,8 @@
       "TestListAllModelsTimeoutDoesNotHidePolicy",
       "TestListAllModelsDeadlineOriginScope",
       "TestFixedKeyRetriesTheSameKeyAfterATransientFailure",
+      "TestNativeReasoningRecoveryPreservesCompaction",
+      "TestStripReasoningRetainsOpaqueCompaction",
       "TestScenarioFailureClassLadder",
       "TestStreamFallbackAfterSilentPrimaryHeaderTimeout",
       "TestStreamRetryBudgetWhenUpstreamClosesBeforeHeaders",
@@ -220,11 +223,19 @@
     ],
     "github.com/maximhq/bifrost/plugins/routing/adaptive": [
       "TestAdaptiveChoosesHealthiestProviderAndWeightsKeys",
+      "TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts",
+      "TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess",
+      "TestAdaptiveDirectionScoreDoesNotUseKeyUtilization",
+      "TestAdaptiveAllHeldUsesBothAvailableQuotasThroughCore",
+      "TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore",
+      "TestAdaptiveAllFailedDirectionsKeepNativeScope",
+      "TestAdaptiveKeylessLastResortDistinguishesConfirmedRefusal",
       "TestAdaptiveSelfLatencyDegradesEvenWithoutPeer",
       "TestAdaptivePartialHoldDegradesProviderAndDefersDiagnostic",
       "TestAdaptiveReholdResumesAndResetsLadder",
       "TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey",
       "TestAdaptiveNativeAffinityKeepsHealthyBindingAfterFiltering",
+      "TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling",
       "TestAdaptiveNativeAffinityRespectsConfiguredKeyWeightsMode",
       "TestAdaptiveTransientCooldownReturnsReducedTrafficWithoutObservation",
       "TestAdaptiveCooldownMaintenanceAndRestartPreserveEvidence",

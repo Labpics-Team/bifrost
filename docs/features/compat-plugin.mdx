@@ -15,6 +15,8 @@ The LiteLLM compatibility plugin provides two transformations:
 5. **Reasoning-Only Models to Responses** - Routes chat completion requests to the Responses API for models that cannot reason alongside tool calls on chat completions
 6. **Decision-to-Responses Emulation** - Answers decision requests for models without a native decisions endpoint by prompting the model through the Responses API (off by default)
 
+Automatic text-to-chat and chat-to-Responses conversions also respect the custom provider's `allowed_requests` configuration, including separate streaming permissions. If the target operation is disabled, Bifrost keeps the original request type; normal provider admission still applies.
+
 When either transformation is applied, responses include `extra_fields.converted_request_type: <transformed_request_type>`. If request parameters are dropped, the keys are added in `extra_fields.dropped_compat_plugin_params`.
 
 ---

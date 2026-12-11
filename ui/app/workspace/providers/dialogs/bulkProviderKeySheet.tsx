@@ -181,7 +181,7 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 		<>
 			<div className="grow space-y-5 overflow-y-auto px-4 py-4 md:px-8">
 				<Choice
-					label={t("providers.enabled") + " · " + summary(commonEnabled)}
+					label={t("providers.enabled") + ": " + summary(commonEnabled)}
 					testId="bulk-edit-enabled"
 					disabled={busy}
 					value={boolValue(patch.enabled)}
@@ -227,7 +227,7 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 				/>
 				{BATCH_SUPPORTED_PROVIDERS.includes(base) && (
 					<Choice
-						label={t("providers.bulk.batchApi") + " · " + summary(commonBatch)}
+						label={t("providers.bulk.batchApi") + ": " + summary(commonBatch)}
 						testId="bulk-edit-batch-api"
 						disabled={busy}
 						value={boolValue(patch.use_for_batch_api)}
@@ -241,7 +241,7 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 						disabled={busy}
 						label={
 							t("providers.bulk.serviceTier") +
-							" · " +
+							": " +
 							(commonTier === undefined ? t("providers.bulk.mixed") : (commonTier ?? t("providers.bulk.emptyList")))
 						}
 						value={patch.service_tier === undefined ? "keep" : (patch.service_tier ?? "unset")}

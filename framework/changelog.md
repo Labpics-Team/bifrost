@@ -1,7 +1,4 @@
-- feat: pgvector vector store backend
-- feat: group model rankings and the model histogram by model across providers (model_group_by)
-- feat: editable client name, client URL and logo URL for MCP OAuth Client ID Metadata Documents and dynamic client registration
-- feat: Warp virtual key for callers with no user identity
-- feat: virtual key list accepts an ID filter and can skip relation preloads
-- fix: send an audience on client_credentials token requests for Auth0
-- chore: upgraded core to v1.18.0 and updated mcp-go to the latest fork tag
+- feat: MCP clients accept a description, stored in a new config_mcp_clients.description column (migration add_mcp_client_description_column)
+- fix: log rows are serialized when queued and drop their parsed payloads, so the logging write queue holds only serialized bytes
+- fix: passthrough log parsing reads Vertex meta and openai publisher Responses bodies as OpenAI Responses
+- chore: upgraded core to v1.20.0

@@ -185,7 +185,7 @@ func (c *Controller) weightLocked(id routeID, now time.Time) float64 {
 
 // SelectKey receives core's already filtered pool. Caller/rule pins keep
 // native precedence; the affinity decorator limits session preferences to
-// eligible keys and yields reserved recovery checks to this hook.
+// eligible keys; optional recovery checks run when native affinity does not choose.
 func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, provider schemas.ModelProvider, model string) (schemas.Key, error) {
 	if len(keys) == 0 {
 		return schemas.Key{}, fmt.Errorf("no eligible keys for %s/%s", provider, model)
@@ -208,6 +208,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 				}
 			}
 		}
+		c.releaseUnusedProbeLocked(reserved)
 		ctx.ClearValue(probeContextKey{})
 	}
 	var due []routeID
@@ -264,12 +265,12 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		}
 		return c.keyWeightLocked(id, now, baseline)
 	}
-	selected := weightedKeyIndex(keys, weight)
+	selected := weightedIndex(keys, weight)
 	if selected < 0 && adaptive {
 		// If transient failures exhaust adaptive weight, try the configured
 		// weights without including a key that the provider refused.
 		adaptive = false
-		selected = weightedKeyIndex(keys, weight)
+		selected = weightedIndex(keys, weight)
 	}
 	if selected < 0 {
 		var earliest *condition
@@ -290,6 +291,26 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			c.mu.Unlock()
 			return keys[selected], nil
 		}
+		// The native all-held exception must still send the request. When
+		// the remaining capacity is uncertain (temporary rate limits), do
+		// not concentrate every call on one credential just because its
+		// hold deadline happens to be the earliest. Prefer those routes to
+		// confirmed credential/model/quota refusals. This changes neither
+		// hold membership nor the normal mixed-pool/due-check rules.
+		if c.config.load().RouteSelectionEnabled {
+			soft := weightedIndex(keys, func(key schemas.Key) float64 {
+				id := routeID{provider, model, key.ID}
+				score := c.lastResortScoreLocked(id, now)
+				if r := c.routes[id]; r != nil {
+					return score * r.loadFactor()
+				}
+				return score
+			})
+			if soft >= 0 {
+				selected = soft
+				earliest = c.holdLocked(routeID{provider, model, keys[selected].ID}, now)
+			}
+		}
 		// Hold membership and early admission use the same snapshot. Never
 		// wait for the lifecycle writer while selecting a key.
 		id := routeID{provider, model, keys[selected].ID}
@@ -307,9 +328,9 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	return key, nil
 }
 
-// weightedKeyIndex excludes zero-weight keys even if a float draw rounds to
+// weightedIndex excludes zero-weight candidates even if a float draw rounds to
 // the end of the total. It returns -1 when no key has positive weight.
-func weightedKeyIndex(keys []schemas.Key, weight func(schemas.Key) float64) int {
+func weightedIndex[T any](keys []T, weight func(T) float64) int {
 	total, maxWeight := 0.0, 0.0
 	for _, key := range keys {
 		w := weight(key)
@@ -562,6 +583,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 		c.providerChecks[providerID] = providerCheck{until: now.Add(recoveryInterval)}
 	}
 	before := c.stateLocked(r, now)
+	wasRecovering := r.recovering()
 	cooldownElapsed := !r.FailedUntil.IsZero() && !r.failed(now)
 	r.Samples++
 	sample := 0.0
@@ -580,6 +602,11 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 		r.Recoveries++
 		r.FailedUntil = time.Time{}
 		if r.Recoveries >= 5 {
+			if wasRecovering {
+				// The recovery episode is complete. Its old error estimate
+				// must not suddenly reduce the now healthy route's share.
+				r.ErrorRate = 0
+			}
 			r.Recovering = false
 			r.FailureClass = ""
 		}

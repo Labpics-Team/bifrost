@@ -3620,6 +3620,72 @@ func TestExecuteRequestWithRetries_PrefixBindingMismatchRetriesWithDropBlock(t *
 	}
 }
 
+// TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged pins that the
+// binding 400 earns no drop_block retry when the request's thinking config takes no binding
+// (thinking.type disabled or between_tools): the retry would resend the same bytes, fail the
+// same way and log a retry that never happened. The verdict follows the body actually sent: a
+// typed builder records it, and a raw body is judged through the raw strip the builder ran, so a
+// raw disabled that Sonnet 5.5 is sent as adaptive still retries.
+func TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged(t *testing.T) {
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	rawBody := func(model, thinking string) []byte {
+		return []byte(`{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,"messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"next"}]}`)
+	}
+	input := []schemas.ResponsesMessage{{
+		Role:    new(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+	}}
+	const sonnet55, sonnet45 = "claude-sonnet-5-5", "claude-sonnet-4-5"
+	for _, c := range []struct {
+		name         string
+		model        string
+		raw          []byte
+		builderNoop  bool
+		wantAttempts int
+	}{
+		{"raw body sending between_tools", sonnet55, rawBody(sonnet55, `{"type":"between_tools"}`), false, 1},
+		{"raw body sending disabled", sonnet45, rawBody(sonnet45, `{"type":"disabled"}`), false, 1},
+		{"typed request its builder sent with no binding slot", sonnet55, nil, true, 1},
+		{"raw disabled sent as adaptive on a model that rejects disabled still retries", sonnet55, rawBody(sonnet55, `{"type":"disabled"}`), false, 2},
+		{"raw body with adaptive thinking still retries", sonnet55, rawBody(sonnet55, `{"type":"adaptive"}`), false, 2},
+		{"typed request with a binding slot still retries", sonnet55, nil, false, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			config := createTestConfig(0, time.Millisecond, time.Millisecond)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			provider := schemas.Anthropic
+			req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: c.model, Input: input}}
+			if c.raw != nil {
+				provider = schemas.Azure
+				req.ResponsesRequest.Provider = provider
+				req.ResponsesRequest.RawRequestBody = c.raw
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 && c.builderNoop {
+					// What the typed builder records for a sent thinking config with no binding slot.
+					ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+				}
+				return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Type: schemas.Ptr("invalid_request_error"), Message: bindingMessage}}
+			}
+			_, err := executeRequestWithRetries(ctx, config, handler, nil, schemas.ResponsesRequest, provider, c.model, req, NewDefaultLogger(schemas.LogLevelError))
+			if attempts != c.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, c.wantAttempts)
+			}
+			if err == nil || err.Error == nil || err.Error.Message != bindingMessage {
+				t.Fatalf("err = %v, want the binding 400", err)
+			}
+		})
+	}
+}
+
 // TestExecuteRequestWithRetries_DropBlockRetryRefusedReturnsTheBindingError pins that when the
 // drop_block retry is itself refused with a 400 (a host that rejects the field or its beta), the
 // caller gets the original "bound to a different conversation" 400, which clients that heal act
@@ -3663,6 +3729,188 @@ func TestExecuteRequestWithRetries_DropBlockRetryRefusedReturnsTheBindingError(t
 			}
 			if got := string(req.ResponsesRequest.RawRequestBody); got != body {
 				t.Errorf("the refused retry stripped the history; the strip-and-retry must stay off once drop_block is in play:\n got %s\nwant %s", got, body)
+			}
+		})
+	}
+}
+
+// The encrypted reasoning error code is a machine-readable contract. A provider
+// may wrap the diagnostic in generic text; the code must still trigger the
+// existing one-shot recovery. Opaque compaction state is not reasoning.
+func TestNativeReasoningRecoveryPreservesCompaction(t *testing.T) {
+	const codeOnly = `{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Provider returned error"}}`
+	const generic = `{"error":{"type":"invalid_request_error","message":"The request was rejected by the model service"}}`
+	const compactReply = `{"id":"cmp_resp","object":"response.compaction","model":"gpt-6.2-astra","created_at":1,"output":[{"type":"compaction","id":"cmp_next","encrypted_content":"next-window"}]}`
+	for _, mode := range []string{"responses", "stream", "compact"} {
+		for _, tc := range []struct {
+			name, refusal string
+			withReasoning bool
+			wantAttempts  int
+		}{
+			{"success preserves state", "", true, 1},
+			{"coded refusal", codeOnly, true, 2},
+			{"generic refusal is not a reasoning error", generic, true, 1},
+			{"compaction alone cannot be stripped", codeOnly, false, 1},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				recorder := &recordingServer{}
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+					}
+					attempt := recorder.record(string(body))
+					path := "/v1/responses"
+					if mode == "compact" {
+						path += "/compact"
+					}
+					if r.URL.Path != path || r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer sk-recovery" {
+						t.Errorf("unexpected upstream route or credential: %s %s", r.Method, r.URL.Path)
+					}
+					if tc.refusal != "" && attempt == 1 {
+						if mode == "stream" && tc.refusal == codeOnly {
+							// OpenAI Responses can report a semantic 400 after HTTP 200.
+							// A nested error code may be the only machine-readable signal.
+							sseHandler(`{"type":"response.failed","response":{"id":"resp_failed","object":"response","status":"failed","error":{"code":"invalid_encrypted_content","message":"Provider returned error"}}}`)(w, r)
+						} else {
+							writeJSON(w, http.StatusBadRequest, tc.refusal)
+						}
+						return
+					}
+					switch mode {
+					case "stream":
+						sseHandler(
+							`{"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"item_id":"msg_1","delta":"tests pass"}`,
+							`{"type":"response.completed","sequence_number":1,"response":`+successBody+`}`,
+						)(w, r)
+					case "compact":
+						writeJSON(w, http.StatusOK, compactReply)
+					default:
+						writeJSON(w, http.StatusOK, successBody)
+					}
+				}))
+				defer upstream.Close()
+				account := NewMockAccount()
+				configureUpstream(account, schemas.OpenAI, "recovery", upstream.URL, 0)
+				client := newStreamTestClient(t, account)
+				req := newEncryptedReasoningRequest("foreign-reasoning").ResponsesRequest
+				req.Model = "gpt-6.2-astra"
+				if !tc.withReasoning {
+					req.Input = req.Input[:1]
+				}
+				compaction := schemas.ResponsesMessage{
+					Type:               schemas.Ptr(schemas.ResponsesMessageTypeCompaction),
+					ID:                 schemas.Ptr("cmp_previous"),
+					ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("previous-window")},
+				}
+				req.Input = append([]schemas.ResponsesMessage{compaction}, req.Input...)
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+				defer ctx.Cancel()
+				var requestErr *schemas.BifrostError
+				switch mode {
+				case "stream":
+					var stream chan *schemas.BifrostStreamChunk
+					stream, requestErr = client.ResponsesStreamRequest(ctx, req)
+					if stream != nil {
+						var output strings.Builder
+						for chunk := range stream {
+							if chunk.BifrostError != nil {
+								requestErr = chunk.BifrostError
+							}
+							if response := chunk.BifrostResponsesStreamResponse; response != nil && response.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && response.Delta != nil {
+								output.WriteString(*response.Delta)
+							}
+						}
+						if (tc.refusal == "" || tc.wantAttempts == 2) && output.String() != "tests pass" {
+							t.Errorf("wrong output: %q", output.String())
+						}
+					}
+				case "compact":
+					var result *schemas.BifrostCompactionResponse
+					result, requestErr = client.CompactionRequest(ctx, &schemas.BifrostCompactionRequest{Provider: req.Provider, Model: req.Model, Input: req.Input})
+					if (tc.refusal == "" || tc.wantAttempts == 2) && (result == nil || len(result.Output) != 1 || result.Output[0].EncryptedContent == nil || *result.Output[0].EncryptedContent != "next-window") {
+						t.Error("expected intact next compaction window")
+					}
+				default:
+					_, requestErr = client.ResponsesRequest(ctx, req)
+				}
+				wantSuccess := tc.refusal == "" || tc.wantAttempts == 2
+				if (requestErr == nil) != wantSuccess {
+					t.Errorf("success=%v, want %v", requestErr == nil, wantSuccess)
+				}
+				bodies := recorder.snapshot()
+				if len(bodies) != tc.wantAttempts {
+					t.Fatalf("attempts=%d, want %d", len(bodies), tc.wantAttempts)
+				}
+				for i, body := range bodies {
+					if gjson.Get(body, "model").Str != req.Model {
+						t.Fatal("model changed")
+					}
+					if gjson.Get(body, "input.0.type").Str != "compaction" || gjson.Get(body, "input.0.id").Str != "cmp_previous" || gjson.Get(body, "input.0.encrypted_content").Str != "previous-window" {
+						t.Fatalf("attempt %d discarded or changed compaction", i+1)
+					}
+					if gjson.Get(body, "input.1.content").Raw != gjson.Get(bodies[0], "input.1.content").Raw {
+						t.Fatal("ordinary history changed")
+					}
+					if tc.withReasoning && (gjson.Get(body, "input.2.encrypted_content").Exists() != (i == 0)) {
+						t.Fatal("unexpected reasoning state")
+					}
+					if tc.withReasoning && gjson.Get(body, "input.2.summary").Raw != gjson.Get(bodies[0], "input.2.summary").Raw {
+						t.Fatal("summary changed")
+					}
+				}
+			})
+		}
+	}
+}
+
+// Raw and typed requests must preserve opaque compaction items, including their
+// native IDs, while removing only the incompatible reasoning.
+func TestStripReasoningRetainsOpaqueCompaction(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		t.Run(strconv.FormatBool(raw), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+			for _, withReasoning := range []bool{false, true} {
+				req := newEncryptedReasoningRequest("reasoning-cipher")
+				input := req.ResponsesRequest.Input
+				if !withReasoning {
+					input = input[:1]
+				}
+				req.ResponsesRequest.Input = append([]schemas.ResponsesMessage{{
+					Type:               schemas.Ptr(schemas.ResponsesMessageTypeCompaction),
+					ID:                 schemas.Ptr("cmp_1"),
+					ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("compacted-window")},
+				}}, input...)
+				body := `{"model":"gpt-6.2-astra","input":[{"type":"compaction","id":"cmp_1","encrypted_content":"compacted-window"},{"role":"user","content":"run the tests"}`
+				if withReasoning {
+					body += `,{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"reasoning-cipher"}`
+				}
+				req.ResponsesRequest.RawRequestBody = []byte(body + `]}`)
+				if changed := stripUnverifiableReasoning(ctx, req); changed != withReasoning {
+					t.Fatalf("changed=%v, want %v", changed, withReasoning)
+				}
+				if raw {
+					got := string(req.ResponsesRequest.RawRequestBody)
+					if gjson.Get(got, "input.0").Raw != gjson.Get(body+`]}`, "input.0").Raw || gjson.Get(got, "input.1.role").Str != "user" {
+						t.Fatal("opaque compaction or user history changed")
+					}
+					if strings.Contains(got, "reasoning-cipher") {
+						t.Fatal("reasoning survived strip")
+					}
+				} else {
+					got := req.ResponsesRequest.Input
+					if got[0].Type == nil || *got[0].Type != schemas.ResponsesMessageTypeCompaction || got[0].ID == nil || *got[0].ID != "cmp_1" || got[0].EncryptedContent == nil || *got[0].EncryptedContent != "compacted-window" {
+						t.Fatal("opaque compaction changed")
+					}
+					if got[1].Role == nil || *got[1].Role != schemas.ResponsesInputMessageRoleUser {
+						t.Fatal("user history changed")
+					}
+					if withReasoning && got[2].EncryptedContent != nil {
+						t.Fatal("reasoning survived strip")
+					}
+				}
 			}
 		})
 	}

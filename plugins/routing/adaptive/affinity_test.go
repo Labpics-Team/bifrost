@@ -43,11 +43,20 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 		t.Fatal("healthy key affinity lost")
 	}
 	observe(c, "p1", "m", "a", responseError(401))
-	if key, ok := affinity.ResolveKey(ctx(), "p1", "m", testKeys); ok && key.ID == "a" {
+	heldCtx := ctx()
+	if _, ok := affinity.ResolveKey(heldCtx, "p1", "m", testKeys); ok {
 		t.Fatal("held key retained by affinity")
 	}
-	if _, found := bifrost.SessionStateString(kv, keyBinding); found {
-		t.Fatal("native binding not cleared")
+	if key, _ := bifrost.SessionStateString(kv, keyBinding); key != "a" {
+		t.Fatal("selection changed the native binding before a served outcome")
+	}
+	key, err := c.SelectKey(heldCtx, testKeys, "p1", "m")
+	if err != nil || key.ID != "b" {
+		t.Fatalf("healthy sibling not selected: %v %v", key.ID, err)
+	}
+	affinity.Observe(heldCtx, requested, schemas.RouteOutcome{Served: &p1, KeyID: key.ID})
+	if key, _ := bifrost.SessionStateString(kv, keyBinding); key != "b" {
+		t.Fatal("native outcome did not move the binding to the served key")
 	}
 	observe(c, "p1", "m", "b", responseError(401))
 	if selected := affinity.ResolveRoute(ctx(), requested, chain); selected[0] != p2 || len(selected) != 2 {
@@ -56,7 +65,7 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	if _, found := bifrost.SessionStateString(kv, routeBinding); found {
 		t.Fatal("native failed route binding not cleared")
 	}
-	// A healthy session cannot steal a due real recovery check.
+	// A due recovery check must not steal a healthy session.
 	if err := kv.SetWithTTL(routeBinding, bifrost.RouteStateValue(p2), time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -70,11 +79,35 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	if provider != "p1" {
 		t.Fatalf("due recovery not selected: %s", provider)
 	}
-	if selected := affinity.ResolveRoute(probeCtx, requested, []schemas.Route{p1, p2}); selected[0] != p1 {
-		t.Fatal("affinity displaced reserved check")
+	lease, ok := probeCtx.Value(probeContextKey{}).(probeReservation)
+	if !ok {
+		t.Fatal("expected reserved recovery check")
 	}
-	if _, ok := affinity.ResolveKey(probeCtx, "p1", "m", testKeys); ok {
-		t.Fatal("affinity bypassed reserved key check")
+	if selected := affinity.ResolveRoute(probeCtx, requested, []schemas.Route{p1, p2}); selected[0] != p2 {
+		t.Fatal("recovery check displaced healthy route")
+	}
+	if probeCtx.Value(probeContextKey{}) != nil || c.reservationCurrentLocked(lease, *now) {
+		t.Fatal("unused check was not released")
+	}
+	fresh := ctx()
+	fresh.SetValue(schemas.BifrostContextKeySessionID, "new-session")
+	req = routeRequest("")
+	if err := c.Route(fresh, req); err != nil {
+		t.Fatal(err)
+	}
+	if provider, _, _ := req.GetRequestFields(); provider != "p1" {
+		t.Fatal("fresh session cannot perform recovery")
+	}
+	if selected := affinity.ResolveRoute(fresh, requested, []schemas.Route{p1, p2}); selected[0] != p1 {
+		t.Fatal("fresh session displaced reserved check")
+	}
+	key, err = c.SelectKey(fresh, testKeys, "p1", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observeWithContext(c, fresh, "p1", "m", key.ID, nil)
+	if c.holdLocked(routeID{"p1", "m", key.ID}, *now) != nil {
+		t.Fatal("fresh successful check did not release its hold")
 	}
 }
 
@@ -305,6 +338,26 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			}
 			want := "b"
 			if tc.held {
+				if !bound || key.ID != "b" || ctx.Value(probeContextKey{}) != nil {
+					t.Fatal("held sibling displaced warm key or retained its unused reservation")
+				}
+				if c.holdLocked(routeID{"p1", "m", "a"}, *now) == nil {
+					t.Fatal("skipped check released the actual hold")
+				}
+				// A new session can perform the same check without displacing b.
+				ctx = testContext()
+				ctx.SetValue(schemas.BifrostContextKeySessionID, "fresh-recovery")
+				req = routeRequest("")
+				if err := c.Route(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if provider, _, _ := req.GetRequestFields(); provider != "p1" {
+					t.Fatal("fresh request could not claim the released check")
+				}
+				key, err = c.SelectKey(ctx, keys, "p1", "m")
+				if err != nil {
+					t.Fatal(err)
+				}
 				want = "a"
 			}
 			if key.ID != want {
@@ -410,5 +463,35 @@ func TestAdaptiveNativeAffinityKeepsRecoveringKeyDuringLiveRequest(t *testing.T)
 	defer a.End()
 	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
 		t.Fatalf("recovering key lost native affinity while a real request was in flight: %s %v", key.ID, ok)
+	}
+}
+
+func TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		c, now := providerController()
+		cfg := c.Config()
+		cfg.RouteSelectionEnabled = enabled
+		if err := c.Apply(cfg); err != nil {
+			t.Fatal(err)
+		}
+		kv, err := kvstore.New(kvstore.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer kv.Close()
+		affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+		ctx := testContext()
+		ctx.SetValue(schemas.BifrostContextKeySessionID, "warm")
+		binding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m")
+		if err := kv.SetWithTTL(binding, "b", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		observe(c, "p1", "m", "a", responseError(429))
+		for _, delay := range []time.Duration{0, time.Minute} {
+			*now = now.Add(delay)
+			if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "b" {
+				t.Fatalf("adaptive keys=%v delay=%s: warm key displaced by held sibling: %s %v", enabled, delay, key.ID, ok)
+			}
+		}
 	}
 }

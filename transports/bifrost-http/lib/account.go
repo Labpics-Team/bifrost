@@ -117,6 +117,7 @@ func accountProviderConfig(providerKey schemas.ModelProvider, config configstore
 	providerConfig.SendBackRawResponse = config.SendBackRawResponse
 	providerConfig.StoreRawRequestResponse = config.StoreRawRequestResponse
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
+	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
 		providerConfig.CustomProviderConfig = config.CustomProviderConfig
 	}

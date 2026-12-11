@@ -350,11 +350,12 @@ func (c *Controller) retryResets(ctx context.Context, pending map[routeID]uint64
 		t.advance = len(active) > 0
 		t.publish = func() {
 			for scope, generation := range active {
+				if c.pendingResets[scope] != generation {
+					continue // A current credential was adopted while SQL was in flight.
+				}
 				provider, keyID := scope.Provider, scope.KeyID
 				c.forgetReleasedLocked(provider, keyID, "")
-				if c.pendingResets[scope] == generation {
-					delete(c.pendingResets, scope)
-				}
+				delete(c.pendingResets, scope)
 				for id := range c.routes {
 					if id.Provider == provider && (keyID == "" || id.KeyID == keyID) {
 						delete(c.routes, id)
