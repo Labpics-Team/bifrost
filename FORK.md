@@ -392,6 +392,8 @@ digest отдельным GitOps PR в
 
 `origin` — форк Labpics, `upstream` — `maximhq/bifrost`. Ветки `main` и `dev`,
 скопированные GitHub при создании форка, не заменяют свежий `git fetch upstream`.
+Стабильный HTTP-выпуск выбирается по тегам `transports/v*` без prerelease;
+GitHub `releases/latest` может указывать на Enterprise-выпуск.
 Обновление выбранного выпуска проходит PR в `labpics` вместе с обновлением базы
 в `ci/verification.json` и проверкой перечисленных контрактов. Для трёхстороннего
 сравнения используй предыдущий upstream commit из manifest: очередь слияния
