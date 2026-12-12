@@ -7,6 +7,7 @@ on:
     types: [checks_requested]
   push:
     branches: [labpics]
+    paths: ['**/*.go', '**/go.mod', '**/go.sum', 'ci/**', '.github/workflows/labpics.yml']
 
 permissions:
   contents: read
@@ -17,18 +18,15 @@ concurrency:
 
 jobs:
   verify:
-    name: Fork verification
+    name: ${{ github.event_name == 'push' && 'Prepare Go cache' || 'Fork verification' }}
     runs-on: ${{ fromJSON(github.event.repository.visibility == 'public' && '["ubuntu-latest"]' || vars.CI_RUNNER || '') }}
-    # Full short suites plus mandatory regressions on the 2.6 workspace were
-    # still making progress at 45 minutes. Individual Go runs retain their
-    # 15-minute corpus and 5-minute regression timeouts in ci/verify.py.
     timeout-minutes: 90
     env:
       VERIFY_CONTAINER: bifrost-verify-${{ github.run_id }}-${{ github.run_attempt }}
       GO_IMAGE: golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
     services:
       qdrant:
-        image: qdrant/qdrant:v1.19.0@sha256:057ee3a8da769fe7310dd3537b4dc7583bf87a95ce8ac43c0af5a46bc580d1fc
+        image: ${{ github.event_name != 'push' && 'qdrant/qdrant:v1.19.0@sha256:057ee3a8da769fe7310dd3537b4dc7583bf87a95ce8ac43c0af5a46bc580d1fc' || '' }}
         env:
           QDRANT_NUM_CPUS: '2'
           QDRANT__TELEMETRY_DISABLED: 'true'
@@ -39,16 +37,26 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select product checks
+        if: github.event_name != 'push'
+        id: scope
+        shell: bash
+        run: python3 -I ci/verify.py scope | tee -a "$GITHUB_OUTPUT"
       - name: Locate the Go cache
         run: printf 'GO_CACHE_PATH=%s/bifrost-go-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Cache Go modules and compilation
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Go modules and compilation
+        if: steps.scope.outputs.suite != 'dashboard'
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          lookup-only: ${{ github.event_name == 'push' }}
           path: ${{ env.GO_CACHE_PATH }}
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_IMAGE }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: |
             go-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_IMAGE }}-
       - name: Wait for Qdrant gRPC
+        if: github.event_name != 'push' && steps.scope.outputs.suite != 'dashboard'
         env:
           QDRANT_PORT: ${{ job.services.qdrant.ports['6334'] }}
         run: |
@@ -67,8 +75,10 @@ jobs:
                       raise
                   time.sleep(1)
           PY
-      - name: Gateway · Local modules, routing, storage and transport behavior
+      - name: ${{ github.event_name == 'push' && 'Compile Go checks' || 'Gateway behavior' }}
+        if: steps.scope.outputs.suite != 'dashboard' && (github.event_name != 'push' || steps.go-cache.outputs.cache-hit != 'true')
         env:
+          EVENT: ${{ github.event_name }}
           QDRANT_PORT: ${{ job.services.qdrant.ports['6334'] }}
         run: |
           mkdir -p "$GO_CACHE_PATH/mod" "$GO_CACHE_PATH/build"
@@ -79,15 +89,38 @@ jobs:
             --env "CACHE_UID=$(id -u)" --env "CACHE_GID=$(id -g)" \
             --env CGO_ENABLED=1 --env GOOS=linux --env GOMAXPROCS=2 \
             --env 'GOFLAGS=-p=2 -tags=sqlite_static' --env GOTOOLCHAIN=local \
-            --env QDRANT_HOST=127.0.0.1 --env QDRANT_PORT \
+            --env EVENT --env QDRANT_HOST=127.0.0.1 --env QDRANT_PORT \
             "$GO_IMAGE" \
             sh -eu -c '
               trap "chown -R $CACHE_UID:$CACHE_GID /go-cache" EXIT
               apk add --no-cache gcc musl-dev sqlite-dev binutils binutils-gold git python3
               git config --global --add safe.directory /src
-              python3 -m unittest discover -s ci -p "test_*.py"
-              python3 ci/verify.py all
+              if [ "$EVENT" = push ]; then
+                python3 ci/verify.py prepare-cache
+              else
+                python3 -m unittest discover -s ci -p "test_*.py"
+                python3 ci/verify.py all
+              fi
             '
       - name: Remove the verifier container
-        if: always()
+        if: always() && steps.scope.outputs.suite != 'dashboard'
         run: docker rm --force "$VERIFY_CONTAINER" >/dev/null 2>&1 || true
+      - name: Save dependencies for future pull requests
+        if: github.event_name == 'push' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.GO_CACHE_PATH }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+      - name: Set up Node
+        if: github.event_name != 'push' && steps.scope.outputs.suite != 'gateway'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Dashboard behavior and build
+        if: github.event_name != 'push' && steps.scope.outputs.suite != 'gateway'
+        working-directory: ui
+        run: |
+          npm ci --no-fund --no-audit
+          npm exec -- vitest run --maxWorkers=2
+          NODE_OPTIONS=--max-old-space-size=4096 npm run build-enterprise

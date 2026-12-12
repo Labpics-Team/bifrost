@@ -34,4 +34,4 @@ make build LOCAL=1
 - Публичные URL учитывают `server.base_path` через существующие helpers. UI использует готовые entity/provider/model selectors и i18n-инструменты из `ui/`.
 - Изменение конфигурации согласуется со schema и потребителями; актуальные поля и интерфейсы читай из кода.
 
-Merge в `labpics` запускает проверки форка. Выпуск и включение работающей версии принадлежат [Infra](https://github.com/Labpics-Team/labpics-infra/tree/main/services/bifrost): там закрепляются исходная версия и образ.
+Изменения проходят `Fork verification` в PR и очереди слияния. [Infra](https://github.com/Labpics-Team/labpics-infra/tree/main/services/bifrost) закрепляет исходную версию и образ, выпускает обновление.
