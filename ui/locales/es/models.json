@@ -1,5 +1,50 @@
 {
 	"providers": {
+		"bulk": {
+			"autoName": "Generado automáticamente",
+			"import": "Importar claves",
+			"completed": "Cambios guardados",
+			"failed": "No se pudo completar la operación",
+			"deleteTitle": "¿Eliminar {{count}} clave seleccionada?",
+			"deleteTitle_other": "¿Eliminar {{count}} claves seleccionadas?",
+			"deleteDescription": "Se eliminarán las claves seleccionadas y sus referencias. Esta acción es irreversible.",
+			"selected": "Seleccionadas: {{count}}",
+			"selectionLimit": "Selecciona hasta {{limit}} claves por acción.",
+			"clear": "Limpiar",
+			"actions": "Acciones",
+			"enable": "Habilitar",
+			"disable": "Deshabilitar",
+			"search": "Buscar claves o modelos",
+			"filter": "Estado de claves",
+			"all": "Todos los estados",
+			"disabled": "Deshabilitada",
+			"selectAll": "Seleccionar todas las claves coincidentes",
+			"selectKey": "Seleccionar {{name}}",
+			"keep": "Sin cambios",
+			"replace": "Reemplazar lista",
+			"add": "Añadir entradas",
+			"remove": "Quitar entradas",
+			"removeWildcard": "Selecciona «Todos los modelos» para quitar el comodín o reemplaza la lista.",
+			"mixed": "Valores distintos",
+			"emptyList": "Ninguno",
+			"batchApi": "Acceso a Batch API",
+			"serviceTier": "Nivel de servicio",
+			"format": "Formato",
+			"textHelp": "Una clave API por línea. Usa JSON para credenciales específicas del proveedor.",
+			"csvHelp": "Encabezado CSV: value, name, weight, enabled, models, blacklisted_models, use_for_batch_api, service_tier, config. Solo value es obligatorio; separa modelos con |. config admite JSON.",
+			"jsonHelp": "Una matriz de configuraciones nativas o un objeto con defaults y keys. Cada entrada puede sobrescribir los valores comunes.",
+			"upload": "Elegir archivo",
+			"paste": "Pegar claves",
+			"invalidImport": "Revisa el formato, los duplicados y el peso. Hasta {{limit}} claves (archivo de hasta {{megabytes}} MB).",
+			"defaults": "Valores comunes",
+			"defaultsHelp": "Los ajustes individuales del archivo tienen prioridad.",
+			"preview": "Vista previa: {{count}} clave",
+			"preview_other": "Vista previa: {{count}} claves",
+			"editTitle": "Editar {{count}} clave",
+			"editTitle_other": "Editar {{count}} claves",
+			"importDescription": "Añade varias claves al proveedor en una sola operación.",
+			"editDescription": "Solo se aplicarán los campos modificados."
+		},
 		"title": "Proveedores",
 		"configuredProviders": "Proveedores configurados",
 		"selectProvider": "Selecciona un proveedor",
@@ -143,7 +188,11 @@
 			"sendBackRawResponseHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Tienda Raw Solicitud/Response",
 			"storeRawHelp": "Persiste las cargas de pago de la solicitud y respuesta en los registros de registro.",
-			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Aplicar a",
+			"rawModeHelp": "Elige si los ajustes de solicitud/respuesta sin procesar anteriores se aplican a todas las solicitudes o solo a las que llegaron al proveedor y fallaron.",
+			"rawModeAll": "Todas las solicitudes",
+			"rawModeErrorsOnly": "Solo solicitudes fallidas"
 		},
 		"openaiConfig": "Configuración OpenAI",
 		"network": {
@@ -945,7 +994,8 @@
 				"addRule": "Añade una regla o selecciona Desactivado para no reenviar nada"
 			}
 		},
-		"customBaseUrlRequired": "La URL base es obligatoria"
+		"customBaseUrlRequired": "La URL base es obligatoria",
+		"safeguardsClassifier": "Clasificador del modo automático"
 	},
 	"modelCatalog": {
 		"editInDatasheet": "Editar entrada de la ficha técnica",
@@ -1645,6 +1695,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Salida / token de audio de voz estándar (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Entrada / token de audio de voz personalizada (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Salida / token de audio de voz personalizada (Voice Live)",
+			"output_cost_per_avatar_second": "Salida / segundo de avatar",
+			"output_cost_per_custom_avatar_second": "Salida / segundo de avatar personalizado",
 			"output_cost_per_video_token": "Salida / token de video",
 			"input_cost_per_image_token": "Entrada / token de imagen",
 			"input_cost_per_image": "Entrada / imagen",

@@ -1,8 +1,8 @@
 {
   "upstream": {
     "repository": "https://github.com/maximhq/bifrost.git",
-    "commit": "310ffd6e4a27231083399c5f206b5ef8265f95e4",
-    "version": "2.8.0"
+    "commit": "b87ffc62b8d40d4f3128189f620f639fb0f5d824",
+    "version": "2.9.1"
   },
   "required_tests": {
     "github.com/maximhq/bifrost/framework/logstore": [
@@ -40,7 +40,7 @@
       "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC"
     ],
     "github.com/maximhq/bifrost/plugins/semanticcache": [
-      "TestDirectCacheKeepsNativeMatching",
+      "TestDirectCachePreservesExactMatching",
       "TestCacheReplayPreservesRawResponsePrecision",
       "TestCacheReplayPreservesResponsesRawResponsePrecision",
       "TestCacheRetentionStartupAndPeriodicSweep",
@@ -72,6 +72,9 @@
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestNativeBetaHeaders",
+      "TestProviderKeyBatchManagement",
+      "TestProviderKeyBatchRoutesUseManagementAuthorization",
+      "TestProviderKeyMutationPublishesOnlyCommittedState",
       "TestTracingMiddleware_StreamingRootSpanEndsAfterLLMSpan",
       "TestTracingMiddleware_RootSpanCarriesStableHTTPSemconv",
       "TestStreamingResponseSkipsDoneAfterErrorChunk",
@@ -191,6 +194,7 @@
       "TestWarpSearchDeclaresItsQueryFilterIndexes"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/server": [
+      "TestProviderKeyCatalogRejectsLateDiscovery",
       "TestRoutingModelsHTTPAdmission",
       "TestUnifiedModelCatalogHTTP",
       "TestUnifiedModelCatalogProviderFailure",

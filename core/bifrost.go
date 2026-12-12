@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -160,7 +161,7 @@ type Bifrost struct {
 	waitGroups                 sync.Map                              // wait groups for each provider (thread-safe)
 	oldWorkerCleanups          sync.WaitGroup                        // tracks async cleanup of old workers after provider updates
 	retiredWorkerWaits         sync.Map                              // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
-	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
+	providerLifecycleMu        sync.Mutex                            // serializes provider mutations and shutdown
 	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
 	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
 	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
@@ -1108,7 +1109,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -4308,61 +4309,59 @@ func (bifrost *Bifrost) GetConfiguredProviders() ([]schemas.ModelProvider, error
 // Returns:
 //   - error: Any error that occurred during the removal process
 func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error {
-	bifrost.logger.Info("Removing provider %s", providerKey)
+	return bifrost.RemoveProviderWithCommit(providerKey, nil)
+}
+
+// RemoveProviderWithCommit commits the account removal, retires the runtime
+// atomically, then drains old workers without holding management locks.
+// retired is called after the handoff so the account can release its write lock.
+func (bifrost *Bifrost) RemoveProviderWithCommit(providerKey schemas.ModelProvider, commit func() error, retired ...func()) error {
+	bifrost.providerLifecycleMu.Lock()
+	if bifrost.ctx.Err() != nil {
+		bifrost.providerLifecycleMu.Unlock()
+		return fmt.Errorf("bifrost is shutting down")
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			bifrost.providerLifecycleMu.Unlock()
+			return err
+		}
+	}
 	providerMutex := bifrost.getProviderMutex(providerKey)
 	providerMutex.Lock()
-	defer providerMutex.Unlock()
-
-	// Step 1: Load the ProviderQueue and verify provider exists
-	pqValue, exists := bifrost.requestQueues.Load(providerKey)
+	pqValue, exists := bifrost.requestQueues.LoadAndDelete(providerKey)
 	if !exists {
+		providerMutex.Unlock()
+		bifrost.providerLifecycleMu.Unlock()
+		if commit != nil {
+			return nil
+		}
 		return fmt.Errorf("provider %s not found in request queues", providerKey)
 	}
 	pq := pqValue.(*ProviderQueue)
-
-	// Step 2: Signal closing. Blocks new producers (isClosing() returns true) and
-	// causes idle workers to drain remaining buffered requests with errors then exit.
 	pq.signalClosing()
-	bifrost.logger.Debug("signaled closing for provider %s", providerKey)
-
-	// Step 3: Wait for all workers to finish in-flight requests and exit.
-	waitGroup, exists := bifrost.waitGroups.Load(providerKey)
-	if exists {
-		waitGroup.(*sync.WaitGroup).Wait()
-		bifrost.logger.Debug("all workers for provider %s have stopped", providerKey)
-	}
-
-	// Step 3b: Final drain sweep — see drainQueueWithErrors for full explanation.
-	bifrost.drainQueueWithErrors(pq)
-
-	// Step 3c: Wait for retired worker generations from earlier provider updates.
-	// They are no longer tracked in bifrost.waitGroups after a new generation is
-	// published, but removing the provider must still wait for their in-flight work.
-	if retiredWaitValue, exists := bifrost.retiredWorkerWaits.Load(providerKey); exists {
-		retiredWaitValue.(*sync.WaitGroup).Wait()
-		bifrost.retiredWorkerWaits.Delete(providerKey)
-		bifrost.logger.Debug("all retired workers for provider %s have stopped", providerKey)
-	}
-
-	// Step 4: Remove the provider from the request queues.
-	bifrost.requestQueues.Delete(providerKey)
-
-	// Step 5: Remove the provider from the wait groups.
-	bifrost.waitGroups.Delete(providerKey)
-
-	// Step 6: Remove the provider from the providers slice.
-	if err := bifrost.removeProviderFromSlice(providerKey); err != nil {
-		bifrost.logger.Error(
-			"provider %s was removed from queues but could not be removed from the providers slice — "+
-				"bifrost.providers is now inconsistent. "+
-				"To recover: retry RemoveProvider(%s), or restart Bifrost if that fails.",
-			providerKey, providerKey,
-		)
-		return err
-	}
-
-	bifrost.logger.Info("successfully removed provider %s", providerKey)
+	waitGroup, hasWorkers := bifrost.waitGroups.LoadAndDelete(providerKey)
+	retiredWait, hasRetired := bifrost.retiredWorkerWaits.LoadAndDelete(providerKey)
+	bifrost.removeProviderFromSlice(providerKey)
 	schemas.UnregisterKnownProvider(providerKey)
+	// Shutdown sees this retired generation even though live maps no longer do.
+	bifrost.oldWorkerCleanups.Add(1)
+	providerMutex.Unlock()
+	bifrost.providerLifecycleMu.Unlock()
+	defer bifrost.oldWorkerCleanups.Done()
+	for _, release := range retired {
+		if release != nil {
+			release()
+		}
+	}
+	if hasWorkers {
+		waitGroup.(*sync.WaitGroup).Wait()
+	}
+	bifrost.drainQueueWithErrors(pq)
+	if hasRetired {
+		retiredWait.(*sync.WaitGroup).Wait()
+	}
+	bifrost.logger.Info("successfully removed provider %s", providerKey)
 	return nil
 }
 
@@ -4388,41 +4387,33 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 // waited on. This avoids high-load updates blocking new requests behind the
 // provider read lock while slow in-flight old-worker requests finish.
 func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error {
-	bifrost.providerLifecycleMu.RLock()
-	defer bifrost.providerLifecycleMu.RUnlock()
+	return bifrost.UpdateProviderWithCommit(providerKey, nil, nil, nil)
+}
+
+// UpdateProviderWithCommit prepares the replacement before committing the
+// account change. A nil config reads the existing provider settings. If
+// preparation or commit fails, the current provider and
+// its queue stay active. Publish installs the committed account snapshot before
+// the new workers start. The callbacks must not reenter the provider lifecycle.
+func (bifrost *Bifrost) UpdateProviderWithCommit(providerKey schemas.ModelProvider, providerConfig *schemas.ProviderConfig, commit func() error, publish func()) error {
+	bifrost.providerLifecycleMu.Lock()
+	defer bifrost.providerLifecycleMu.Unlock()
 	if bifrost.ctx.Err() != nil {
 		return fmt.Errorf("bifrost is shutting down")
 	}
 
 	bifrost.logger.Info(fmt.Sprintf("Updating provider configuration for provider %s", providerKey))
-	// Get the updated configuration from the account
-	providerConfig, err := bifrost.account.GetConfigForProvider(providerKey)
-	if err != nil {
-		return fmt.Errorf("failed to get updated config for provider %s: %v", providerKey, err)
+
+	if providerConfig == nil {
+		var err error
+		providerConfig, err = bifrost.account.GetConfigForProvider(providerKey)
+		if err != nil {
+			return fmt.Errorf("failed to get updated config for provider %s: %v", providerKey, err)
+		}
 	}
 	if providerConfig == nil {
 		return fmt.Errorf("config is nil for provider %s", providerKey)
 	}
-	// Lock the provider while publishing the new runtime state. The slow cleanup
-	// of old workers happens after unlock so new requests can route to newPq.
-	providerMutex := bifrost.getProviderMutex(providerKey)
-	providerMutex.Lock()
-	defer providerMutex.Unlock()
-
-	// Check if provider currently exists
-	oldPqValue, exists := bifrost.requestQueues.Load(providerKey)
-	if !exists {
-		bifrost.logger.Debug("provider %s not currently active, initializing with new configuration", providerKey)
-		// If provider doesn't exist, just prepare it with new configuration
-		return bifrost.prepareProvider(providerKey, providerConfig)
-	}
-
-	oldPq := oldPqValue.(*ProviderQueue)
-	var oldWaitGroup *sync.WaitGroup
-	if waitGroupValue, exists := bifrost.waitGroups.Load(providerKey); exists {
-		oldWaitGroup = waitGroupValue.(*sync.WaitGroup)
-	}
-
 	bifrost.logger.Debug("gracefully replacing existing workers for provider %s", providerKey)
 
 	// Step 1: Create provider instance before touching live routing state. If
@@ -4439,20 +4430,28 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		signalOnce: sync.Once{},
 	}
 	newWaitGroup := &sync.WaitGroup{}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+
+	// SQL and vault I/O above must not block request producers. After commit
+	// the queue may have been initialized lazily, so check under its lock.
+	providerMutex := bifrost.getProviderMutex(providerKey)
+	providerMutex.Lock()
+	defer providerMutex.Unlock()
+	oldPqValue, exists := bifrost.requestQueues.Load(providerKey)
+	var oldWaitGroup *sync.WaitGroup
+	if waitGroupValue, ok := bifrost.waitGroups.Load(providerKey); ok {
+		oldWaitGroup = waitGroupValue.(*sync.WaitGroup)
+	}
 
 	// Step 3: Atomically replace the provider in the providers slice before new
 	// workers start so all fresh worker executions use the updated provider.
 	bifrost.logger.Debug("atomically replacing provider instance in providers slice for %s", providerKey)
 
-	replacementAttempts := 0
-	maxReplacementAttempts := 100 // Prevent infinite loops in high-contention scenarios
-
 	for {
-		replacementAttempts++
-		if replacementAttempts > maxReplacementAttempts {
-			return fmt.Errorf("failed to replace provider %s in providers slice after %d attempts; old provider is still active", providerKey, maxReplacementAttempts)
-		}
-
 		oldPtr := bifrost.providers.Load()
 		var oldSlice []schemas.Provider
 		if oldPtr != nil {
@@ -4488,6 +4487,12 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	// still preventing new producers from seeing partial state until unlock.
 	bifrost.requestQueues.Store(providerKey, newPq)
 	bifrost.waitGroups.Store(providerKey, newWaitGroup)
+	if publish != nil {
+		publish()
+	}
+	if !exists {
+		schemas.RegisterKnownProvider(providerKey)
+	}
 	bifrost.logger.Debug("stored new queue for provider %s, new producers will use it", providerKey)
 
 	bifrost.logger.Debug("starting %d new workers for provider %s with buffer size %d",
@@ -4499,6 +4504,10 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		newWaitGroup.Add(1)
 		go bifrost.requestWorker(provider, providerConfig, newPq, newWaitGroup, providerRevision)
 	}
+	if !exists {
+		return nil
+	}
+	oldPq := oldPqValue.(*ProviderQueue)
 
 	// Step 5: Transfer buffered requests from the old queue to the new queue BEFORE
 	// signalling workers to stop. Old workers are still running and may consume some
@@ -4636,13 +4645,11 @@ func (bifrost *Bifrost) getRetiredWorkerWaitGroup(providerKey schemas.ModelProvi
 // write mutex so no concurrent goroutine can re-add this key — contention is
 // only from other providers' CAS operations, so the loop converges in at most
 // a few iterations under any concurrency level.
-// Returns an error if the limit is hit (state will be inconsistent).
-func (bifrost *Bifrost) removeProviderFromSlice(providerKey schemas.ModelProvider) error {
-	const maxAttempts = 100
-	for range maxAttempts {
+func (bifrost *Bifrost) removeProviderFromSlice(providerKey schemas.ModelProvider) {
+	for {
 		oldPtr := bifrost.providers.Load()
 		if oldPtr == nil {
-			return nil
+			return
 		}
 		oldSlice := *oldPtr
 		newSlice := make([]schemas.Provider, 0, len(oldSlice))
@@ -4652,10 +4659,9 @@ func (bifrost *Bifrost) removeProviderFromSlice(providerKey schemas.ModelProvide
 			}
 		}
 		if bifrost.providers.CompareAndSwap(oldPtr, &newSlice) {
-			return nil
+			return
 		}
 	}
-	return fmt.Errorf("failed to remove provider %s from providers slice after %d attempts", providerKey, maxAttempts)
 }
 
 // MCP PUBLIC API
@@ -5269,7 +5275,9 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		}
 
 		// Automatically set the custom provider key to the provider name
-		config.CustomProviderConfig.CustomProviderKey = string(providerKey)
+		custom := *config.CustomProviderConfig
+		custom.CustomProviderKey = string(providerKey)
+		config.CustomProviderConfig = &custom
 
 		targetProviderKey = config.CustomProviderConfig.BaseProviderType
 	}
@@ -5366,6 +5374,11 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 // It initializes the request queue and starts worker goroutines for processing requests.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
+	provider, err := bifrost.createBaseProvider(providerKey, config)
+	if err != nil {
+		return fmt.Errorf("failed to create provider for the given key: %v", err)
+	}
+
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
 		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
@@ -5377,11 +5390,6 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	// Start specified number of workers
 	bifrost.waitGroups.Store(providerKey, &sync.WaitGroup{})
-
-	provider, err := bifrost.createBaseProvider(providerKey, config)
-	if err != nil {
-		return fmt.Errorf("failed to create provider for the given key: %v", err)
-	}
 
 	waitGroupValue, _ := bifrost.waitGroups.Load(providerKey)
 	currentWaitGroup := waitGroupValue.(*sync.WaitGroup)
@@ -5527,6 +5535,13 @@ func (bifrost *Bifrost) ComputeRawStorageForProvider(ctx *schemas.BifrostContext
 		}
 	}
 	return effectiveStore
+}
+
+// RawErrorsOnlyForProvider reports whether the provider's raw_request_response_mode is
+// errors_only, for callers that bypass the normal inference path (realtime sessions).
+func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvider) bool {
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	return err == nil && config != nil && config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
 }
 
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
@@ -5840,17 +5855,9 @@ func (bifrost *Bifrost) getProviderByKey(providerKey schemas.ModelProvider) sche
 			return provider
 		}
 	}
-	// Could happen when provider is not initialized yet, check if provider config exists in account and if so, initialize it
-	config, err := bifrost.account.GetConfigForProvider(providerKey)
-	if err != nil || config == nil {
-		if slices.Contains(dynamicallyConfigurableProviders, providerKey) {
-			bifrost.logger.Info(fmt.Sprintf("initializing provider %s with default config", providerKey))
-			// If no config found, use default config
-			config = &schemas.ProviderConfig{
-				NetworkConfig:            schemas.DefaultNetworkConfig,
-				ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
-			}
-		} else {
+	// Keep unconfigured lookups from allocating a retained provider mutex.
+	if !slices.Contains(dynamicallyConfigurableProviders, providerKey) {
+		if config, err := bifrost.account.GetConfigForProvider(providerKey); err != nil || config == nil {
 			return nil
 		}
 	}
@@ -5865,6 +5872,20 @@ func (bifrost *Bifrost) getProviderByKey(providerKey schemas.ModelProvider) sche
 			if p.GetProviderKey() == providerKey {
 				return p
 			}
+		}
+	}
+	// Could happen when provider is not initialized yet, check if provider config exists in account and if so, initialize it
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	if err != nil || config == nil {
+		if slices.Contains(dynamicallyConfigurableProviders, providerKey) {
+			bifrost.logger.Info(fmt.Sprintf("initializing provider %s with default config", providerKey))
+			// If no config found, use default config
+			config = &schemas.ProviderConfig{
+				NetworkConfig:            schemas.DefaultNetworkConfig,
+				ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+			}
+		} else {
+			return nil
 		}
 	}
 	// Preparing provider
@@ -6643,7 +6664,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -8391,6 +8412,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	//   send_back_raw_request  — include raw request bytes in the client response.
 	//   send_back_raw_response — include raw response bytes in the client response.
 	//   store_raw_request_response — persist raw bytes in log records (logging plugin only).
+	//   raw_request_response_mode — "errors_only" limits all three to failed provider attempts,
+	//     except a side a per-request override asks for.
 	//
 	// Capture is enabled per-side whenever send-back OR store is requested for that side.
 	// Strip flags tell the response path to remove that side's bytes before the payload
@@ -8437,6 +8460,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	// Step 3: write all internal signals explicitly (never touch the user override keys).
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, captureReq)
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, captureResp)
+	// errors_only: the success helpers skip a captured side unless the request asked for it.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, dropReq)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, dropResp)
 	// Tells the logging plugin whether to persist raw bytes in log records.
@@ -9427,6 +9452,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {

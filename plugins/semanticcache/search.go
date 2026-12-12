@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -30,10 +30,9 @@ func (e *cacheStoreError) Unwrap() error { return e.err }
 
 // performDirectSearch does an O(1) point fetch on the deterministic directCacheID
 // derived from (provider, model, cacheKey, request_hash, params_hash). Caller
-// supplies the prebuilt metadata + paramsHash so we don't recompute them when
-// semantic search runs as well.
-func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, metadata map[string]interface{}, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
-	requestHash, err := plugin.generateRequestHash(req, metadata)
+// supplies the prebuilt paramsHash shared by the semantic path.
+func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
+	requestHash, err := plugin.generateRequestHash(state, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate request hash: %w", err)
 	}
@@ -216,18 +215,14 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	return nil, 0, fmt.Errorf("embedding data is not in expected format")
 }
 
-// generateRequestHash creates an xxhash of the (normalized input, params).
-// Fallbacks are excluded since they only affect error handling.
-func (plugin *Plugin) generateRequestHash(req *schemas.BifrostRequest, params map[string]interface{}) (string, error) {
-	hashInput := map[string]interface{}{
-		"input":  plugin.getNormalizedInputForCaching(req),
-		"params": params,
-	}
-	jsonData, err := schemas.MarshalDeeplySorted(hashInput)
+// generateRequestHash hashes the exact native input. Parameters are already
+// hashed once in paramsHash; the direct ID includes both digests.
+func (plugin *Plugin) generateRequestHash(state *cacheState, req *schemas.BifrostRequest) (string, error) {
+	data, err := json.Marshal(plugin.getInputForCaching(state, req))
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request for hashing: %w", err)
+		return "", fmt.Errorf("failed to marshal request input: %w", err)
 	}
-	return fmt.Sprintf("%x", xxhash.Sum64(jsonData)), nil
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 // generateDirectCacheID returns a deterministic UUIDv5 derived from the cache

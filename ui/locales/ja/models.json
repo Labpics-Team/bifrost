@@ -1,5 +1,50 @@
 {
 	"providers": {
+		"bulk": {
+			"autoName": "自動生成",
+			"import": "キーをインポート",
+			"completed": "変更を保存しました",
+			"failed": "キーの操作に失敗しました",
+			"deleteTitle": "選択した{{count}}件のキーを削除しますか？",
+			"deleteTitle_other": "選択した{{count}}件のキーを削除しますか？",
+			"deleteDescription": "選択したキーと参照が削除されます。この操作は元に戻せません。",
+			"selected": "選択済み：{{count}}件",
+			"selectionLimit": "1 回の操作で選択できるキーは {{limit}} 件までです。",
+			"clear": "クリア",
+			"actions": "操作",
+			"enable": "有効化",
+			"disable": "無効化",
+			"search": "キーまたはモデルを検索",
+			"filter": "キーの状態",
+			"all": "すべての状態",
+			"disabled": "無効",
+			"selectAll": "一致するキーをすべて選択",
+			"selectKey": "{{name}}を選択",
+			"keep": "変更しない",
+			"replace": "リストを置換",
+			"add": "項目を追加",
+			"remove": "項目を削除",
+			"removeWildcard": "ワイルドカードを削除するには「すべてのモデル」を選択するか、リストを置き換えてください。",
+			"mixed": "複数の値",
+			"emptyList": "なし",
+			"batchApi": "Batch API アクセス",
+			"serviceTier": "サービス階層",
+			"format": "形式",
+			"textHelp": "1行に1つのAPIキーを入力します。プロバイダー固有の認証情報にはJSONを使用してください。",
+			"csvHelp": "CSVヘッダー：value, name, weight, enabled, models, blacklisted_models, use_for_batch_api, service_tier, config。valueのみ必須。モデルは | で区切り、configにはJSONを指定します。",
+			"jsonHelp": "ネイティブのキー設定の配列、またはdefaultsとkeysを含むオブジェクト。各項目で共通の初期値を上書きできます。",
+			"upload": "ファイルを選択",
+			"paste": "キーを貼り付け",
+			"invalidImport": "形式、重複、重みを確認してください。最大{{limit}}件、ファイルは{{megabytes}} MBまで。",
+			"defaults": "共通の初期値",
+			"defaultsHelp": "ファイル内の個別設定が優先されます。",
+			"preview": "プレビュー：{{count}}件",
+			"preview_other": "プレビュー：{{count}}件",
+			"editTitle": "{{count}}件のキーを編集",
+			"editTitle_other": "{{count}}件のキーを編集",
+			"importDescription": "複数のキーを一度にプロバイダーに追加します。",
+			"editDescription": "変更したフィールドだけが適用されます。"
+		},
 		"title": "プロバイダー",
 		"configuredProviders": "構成済みプロバイダー",
 		"selectProvider": "プロバイダーを選択",
@@ -143,7 +188,11 @@
 			"sendBackRawResponseHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "生のリクエスト/レスポンスを保存",
 			"storeRawHelp": "ログ記録に生のリクエストおよびレスポンスのペイロードを保持する。",
-			"storeRawHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "適用対象",
+			"rawModeHelp": "上記の生のリクエスト/レスポンス設定を、すべてのリクエストに適用するか、プロバイダーに到達して失敗したリクエストのみに適用するかを選択します。",
+			"rawModeAll": "すべてのリクエスト",
+			"rawModeErrorsOnly": "失敗したリクエストのみ"
 		},
 		"openaiConfig": "OpenAI 設定",
 		"network": {
@@ -945,7 +994,8 @@
 				"addRule": "ルールを追加するか、何も転送しない場合は「オフ」を選択してください"
 			}
 		},
-		"customBaseUrlRequired": "ベース URL は必須です"
+		"customBaseUrlRequired": "ベース URL は必須です",
+		"safeguardsClassifier": "自動モードの分類器"
 	},
 	"modelCatalog": {
 		"editInDatasheet": "データシートエントリを編集",
@@ -1645,6 +1695,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "出力 / 標準音声オーディオトークン（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "入力 / カスタム音声オーディオトークン（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "出力 / カスタム音声オーディオトークン（Voice Live）",
+			"output_cost_per_avatar_second": "出力 / アバター秒",
+			"output_cost_per_custom_avatar_second": "出力 / カスタムアバター秒",
 			"output_cost_per_video_token": "出力 / 動画トークン",
 			"input_cost_per_image_token": "入力 / 画像トークン",
 			"input_cost_per_image": "入力 / 画像",

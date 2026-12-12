@@ -301,8 +301,13 @@ provider-keys:
     summary: Create a key for a provider
     description: |
       Creates a new API key for the specified provider. The key `id` is auto-generated
-      if omitted. `enabled` defaults to `true` if omitted. `value` is required and must
-      not be empty. Keys cannot be created on keyless providers.
+      if omitted. An omitted or blank name is generated automatically. `enabled` defaults
+      to `true` if omitted. Provider-specific authentication requirements apply.
+      An omitted `models` list allows no models. Send `models: ["*"]` to allow every model.
+      Send an object with a `keys` array of 1 to 1000 key configurations to import them
+      in one transaction. Any invalid row, conflicting ID or name, or duplicate configuration
+      rejects the entire import. Bulk imports return the provider's full redacted key list.
+      Keys cannot be created on keyless providers.
       Setting any field that chooses the host Bifrost sends this key's credentials to
       requires a genuinely authenticated admin session - it is refused with 403 if dashboard
       authentication is disabled or unconfigured, even though other management endpoints
@@ -330,23 +335,43 @@ provider-keys:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/providers.yaml#/Key'
+            allOf:
+              - $ref: '../../schemas/management/providers.yaml#/Key'
+              - type: object
+                properties:
+                  keys:
+                    type: array
+                    minItems: 1
+                    maxItems: 1000
+                    items:
+                      $ref: '../../schemas/management/providers.yaml#/Key'
+            if:
+              required: [keys]
+            then:
+              additionalProperties: false
+              properties:
+                keys: {}
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
     responses:
       '200':
-        description: Key created successfully
+        description: Key created or batch imported successfully (redacted)
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/providers.yaml#/Key'
+              oneOf:
+                - allOf:
+                    - $ref: '../../schemas/management/providers.yaml#/Key'
+                    - required: [id, name]
+                - $ref: '../../schemas/management/providers.yaml#/ListProviderKeysResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '403':
-        description: >-
-          A key endpoint field was set, changed, or removed and dashboard authentication is
-          disabled or unconfigured (the request was not genuinely authenticated)
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+        description: Permission denied, or a key endpoint field was set without genuine authentication
       '404':
         description: Provider not found
         content:
@@ -354,13 +379,150 @@ provider-keys:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '409':
-        description: Key ID already exists
+        description: A key ID or name already exists, a bulk configuration is a duplicate, or the provider changed concurrently
         content:
           application/json:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+        description: Failed to prepare or commit the key write
+
+  put:
+    operationId: updateProviderKeys
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `ModelProvider:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Update selected provider keys
+    description: |
+      Applies the patch to all selected keys in one transaction. The `patch` object is
+      required and `{}` leaves all fields as they are. Existing credentials and omitted fields
+      are preserved. Send `service_tier: null` to clear the key's tier. A missing key or a
+      concurrent change to any selected key rejects the entire update.
+      A `*` entry must stand alone. Adding `*` replaces a list with the wildcard. Removing a
+      specific entry from a wildcard list returns 400. Use the blacklist to exclude a specific
+      model from a wildcard allowlist, or replace the allowlist with explicit entries. Removing
+      `*` leaves an empty list. An empty allowlist allows no models, and an empty blacklist
+      blocks none.
+    tags: [Providers]
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: {type: string}
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [key_ids, patch]
+            additionalProperties: false
+            properties:
+              key_ids:
+                $ref: '../../schemas/management/providers.yaml#/ProviderKeyIDSelection'
+              patch:
+                type: object
+                additionalProperties: false
+                properties:
+                  enabled: {type: boolean}
+                  weight: {type: number, minimum: 0}
+                  use_for_batch_api: {type: boolean}
+                  service_tier: {type: [string, 'null']}
+                  models:
+                    $ref: '../../schemas/management/providers.yaml#/ProviderKeyModelListEdit'
+                  blacklisted_models:
+                    $ref: '../../schemas/management/providers.yaml#/ProviderKeyModelListEdit'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Full redacted provider key list from the committed update
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/providers.yaml#/ListProviderKeysResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+        description: Provider or selected key not found
+      '409':
+        description: Key selection or configuration changed
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        description: Failed to prepare or commit the key update
+
+  delete:
+    operationId: deleteProviderKeys
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `ModelProvider:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Delete selected provider keys
+    description: |
+      Deletes all selected keys in one transaction. A missing key or a concurrent change to
+      any selected key rejects the entire deletion.
+    tags: [Providers]
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: {type: string}
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/providers.yaml#/ProviderKeySelection'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Full redacted provider key list remaining after the committed deletion. If no keys remain, `keys` is an empty array.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/providers.yaml#/ListProviderKeysResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+        description: Provider or selected key not found
+      '409':
+        description: Key selection or configuration changed
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        description: Failed to prepare or commit the key deletion
 
 provider-key-by-id:
   get:
@@ -553,9 +715,9 @@ provider-refresh-models:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Refresh models for a provider
     description: |
-      Re-runs model discovery (list models) across every enabled key of the provider, without
-      waiting for the periodic sync. Returns the provider's keys with the discovery status
-      this refresh produced.
+      Re-runs model discovery for enabled keys without waiting for periodic sync. Omit the body
+      to refresh the whole provider or send `key_ids` to refresh a selection. Duplicate or missing
+      IDs reject the selection. Returns the full redacted provider key list with discovery statuses.
     tags:
       - Providers
     parameters:
@@ -565,6 +727,12 @@ provider-refresh-models:
         description: Provider name
         schema:
           type: string
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/providers.yaml#/ProviderKeySelection'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -577,8 +745,12 @@ provider-refresh-models:
               $ref: '../../schemas/management/providers.yaml#/ListProviderKeysResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
       '404':
-        description: Provider not found
+        description: Provider or selected key not found
         content:
           application/json:
             schema:

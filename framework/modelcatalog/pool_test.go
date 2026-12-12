@@ -630,7 +630,7 @@ func TestUpsertLiveFromResponseIfCurrent_DropsStaleFetch(t *testing.T) {
 	mc := NewTestCatalog(nil)
 	mc.UpsertLive(schemas.OpenAI, "k1", false, []string{"gpt-4o"})
 
-	gen := mc.LiveGeneration(schemas.OpenAI)
+	gen := mc.LiveGeneration(schemas.OpenAI, "k1")
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "openai/gpt-4o"}}}
 
 	mc.InvalidateLive(schemas.OpenAI, "k1")
@@ -648,7 +648,7 @@ func TestUpsertLiveFromResponseIfCurrent_DropsStaleFetch(t *testing.T) {
 // commit lands the same models UpsertLiveFromResponse would.
 func TestUpsertLiveFromResponseIfCurrent_CommitsWhenUnchanged(t *testing.T) {
 	mc := NewTestCatalog(nil)
-	gen := mc.LiveGeneration(schemas.OpenAI)
+	gen := mc.LiveGeneration(schemas.OpenAI, "k1")
 	resp := &schemas.BifrostListModelsResponse{
 		Data: []schemas.Model{{ID: "openai/gpt-4o"}, {ID: "openai/o1"}},
 	}
@@ -671,7 +671,7 @@ func TestUpsertLiveFromResponseIfCurrent_NilRespIsNoop(t *testing.T) {
 	mc := NewTestCatalog(nil)
 	mc.UpsertLive(schemas.OpenAI, "k1", false, []string{"gpt-4o"})
 
-	if mc.UpsertLiveFromResponseIfCurrent(schemas.OpenAI, "k1", false, nil, mc.LiveGeneration(schemas.OpenAI)) {
+	if mc.UpsertLiveFromResponseIfCurrent(schemas.OpenAI, "k1", false, nil, mc.LiveGeneration(schemas.OpenAI, "k1")) {
 		t.Error("nil resp reported as a committed write")
 	}
 	if got := mc.GetModelsForProvider(schemas.OpenAI); !slices.Equal(got, []string{"gpt-4o"}) {
@@ -689,7 +689,7 @@ func TestGetModelCreatedTimes(t *testing.T) {
 		{ID: "openai/model-b"},
 		{ID: "anthropic/other-provider", Created: new(int64(900))},
 	}})
-	gen := mc.LiveGeneration(schemas.OpenAI)
+	gen := mc.LiveGeneration(schemas.OpenAI, "k2")
 	if !mc.UpsertLiveFromResponseIfCurrent(schemas.OpenAI, "k2", false, &schemas.BifrostListModelsResponse{Data: []schemas.Model{
 		{ID: "model-a", Created: new(int64(200))},
 		{ID: "model-c", Created: new(int64(0))},
@@ -715,5 +715,17 @@ func TestGetModelCreatedTimes(t *testing.T) {
 	}
 	if got := mc.GetModelCreatedTimes(schemas.OpenAI, false); !maps.Equal(got, map[string]int64{"model-a": 100}) {
 		t.Fatalf("unfiltered times must not leak into filtered reads: %v", got)
+	}
+}
+
+func TestProviderCatalogHonorsEachKeysRegexBlacklist(t *testing.T) {
+	mc := NewTestCatalog(nil)
+	provider := schemas.ModelProvider("regex-fixture")
+	mc.SetKeyConfigForProvider(provider, []schemas.Key{
+		{ID: "a", Models: schemas.WhiteList{"regex:^gpt.*"}, BlacklistedModels: schemas.BlackList{"regex:^gpt.*"}},
+		{ID: "b", Models: schemas.WhiteList{"regex:^gpt.*"}, BlacklistedModels: schemas.BlackList{"regex:^GPT.*"}},
+	})
+	if slices.Contains(mc.GetProvidersForModel("gpt-test"), provider) {
+		t.Fatal("catalog advertised a provider whose every key blocks the model")
 	}
 }

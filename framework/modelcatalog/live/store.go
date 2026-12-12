@@ -41,17 +41,12 @@ type Entry struct {
 type Store struct {
 	mu      sync.RWMutex
 	entries map[Key]Entry
-	// gen counts invalidations per provider so a fetch that was already in
-	// flight when its key was deleted or disabled, or its provider removed,
-	// cannot re-add the entry the invalidation just dropped. Fetchers capture
-	// Generation before issuing the upstream call and commit through
-	// UpsertIfCurrent, which compares under the same lock the bump takes.
-	//
-	// Never pruned. Dropping a provider's counter on delete would reset it to
-	// 0, and a fetch still holding a pre-delete generation of 0 would then
-	// look current again after the provider was re-added.
-	gen    map[schemas.ModelProvider]uint64
-	logger schemas.Logger
+	// Provider invalidation supersedes every key generation. Per-key
+	// invalidation leaves unrelated discoveries in flight valid.
+	gen      map[schemas.ModelProvider]uint64
+	keyGen   map[Key]uint64
+	sequence uint64
+	logger   schemas.Logger
 
 	// writeGen counts entry mutations across all providers; the composer's
 	// model→provider memo stamps it to detect staleness. Distinct from gen,
@@ -66,6 +61,7 @@ func New(logger schemas.Logger) *Store {
 	return &Store{
 		entries: make(map[Key]Entry),
 		gen:     make(map[schemas.ModelProvider]uint64),
+		keyGen:  make(map[Key]uint64),
 		logger:  logger,
 	}
 }
@@ -90,12 +86,15 @@ func (s *Store) WriteGen() uint64 {
 	return s.writeGen.Load()
 }
 
-// Generation returns the provider's current invalidation counter. Read it
-// before starting a fetch and hand it back to UpsertIfCurrent.
-func (s *Store) Generation(provider schemas.ModelProvider) uint64 {
+// Generation identifies the provider settings and key used by one discovery.
+func (s *Store) Generation(provider schemas.ModelProvider, keyID string) uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.gen[provider]
+	return s.generationLocked(provider, keyID)
+}
+
+func (s *Store) generationLocked(provider schemas.ModelProvider, keyID string) uint64 {
+	return max(s.gen[provider], s.keyGen[Key{Provider: provider, KeyID: keyID}])
 }
 
 // UpsertIfCurrent stores a fetch only if nothing invalidated the provider
@@ -114,7 +113,7 @@ func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, un
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gen[provider] != gen {
+	if s.generationLocked(provider, keyID) != gen {
 		return false
 	}
 	s.entries[k] = Entry{Models: cp, Created: created}
@@ -129,7 +128,13 @@ func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, un
 // write a pending fetch is about to make is exactly the case where there is
 // nothing cached yet, and that is the write this has to stop.
 func (s *Store) bumpLocked(provider schemas.ModelProvider) {
-	s.gen[provider]++
+	s.sequence++
+	s.gen[provider] = s.sequence
+	for key := range s.keyGen {
+		if key.Provider == provider {
+			delete(s.keyGen, key)
+		}
+	}
 	s.writeGen.Add(1)
 }
 
@@ -140,7 +145,9 @@ func (s *Store) Invalidate(provider schemas.ModelProvider, keyID string) {
 	s.mu.Lock()
 	delete(s.entries, Key{Provider: provider, KeyID: keyID, Unfiltered: false})
 	delete(s.entries, Key{Provider: provider, KeyID: keyID, Unfiltered: true})
-	s.bumpLocked(provider)
+	s.sequence++
+	s.keyGen[Key{Provider: provider, KeyID: keyID}] = s.sequence
+	s.writeGen.Add(1)
 	s.mu.Unlock()
 }
 

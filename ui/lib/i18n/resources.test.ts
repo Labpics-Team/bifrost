@@ -53,9 +53,9 @@ describe("enterprise catalogs", () => {
 });
 
 describe("loadCatalog", () => {
-	it("loads every non-English OSS catalog from disk", async () => {
+	it.each(otherLocales)("loads every %s OSS catalog from disk", async (lang) => {
 		const { loadCatalog } = await import("./resources");
-		for (const lang of otherLocales) for (const ns of OSS_NAMESPACES) expect(await loadCatalog(lang, ns)).toEqual(readCatalog(lang, ns));
+		for (const ns of OSS_NAMESPACES) expect(await loadCatalog(lang, ns)).toEqual(readCatalog(lang, ns));
 	});
 
 	it("rejects a language or namespace that has no catalog", async () => {

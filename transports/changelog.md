@@ -1,31 +1,24 @@
 ## ✨ Features
 
-- **Responses API Models on Vertex** - OpenAI models served by Vertex's openai publisher (GPT-6 and later) now work on the Responses API: create, stream, retrieve, delete and compact. Hosted tools Vertex does not run are reported instead of silently dropped
-- **Governance List Sorting** - Virtual key, team and customer lists sort by budget used, budget spent, budget limit, rate limit usage and token or request limits. Team and customer lists also sort by name and counts. The tables have matching sort headers and menus
-- **Model Rankings by Model** - Model rankings and the model histogram can group by model across providers with `model_group_by=model`, with a toggle on the Model Rankings tab
-- **Virtual Key Value Redaction** - New `redact_values` query param on virtual key list and get masks each key's value to its first and last 4 characters
-- **Warp Virtual Key** - Warp can hold a virtual key of its own (`virtual_key_id`) for callers with no user identity, such as the local admin when inference auth is enforced. The key's providers, models, budgets and rate limits apply to those calls
-- **MCP OAuth Client Identity** - The client name, client URL and logo URL Bifrost presents to upstream MCP authorization servers are now editable, in its Client ID Metadata Document and in dynamic client registration
+- **Code Mode Server Catalogue** - With code mode on, the model is told which code mode servers it can reach and how to call them. listToolFiles lists each server with its description, or its tool count and first tool names. Calling a code mode server as a direct tool returns guidance instead of ending the request. MCP clients get a new optional one-line `description` (up to 200 characters) in the UI, API and config.json.
+- **Relays Follow the Global Header Filter** - The relay gateway now applies `client.header_filter_config` to caller headers. Allowlists and denylists work as on inference routes. Request-describing headers (content-type, accept, user-agent, range and similar) always pass, and credentials and `x-bf-*` headers are always dropped. With no filter set, relays forward headers as before.
 
 ## 🐞 Fixed
 
-- **Preserved Thinking Binding Errors** - A thinking block refused as "bound to a different conversation" is now retried once with `thinking.block_binding: drop_block` on Anthropic and Bedrock, so the turn answers instead of failing on every request
-- **Upstream Keep-Alive Reuse on SSE Streams** - Anthropic and OpenAI streaming connections return to the keep-alive pool after the stream ends instead of being closed (thanks [@gordon-to](https://github.com/gordon-to)!)
-- **MCP Param Headers** - `x-mcp-header` params are mirrored into `Mcp-Param-*` headers on MCP 2026-07-28 tool calls, including ephemeral connections and discovery-cached tools (thanks [@aloneangel45](https://github.com/aloneangel45)!)
-- **MCP Client Credentials Audience** - `client_credentials` token requests can send an `audience`, which Auth0 requires
-- **Gemini Interrupted Responses** - Trailing unsigned or orphaned reasoning items are trimmed and pending function responses are flushed when resuming an interrupted Gemini or Vertex Gemini response
-- **Gemini Streamed Tool Arguments** - Function call arguments on Gemini Responses streams go out in one delta, and item ids stay short
-- **Gemini Deferred Tools** - Deferred tools are withheld on Gemini generateContent until a client tool search loads them
-- **Vertex Gemini Recursive Tool Schemas** - Recursive tool schemas are bounded before they reach Vertex Gemini
-- **Anthropic Responses Item IDs** - Item ids are bounded to 64 characters so Anthropic history replays on OpenAI
-- **Saved Agent Cards** - Refetching a saved agent's card uses its stored credentials instead of the masked placeholders
-- **Custom User Agent Mappings** - Mappings reload on every node after a change, and their logos show for dashboard viewers who cannot read the mappings
-- **Root Span Error Type on SDK Routes** - Requests refused on SDK routes now record the error type on the root span
-- **Governance Refusal Error Type** - The credential-required refusal declares `policy_access_denied` instead of reading as a provider key rejection
-- **Complexity Routing Side Requests** - Claude Code side requests (titles, compaction, suggestions) are classified without changing the agent's complexity tier state
-- **Table Cell Tooltips** - Tooltips on governance table cells let clicks through to the row
+- **Vertex Passthrough Usage** - Passthrough calls to Vertex meta and openai publisher Responses paths (Muse, GPT-6) logged zero tokens and zero cost. They now record tokens, cache reads and writes, reasoning tokens and cost.
+- **Thinking Block Binding** - `reasoning.block_binding` is now honored on `/v1/responses`, `/v1/chat/completions`, the Go SDK and Bedrock Converse. Bifrost no longer retries with drop_block when the thinking type takes no binding.
+- **Anthropic Raw Stream Capture** - Raw response capture kept dropping the `message_delta` frame on non-Anthropic routes.
+- **/bedrock Safeguards and Guardrails** - InvokeModel routes now forward Claude Code auto-mode safeguards and return `stop_details` and `safeguard_results` in unary and streamed responses. Guardrail blocks report `end_turn` as AWS does, instead of `refusal`.
+- **Bedrock Private Endpoint Warning** - A Bedrock endpoint that resolves to a private IP, such as a VPC interface endpoint with private DNS, is blocked unless `network_config.allow_private_network` is on. Bifrost now logs a clear warning instead of only returning 502s. (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
+- **Converse Stream Latency Metric** - The `converse-stream` metadata event now carries the required `metrics.latencyMs`.
+- **MCP Extra Headers Under a Global Allowlist** - Headers that an MCP client lists in `allowed_extra_headers` are now forwarded when a global header allowlist matches them. One client allowing `*` no longer hides other clients' named headers.
+- **Required Headers Preserved on Config Save** - `PUT /api/config` without `required_headers` no longer clears the list and turns off the inference header check. An explicit `null` or `[]` still clears it.
+- **Logging Write Queue Memory** - Large requests could exhaust memory with a Postgres logs store. Rows are now serialized when queued, the queue is capped by `max_batch_bytes`, and inserts are split by size.
 
 ## 🗄️ Database Migrations
 
-- **add_warp_virtual_key_id_column** - Adds a nullable `virtual_key_id` column to the Warp config table. Reversible: rolls back cleanly by dropping the added column.
-- **add_client_config_mcp_oauth_client_identity_columns** - Adds `mcp_oauth_client_name`, `mcp_oauth_client_uri` and `mcp_oauth_logo_uri` to `config_client`. Reversible: rolls back cleanly by dropping the three added columns.
+- **add_mcp_client_description_column** - Adds a nullable `description` column to `config_mcp_clients`. Existing rows get an empty default (no description). Reversible: rollback drops the column. Safe for rolling deploys.
+
+## 🐙 Closed GitHub Issues
+
+- [#10649](https://github.com/maximhq/bifrost/issues/10649) - v2.6.0 blocks Bedrock through a VPC endpoint (private DNS) by default, and the release notes don't list it as a breaking change

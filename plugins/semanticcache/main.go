@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -559,7 +560,8 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 
-	if plugin.namespaceUnavailable.Load() || mustReachProvider(req) {
+	large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
+	if plugin.namespaceUnavailable.Load() || large || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil || mustReachProvider(ctx, req) {
 		plugin.clearCacheState(requestID)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
@@ -569,7 +571,8 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// Create state up front so a reused/retried request ID never inherits stale fields.
 	state := plugin.createCacheState(requestID)
 
-	if plugin.isConversationHistoryThresholdExceeded(state, req) {
+	// A safeguard classifier verdict belongs to one tool call; a cached one would be replayed for another.
+	if plugin.isConversationHistoryThresholdExceeded(state, req) || req.SafeguardStage() > 0 {
 		plugin.clearCacheState(requestID)
 		return req, nil, nil
 	}
@@ -607,6 +610,9 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// The identity scope rides inside the metadata, so it reaches the params
 	// hash, the request hash and the direct cache ID together.
 	state.IdentityScope = plugin.resolveIdentityScope(ctx)
+	state.RawBody, _ = ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	state.Integration, _ = ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
+	state.PassthroughExtraParams, _ = ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
 	metadata, err := plugin.buildRequestMetadataForCaching(state, req)
 	if err != nil {
 		plugin.clearCacheState(requestID)
@@ -620,9 +626,18 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 	state.ParamsHash = paramsHash
+	// No comparable text means there is no semantic search to perform.
+	// Keep the direct path instead of paying for an unrelated embedding.
+	if strings.TrimSpace(state.SemanticText) == "" {
+		canDoSemanticSearch = false
+		if !performDirectSearch {
+			plugin.clearCacheState(requestID)
+			return req, nil, nil
+		}
+	}
 
 	if performDirectSearch {
-		shortCircuit, err := plugin.performDirectSearch(ctx, state, req, cacheKey, metadata, paramsHash)
+		shortCircuit, err := plugin.performDirectSearch(ctx, state, req, cacheKey, paramsHash)
 		if err != nil {
 			msg := fmt.Sprintf("direct search failed (vector store unreachable?): %v", err)
 			plugin.logger.Warn(msg)

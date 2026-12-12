@@ -31,6 +31,7 @@ export interface ModelResponse {
 }
 
 export interface ListModelsResponse {
+	classifier_score_supported?: boolean;
 	models: ModelResponse[];
 	total: number;
 }
@@ -191,6 +192,8 @@ export interface GetModelsRequest {
 	unfiltered?: boolean;
 	/** Lists only models that serve decisions natively. */
 	decisions?: boolean;
+	classifierText?: boolean;
+	classifierScore?: boolean;
 }
 
 export interface GetBaseModelsRequest {
@@ -262,6 +265,25 @@ const DEFAULT_MODEL_PARAMETERS: ModelDatasheetResponse = {
 		},
 	],
 };
+
+export interface ProviderKeyModelListEdit {
+	operation: "replace" | "add" | "remove";
+	values: string[];
+}
+
+export interface ProviderKeyBatchPatch {
+	enabled?: boolean;
+	weight?: number;
+	use_for_batch_api?: boolean;
+	service_tier?: ModelProviderKey["service_tier"];
+	models?: ProviderKeyModelListEdit;
+	blacklisted_models?: ProviderKeyModelListEdit;
+}
+
+export type ProviderKeyBatchChange =
+	| { action: "import"; keys: Record<string, unknown>[] }
+	| { action: "update"; ids: string[]; patch: ProviderKeyBatchPatch }
+	| { action: "delete" | "refresh"; ids: string[] };
 
 export const providersApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
@@ -345,6 +367,23 @@ export const providersApi = baseApi.injectEndpoints({
 					dispatch(providersApi.util.updateQueryData("getProvider", arg.name, () => updatedProvider));
 				} catch {}
 			},
+		}),
+
+		batchProviderKeys: builder.mutation<ListProviderKeysResponse, { provider: string; change: ProviderKeyBatchChange }>({
+			query: ({ provider, change }) => {
+				const url = `/providers/${encodeURIComponent(provider)}/keys`;
+				switch (change.action) {
+					case "import":
+						return { url, method: "POST", body: { keys: change.keys } };
+					case "update":
+						return { url, method: "PUT", body: { key_ids: change.ids, patch: change.patch } };
+					case "delete":
+						return { url, method: "DELETE", body: { key_ids: change.ids } };
+					case "refresh":
+						return { url: `/providers/${encodeURIComponent(provider)}/refresh-models`, method: "POST", body: { key_ids: change.ids } };
+				}
+			},
+			invalidatesTags: (_result, _error, { provider }) => [{ type: "ProviderKeys", id: provider }, "DBKeys", "VirtualKeys", "Models"],
 		}),
 
 		createProviderKey: builder.mutation<ModelProviderKey, { provider: string; key: CreateProviderKeyRequest }>({
@@ -541,7 +580,7 @@ export const providersApi = baseApi.injectEndpoints({
 
 		// Get models with optional filtering
 		getModels: builder.query<ListModelsResponse, GetModelsRequest>({
-			query: ({ query, provider, keys, vks, limit, offset, unfiltered, decisions }) => {
+			query: ({ query, provider, keys, vks, limit, offset, unfiltered, decisions, classifierText, classifierScore }) => {
 				const params = new URLSearchParams();
 				if (query) params.append("query", query);
 				if (provider) params.append("provider", provider);
@@ -550,6 +589,8 @@ export const providersApi = baseApi.injectEndpoints({
 				if (limit !== undefined) params.append("limit", limit.toString());
 				if (offset !== undefined) params.append("offset", offset.toString());
 				if (unfiltered !== undefined) params.append("unfiltered", unfiltered.toString());
+				if (classifierScore) params.append("classifier_score", "true");
+				if (classifierText) params.append("classifier_text", "true");
 				if (decisions) params.append("decisions", "true");
 				return `/models?${params.toString()}`;
 			},
@@ -676,6 +717,7 @@ export const {
 	useCreateProviderMutation,
 	useUpdateProviderMutation,
 	useCreateProviderKeyMutation,
+	useBatchProviderKeysMutation,
 	useUpdateProviderKeyMutation,
 	useDeleteProviderKeyMutation,
 	useRefreshProviderModelsMutation,

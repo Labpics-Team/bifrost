@@ -1047,6 +1047,77 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	}
 }
 
+func TestProviderKeyCatalogRejectsLateDiscovery(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	ctx := t.Context()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"late-model","object":"model","owned_by":"test"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+	releaseUpstream := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseUpstream)
+	provider := schemas.OpenAI
+	key := schemas.Key{ID: "key-1", Name: "synthetic", Value: *schemas.NewSecretVar("synthetic-model-discovery"), Models: schemas.WhiteList{"*"}, Weight: 1}
+	db, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	require.NoError(t, db.AddProvider(ctx, provider, configstore.ProviderConfig{
+		Keys: []schemas.Key{key}, NetworkConfig: &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
+	}))
+	providers, err := db.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog.SetKeyConfigForProvider(provider, providers[provider].Keys)
+	catalog.UpsertLive(provider, key.ID, false, []string{"cached-model"})
+	cfg := &lib.Config{Providers: providers, ConfigStore: db, ModelCatalog: catalog}
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(func() { releaseUpstream(); client.Shutdown() })
+	cfg.SetBifrostClient(client)
+	server := &BifrostHTTPServer{Config: cfg, Client: client}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.FetchAndStoreLiveForKey(ctx, provider, key.ID)
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("native model discovery did not reach the synthetic upstream")
+		}
+	}
+	before, err := cfg.GetProviderKeyRaw(provider, key.ID)
+	require.NoError(t, err)
+	after := *before
+	after.Enabled = schemas.Ptr(false)
+	mutation, err := cfg.ApplyProviderKeyChanges(ctx, provider, []lib.ProviderKeyChange{{Before: before, After: &after}})
+	require.NoError(t, err)
+	require.NoError(t, server.OnKeysChanged(ctx, provider, mutation.Changes))
+	require.Empty(t, catalog.GetModelsForProvider(provider))
+	releaseUpstream()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("native model discovery did not finish")
+	}
+	require.Empty(t, catalog.GetModelsForProvider(provider))
+	require.Empty(t, catalog.GetUnfilteredModelsForProvider(provider))
+	persisted, err := db.GetProviderKey(ctx, provider, key.ID)
+	require.NoError(t, err)
+	require.Equal(t, before.Status, persisted.Status)
+}
+
 // reloadProviderConfigStore is the minimum ConfigStore ReloadProvider needs:
 // it only ever calls GetProvider before touching the model catalog.
 type reloadProviderConfigStore struct {
@@ -3353,4 +3424,66 @@ func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
 	require.Equal(t, 5.0, updated.Budgets[0].CurrentUsage, "the reload keeps live usage in memory")
 	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
 	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
+}
+
+func TestProviderKeyBulkDiscoveryIsBoundedAndDoesNotDelayCommitResponse(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	var active, maximum, calls atomic.Int64
+	release := make(chan struct{})
+	releaseUpstream := sync.OnceFunc(func() { close(release) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := maximum.Load(); n > old; old = maximum.Load() {
+			if maximum.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		calls.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"fixture-model","object":"model"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(releaseUpstream)
+	keys := make([]schemas.Key, 32)
+	changes := make([]lib.ProviderKeyChange, len(keys))
+	for i := range keys {
+		keys[i] = schemas.Key{ID: fmt.Sprintf("key-%d", i), Value: *schemas.NewSecretVar("synthetic-discovery-key"), Models: schemas.WhiteList{"*"}, Weight: 1}
+		changes[i] = lib.ProviderKeyChange{After: &keys[i]}
+	}
+	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog.SetKeyConfigForProvider(schemas.OpenAI, keys)
+	cfg := &lib.Config{ModelCatalog: catalog, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {Keys: keys, NetworkConfig: &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true}},
+	}}
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	srv := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)}
+	t.Cleanup(func() { releaseUpstream(); srv.Ctx.Cancel(); client.Shutdown() })
+	done := make(chan error, 1)
+	go func() { done <- srv.OnKeysChanged(t.Context(), schemas.OpenAI, changes) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("committed batch waited for remote discovery")
+	}
+	require.Eventually(t, func() bool { return active.Load() == 2*liveRefreshKeyConcurrency }, 5*time.Second, time.Millisecond)
+	releaseUpstream()
+	require.Eventually(t, func() bool {
+		srv.keyDiscoveryMu.Lock()
+		defer srv.keyDiscoveryMu.Unlock()
+		return !srv.keyDiscoveryRunning
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, int64(2*len(keys)), calls.Load(), "each enabled key needs both discovery passes")
+	require.LessOrEqual(t, maximum.Load(), int64(2*liveRefreshKeyConcurrency))
+}
+
+func TestRefreshSelectedKeysRejectsKeylessProvider(t *testing.T) {
+	catalog := modelcatalog.NewTestCatalog(nil)
+	srv := newReloadProviderServer(catalog, "keyless-fixture", []schemas.Key{{ID: "residual"}}, true)
+	require.Error(t, srv.RefreshLiveModelsForKeys(context.Background(), "keyless-fixture", []string{"residual"}))
 }

@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -22,6 +24,67 @@ const (
 )
 
 const schemaFetchTimeout = 10 * time.Second
+
+// Retain only the last self-contained schema. Sources are still read on every
+// validation; the bytes and resource location identify the compiled result.
+var cachedConfigSchema configSchemaCache
+
+type configSchemaCache struct {
+	mu       sync.Mutex
+	location string
+	content  []byte
+	compiled *jsonschema.Schema
+}
+
+// Keep the library's default loader, but do not retain compilations that read
+// external resources: their contents can change independently of the root.
+type configSchemaLoader struct{ used bool }
+
+func (l *configSchemaLoader) Load(location string) (any, error) {
+	l.used = true
+	return (jsonschema.FileLoader{}).Load(location)
+}
+
+func (cache *configSchemaCache) compile(content []byte) (*jsonschema.Schema, error) {
+	location, err := filepath.Abs("config.schema.json")
+	if err != nil {
+		return nil, fmt.Errorf("failed to add config schema resource: %w", err)
+	}
+	// Escape URL delimiters in the directory, and keep Windows drive letters
+	// in the URL path rather than its host.
+	resourcePath := "/" + strings.TrimPrefix(filepath.ToSlash(location), "/")
+	location = (&url.URL{Scheme: "file", Path: resourcePath}).String()
+	cache.mu.Lock()
+	if cache.compiled != nil && cache.location == location && bytes.Equal(cache.content, content) {
+		compiled := cache.compiled
+		cache.mu.Unlock()
+		return compiled, nil
+	}
+	cache.mu.Unlock()
+
+	// Compile outside the lock so external file I/O cannot block a cached
+	// validation. Concurrent cold misses may compile independently.
+	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(content))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse config schema JSON: %w", err)
+	}
+	c := jsonschema.NewCompiler()
+	loader := &configSchemaLoader{}
+	c.UseLoader(loader)
+	if err := c.AddResource(location, schemaDoc); err != nil {
+		return nil, fmt.Errorf("failed to add config schema resource: %w", err)
+	}
+	compiled, err := c.Compile(location)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile config schema: %w", err)
+	}
+	if !loader.used {
+		cache.mu.Lock()
+		cache.location, cache.content, cache.compiled = location, bytes.Clone(content), compiled
+		cache.mu.Unlock()
+	}
+	return compiled, nil
+}
 
 func configuredConfigSchemaLocation() string {
 	return strings.TrimSpace(os.Getenv(ConfigSchemaURLEnv))
@@ -131,19 +194,9 @@ func ValidateConfigSchema(data []byte, schemaOverride ...[]byte) error {
 			}
 		}
 	}
-	// Parse the schema JSON
-	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(configSchemaJSONBytes))
+	compiledSchema, err := cachedConfigSchema.compile(configSchemaJSONBytes)
 	if err != nil {
-		return fmt.Errorf("failed to parse config schema JSON: %w", err)
-	}
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource("config.schema.json", schemaDoc); err != nil {
-		return fmt.Errorf("failed to add config schema resource: %w", err)
-	}
-	// Compile the schema
-	compiledSchema, err := c.Compile("config.schema.json")
-	if err != nil {
-		return fmt.Errorf("failed to compile config schema: %w", err)
+		return err
 	}
 	var v any
 	if err := json.Unmarshal(data, &v); err != nil {

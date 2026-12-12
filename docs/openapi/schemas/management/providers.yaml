@@ -492,15 +492,15 @@ Key:
       $ref: '../../schemas/management/common.yaml#/EnvVar'
       description: API key value (redacted in responses)
     models:
-      type: array
+      type: [array, 'null']
       items:
         type: string
-      description: List of models this key can access (whitelist). `["*"]` allows every model. An entry starting with `regex:` is an RE2 pattern matched case-insensitively against the whole model name; an empty pattern, `regex:*`, or a pattern that does not compile is rejected with 400. `blacklisted_models` wins over this list.
+      description: List of models this key can access (whitelist). `["*"]` allows every model. An empty list or `null` allows no models. An entry starting with `regex:` uses an RE2 pattern that matches the whole model name and defaults to case-insensitive matching. An empty pattern, `regex:*`, or a pattern that fails to compile returns 400. `blacklisted_models` wins over this list.
     blacklisted_models:
-      type: array
+      type: [array, 'null']
       items:
         type: string
-      description: List of models this key cannot access (blacklist), which wins over `models`. `["*"]` blocks every model. An entry starting with `regex:` is an RE2 pattern matched case-insensitively against the whole model name; an empty pattern, `regex:*`, or a pattern that does not compile is rejected with 400.
+      description: List of models this key cannot access (blacklist), which wins over `models`. `["*"]` blocks every model. An empty list or `null` blocks no models. An entry starting with `regex:` uses an RE2 pattern that matches the whole model name and defaults to case-insensitive matching. An empty pattern, `regex:*`, or a pattern that fails to compile returns 400.
     weight:
       type: number
       minimum: 0
@@ -510,9 +510,16 @@ Key:
       propertyNames:
         minLength: 1
       additionalProperties:
-        type: string
-        minLength: 1
-      description: Model alias mappings - maps a user-facing model name to a provider-specific identifier (deployment name, inference profile ID, fine-tuned model ID, etc.)
+        oneOf:
+          - type: string
+            minLength: 1
+          - type: object
+            required: [model_id]
+            properties:
+              model_id:
+                type: string
+                minLength: 1
+      description: Maps a user-facing model name to a provider-specific identifier. An alias can be a string or an object with `model_id` and per-alias configuration.
     azure_key_config:
       $ref: '#/AzureKeyConfig'
     vertex_key_config:
@@ -747,6 +754,11 @@ ProviderResponse:
       type: boolean
     ignore_provider_cost:
       type: boolean
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -802,6 +814,11 @@ AddProviderRequest:
       type: boolean
       default: false
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -909,6 +926,10 @@ UpdateProviderRequest:
     ignore_provider_cost:
       type: boolean
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success. Omit to keep the provider's current mode
     custom_provider_config:
       description: Send null to remove the custom provider configuration.
       oneOf:
@@ -996,6 +1017,7 @@ ModelPricingAttributesEntry:
 ListProviderKeysResponse:
   type: object
   description: Response for listing keys for a provider
+  required: [keys, total]
   properties:
     keys:
       type: array
@@ -1003,6 +1025,36 @@ ListProviderKeysResponse:
         $ref: '#/Key'
     total:
       type: integer
+
+ProviderKeyIDSelection:
+  type: array
+  minItems: 1
+  maxItems: 1000
+  uniqueItems: true
+  items:
+    type: string
+
+ProviderKeySelection:
+  type: object
+  required: [key_ids]
+  additionalProperties: false
+  properties:
+    key_ids:
+      $ref: '#/ProviderKeyIDSelection'
+
+ProviderKeyModelListEdit:
+  type: object
+  required: [operation, values]
+  additionalProperties: false
+  properties:
+    operation:
+      type: string
+      enum: [replace, add, remove]
+    values:
+      type: array
+      description: Literal model names compare case-insensitively. A `regex:` entry compares by its exact text during an edit.
+      items:
+        type: string
 
 ModelResponse:
   type: object

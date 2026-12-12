@@ -9,6 +9,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
@@ -41,6 +42,9 @@ func (baseAccount *BaseAccount) GetConfiguredProviders() ([]schemas.ModelProvide
 func (baseAccount *BaseAccount) GetKeysForProvider(ctx context.Context, providerKey schemas.ModelProvider) ([]schemas.Key, error) {
 	if baseAccount.store == nil {
 		return nil, fmt.Errorf("store not initialized")
+	}
+	if err := baseAccount.store.ReconcileProviderKeys(ctx, providerKey); err != nil {
+		return nil, err
 	}
 	config, err := baseAccount.store.GetProviderConfigRaw(providerKey)
 	if err != nil {
@@ -81,6 +85,10 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	if err != nil {
 		return nil, err
 	}
+	return accountProviderConfig(providerKey, *config, baseAccount.store.GetGlobalProxyConfig())
+}
+
+func accountProviderConfig(providerKey schemas.ModelProvider, config configstore.ProviderConfig, globalProxy *configstoreTables.GlobalProxyConfig) (*schemas.ProviderConfig, error) {
 	providerConfig := &schemas.ProviderConfig{}
 	if config.ProxyConfig != nil {
 		providerConfig.ProxyConfig = config.ProxyConfig
@@ -90,7 +98,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	} else {
 		providerConfig.NetworkConfig = schemas.DefaultNetworkConfig
 	}
-	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.store.GetGlobalProxyConfig())
+	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, globalProxy)
 	if err != nil {
 		return nil, fmt.Errorf("provider %s: %w", providerKey, err)
 	}
@@ -109,6 +117,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	providerConfig.SendBackRawResponse = config.SendBackRawResponse
 	providerConfig.StoreRawRequestResponse = config.StoreRawRequestResponse
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
+	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
 		providerConfig.CustomProviderConfig = config.CustomProviderConfig
 	}

@@ -1,6 +1,7 @@
 package tables
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -31,7 +32,7 @@ type TableKey struct {
 	ConfigHash string `gorm:"type:varchar(255);null" json:"config_hash"`
 
 	// Unified aliases
-	AliasesJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.KeyAliases
+	AliasesJSON *string `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.KeyAliases
 
 	// Azure config fields (embedded instead of separate table for simplicity)
 	AzureEndpoint     *schemas.SecretVar `gorm:"type:text" json:"azure_endpoint,omitempty"`
@@ -51,7 +52,7 @@ type TableKey struct {
 	VertexAuthCredentials         *schemas.SecretVar `gorm:"type:text" json:"vertex_auth_credentials,omitempty"`
 	VertexForceSingleRegion       *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
 	VertexUseSessionRouting       *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
-	VertexAWSWorkloadIdentityJSON *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
+	VertexAWSWorkloadIdentityJSON *string            `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
 
 	// Bedrock config fields (embedded)
 	BedrockAccessKey         *schemas.SecretVar `gorm:"type:text" json:"bedrock_access_key,omitempty"`
@@ -64,8 +65,8 @@ type TableKey struct {
 	BedrockRoleSessionName   *schemas.SecretVar `gorm:"type:text" json:"bedrock_role_session_name,omitempty"`
 	BedrockBatchRoleARN      *schemas.SecretVar `gorm:"type:text" json:"bedrock_batch_role_arn,omitempty"`
 	BedrockProjectID         *schemas.SecretVar `gorm:"type:text" json:"bedrock_project_id,omitempty"`
-	BedrockBatchS3ConfigJSON *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BatchS3Config
-	BedrockEndpointsJSON     *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BedrockEndpoints
+	BedrockBatchS3ConfigJSON *string            `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.BatchS3Config
+	BedrockEndpointsJSON     *string            `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.BedrockEndpoints
 
 	// Bedrock Mantle config fields (embedded)
 	BedrockMantleAccessKey       *schemas.SecretVar `gorm:"type:text" json:"bedrock_mantle_access_key,omitempty"`
@@ -76,7 +77,7 @@ type TableKey struct {
 	BedrockMantleExternalID      *schemas.SecretVar `gorm:"type:text" json:"bedrock_mantle_external_id,omitempty"`
 	BedrockMantleRoleSessionName *schemas.SecretVar `gorm:"type:text" json:"bedrock_mantle_role_session_name,omitempty"`
 	BedrockMantleProjectID       *schemas.SecretVar `gorm:"type:text" json:"bedrock_mantle_project_id,omitempty"`
-	BedrockMantleEndpointsJSON   *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BedrockEndpoints
+	BedrockMantleEndpointsJSON   *string            `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.BedrockEndpoints
 
 	// SageMaker config fields (embedded)
 	SageMakerAccessKey       *schemas.SecretVar `gorm:"type:text;column:sagemaker_access_key" json:"sagemaker_access_key,omitempty"`
@@ -86,7 +87,7 @@ type TableKey struct {
 	SageMakerRoleARN         *schemas.SecretVar `gorm:"type:text;column:sagemaker_role_arn" json:"sagemaker_role_arn,omitempty"`
 	SageMakerExternalID      *schemas.SecretVar `gorm:"type:text;column:sagemaker_external_id" json:"sagemaker_external_id,omitempty"`
 	SageMakerRoleSessionName *schemas.SecretVar `gorm:"type:text;column:sagemaker_role_session_name" json:"sagemaker_role_session_name,omitempty"`
-	SageMakerEndpointsJSON   *string            `gorm:"type:text;column:sagemaker_endpoints_json" json:"-"` // JSON serialized schemas.SageMakerEndpoints
+	SageMakerEndpointsJSON   *string            `gorm:"type:text;column:sagemaker_endpoints_json" json:"-" vault:"refs"` // JSON serialized schemas.SageMakerEndpoints
 
 	// VLLM config fields (embedded)
 	VLLMUrl       *schemas.SecretVar `gorm:"type:text" json:"vllm_url,omitempty"`
@@ -105,7 +106,7 @@ type TableKey struct {
 	CloudflareAccountID *schemas.SecretVar `gorm:"type:text" json:"cloudflare_account_id,omitempty"`
 
 	// Anthropic config fields (embedded)
-	AnthropicWorkloadIdentityJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.AnthropicWorkloadIdentityConfig
+	AnthropicWorkloadIdentityJSON *string `gorm:"type:text" json:"-" vault:"refs"` // JSON serialized schemas.AnthropicWorkloadIdentityConfig
 
 	// Databricks config fields (embedded)
 	DatabricksWorkspaceURL       *schemas.SecretVar `gorm:"type:text" json:"databricks_workspace_url,omitempty"`
@@ -165,6 +166,14 @@ type TableKey struct {
 
 // TableName sets the table name for each model
 func (TableKey) TableName() string { return "config_keys" }
+
+type providerKeyVaultWriterContextKey struct{}
+
+// WithProviderKeyVaultWriter installs the transaction's vault write callback
+// for this key. The table still controls when its serialized fields are ready.
+func WithProviderKeyVaultWriter(ctx context.Context, write func(context.Context, *TableKey) error) context.Context {
+	return context.WithValue(ctx, providerKeyVaultWriterContextKey{}, write)
+}
 
 // BeforeSave is a GORM hook that serializes runtime config structs into JSON columns and
 // encrypts sensitive fields (API key value, Azure endpoint/client ID/secret/tenant ID/API version,
@@ -685,11 +694,8 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 	// encryptSecretVar skips fields that are already vault refs, so vault-owned secrets are
 	// stored as plaintext and never double-protected. The global vault callback skips this
 	// model (see VaultStoreSelfManaged) because that midpoint is only reachable here.
-	if schemas.VaultStoreWriteEnabled() {
-		base := schemas.VaultBasePath(tx.Statement.Table, k.VaultPathKey())
-		if err := schemas.StoreOwnedVaultSecretVars(tx.Statement.Context, base, k); err != nil {
-			return fmt.Errorf("failed to store key secrets to vault: %w", err)
-		}
+	if err := k.storeVaultSecrets(tx); err != nil {
+		return fmt.Errorf("failed to store key secrets to vault: %w", err)
 	}
 
 	// Encrypt sensitive fields after serialization
@@ -869,6 +875,21 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.EncryptionStatus = EncryptionStatusEncrypted
 	}
 	return nil
+}
+
+func (k *TableKey) storeVaultSecrets(tx *gorm.DB) error {
+	if tx == nil || tx.Statement == nil || tx.Statement.Context == nil {
+		return nil
+	}
+	ctx := tx.Statement.Context
+	if write, ok := ctx.Value(providerKeyVaultWriterContextKey{}).(func(context.Context, *TableKey) error); ok {
+		return write(ctx, k)
+	}
+	if !schemas.VaultStoreWriteEnabled() {
+		return nil
+	}
+	base := schemas.VaultBasePath(tx.Statement.Table, k.VaultPathKey())
+	return schemas.StoreOwnedVaultSecretVars(ctx, base, k)
 }
 
 // AfterFind is a GORM hook that decrypts sensitive fields and reconstructs runtime config

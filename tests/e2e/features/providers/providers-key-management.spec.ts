@@ -1,18 +1,22 @@
 import { expect, test } from "../../core/fixtures/base.fixture";
 import { createProviderKeyData } from "./providers.data";
 
+const openAIKeysPath = "/api/providers/openai/keys";
+
 test.describe("Provider Key Management", () => {
   test.describe.configure({ mode: "serial" });
+  test.use({ locale: "en-US" });
 
   // Track keys for cleanup in this test suite
   const managementKeys: string[] = [];
+  const importedKeyMarkers: string[] = [];
 
   test.beforeEach(async ({ providersPage }) => {
     await providersPage.goto();
     await providersPage.selectProvider("openai");
   });
 
-  test.afterEach(async ({ providersPage }) => {
+  test.afterEach(async ({ providersPage, request }) => {
     // Clean up any keys created during tests
     for (const keyName of [...managementKeys]) {
       try {
@@ -28,6 +32,17 @@ test.describe("Provider Key Management", () => {
       }
     }
     managementKeys.length = 0;
+    for (const marker of importedKeyMarkers.splice(0)) {
+      try {
+        const listed = await request.get(openAIKeysPath);
+        await expect(listed).toBeOK();
+        const { keys }: { keys: { id: string; models: string[] | null }[] } = await listed.json();
+        const ids = keys.filter((key) => key.models?.includes(marker)).map((key) => key.id);
+        if (ids.length) await expect(await request.delete(openAIKeysPath, { data: { key_ids: ids } })).toBeOK();
+      } catch (error) {
+        console.error(`[CLEANUP ERROR] Failed to delete provider keys for ${marker}: ${String(error)}`);
+      }
+    }
   });
 
   test("should edit an existing key", async ({ providersPage }) => {
@@ -138,6 +153,116 @@ test.describe("Provider Key Management", () => {
     await expect(blockedModelsMultiselect).toBeVisible();
 
     await providersPage.keyCancelBtn.click();
+  });
+
+  test("keeps newer pasted keys when an older file read finishes", async ({ page }) => {
+    await page.evaluate(() => {
+      const readAsText = FileReader.prototype.readAsText;
+      FileReader.prototype.readAsText = function (file, encoding) {
+        FileReader.prototype.readAsText = readAsText;
+        document.addEventListener("finish-import-read", () => {
+          this.addEventListener("loadend", () => document.dispatchEvent(new Event("import-read-finished")), { once: true });
+          readAsText.call(this, file, encoding);
+        }, { once: true });
+      };
+    });
+    await page.getByTestId("import-provider-keys").click();
+    const sheet = page.getByTestId("provider-key-bulk-sheet");
+    const source = sheet.getByTestId("bulk-key-source");
+    const submit = sheet.getByTestId("submit-provider-key-import");
+    await sheet.getByTestId("bulk-key-file").setInputFiles({
+      name: "old.json",
+      mimeType: "application/json",
+      buffer: Buffer.from('["old-synthetic-secret"]'),
+    });
+    await expect(sheet.getByRole("status")).toBeVisible();
+    await expect(submit).toBeDisabled();
+    await source.fill("new-synthetic-first\nnew-synthetic-second");
+    await expect(sheet.getByText("Preview: 2 keys")).toBeVisible();
+
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      document.addEventListener("import-read-finished", () => resolve(), { once: true });
+      document.dispatchEvent(new Event("finish-import-read"));
+    }));
+    await expect(source).toHaveValue("new-synthetic-first\nnew-synthetic-second");
+    await expect(sheet.getByText("old.json")).toHaveCount(0);
+    await expect(submit).toBeEnabled();
+
+    await sheet.getByRole("button", { name: "Cancel" }).click();
+    await page.getByTestId("import-provider-keys").click();
+    await expect(source).toBeEmpty();
+    await expect(submit).toBeDisabled();
+  });
+
+  test("imports, selects, edits and deletes a hundred keys as a batch", async ({ page }) => {
+    const marker = `bulk-browser-test-${Date.now()}`;
+    importedKeyMarkers.push(marker);
+    const rows = page.getByTestId("select-provider-key");
+    const header = page.getByTestId("select-all-provider-keys");
+    const search = page.getByTestId("provider-key-search");
+    const sheet = page.getByTestId("provider-key-bulk-sheet");
+    let releaseWrite = () => {};
+    const waitForWrite = new Promise<void>((resolve) => { releaseWrite = resolve; });
+
+    await page.route(`**${openAIKeysPath}`, async (route) => {
+      if (route.request().method() === "PUT") await waitForWrite;
+      await route.continue();
+    });
+
+    try {
+      await page.getByTestId("import-provider-keys").click();
+      await sheet.getByTestId("bulk-key-file").setInputFiles({
+        name: "synthetic.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify({
+          defaults: { enabled: false, models: [marker] },
+          keys: Array.from({ length: 100 }, (_, i) => ({
+            value: `synthetic-${marker}-${i}`,
+            weight: i % 2 ? 0.7 : 1,
+          })),
+        })),
+      });
+      await expect(sheet.getByText("Preview: 100 keys")).toBeVisible();
+      await sheet.getByTestId("submit-provider-key-import").click();
+      await expect(sheet).not.toBeVisible({ timeout: 30000 });
+
+      await search.fill(marker);
+      await expect(rows).toHaveCount(100);
+      await rows.first().scrollIntoViewIfNeeded();
+      const first = await rows.first().boundingBox();
+      const fourth = await rows.nth(3).boundingBox();
+      expect(first).not.toBeNull();
+      expect(fourth).not.toBeNull();
+      await page.mouse.move(first!.x + first!.width / 2, first!.y + first!.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(fourth!.x + fourth!.width / 2, fourth!.y + fourth!.height / 2, { steps: 10 });
+      await page.mouse.up();
+      await expect(page.getByText("Selected: 4", { exact: true })).toBeVisible();
+      await expect(header).toHaveAttribute("aria-checked", "mixed");
+
+      await header.click();
+      await expect(page.getByText("Selected: 100", { exact: true })).toBeVisible();
+      await page.getByTestId("edit-provider-keys").click();
+      const weight = sheet.getByTestId("bulk-key-weight");
+      await expect(weight).toHaveAttribute("placeholder", "Mixed");
+      await weight.fill("0.25");
+      const save = sheet.getByTestId("submit-provider-key-edit");
+      await save.click();
+      await expect(save).toBeDisabled();
+      await expect(sheet.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      await page.keyboard.press("Escape");
+      await expect(sheet).toBeVisible();
+      releaseWrite();
+      await expect(sheet).not.toBeVisible({ timeout: 30000 });
+      await expect(page.getByTestId("key-weight-value").filter({ hasText: "0.25" })).toHaveCount(100);
+
+      if (await header.getAttribute("aria-checked") !== "true") await header.click();
+      await page.getByTestId("delete-provider-keys").click();
+      await page.getByTestId("submit-provider-key-delete").click();
+      await expect(rows).toHaveCount(0, { timeout: 30000 });
+    } finally {
+      releaseWrite();
+    }
   });
 
   test.describe("AWS SageMaker keys", () => {

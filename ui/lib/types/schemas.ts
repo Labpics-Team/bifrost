@@ -958,6 +958,25 @@ export const databricksKeyConfigSchema = z
 // Request-side values of Go's schemas.BifrostServiceTier.
 export const serviceTierSchema = z.enum(["auto", "default", "flex", "priority", "fast", "ultrafast"]);
 
+const providerKeyBatchWeightSchema = z.number().min(0, msg("validation.weightMustBeEqualToOrGreaterThan0"));
+const modelListEditSchema = z.object({ operation: z.enum(["replace", "add", "remove"]), values: z.array(z.string()) });
+
+export const providerKeyBatchPatchSchema = z.object({
+	weight: providerKeyBatchWeightSchema.optional(),
+	enabled: z.boolean().optional(),
+	use_for_batch_api: z.boolean().optional(),
+	models: modelListEditSchema.optional(),
+	blacklisted_models: modelListEditSchema.optional(),
+	service_tier: serviceTierSchema.nullable().optional(),
+});
+
+export const providerKeyImportDefaultsSchema = z.object({
+	weight: providerKeyBatchWeightSchema,
+	enabled: z.boolean(),
+	models: z.array(z.string()),
+	blacklisted_models: z.array(z.string()),
+});
+
 export const modelFamilySchema = z.enum([
 	"anthropic",
 	"openai",
@@ -1640,6 +1659,7 @@ export const modelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 });
 
@@ -1658,6 +1678,7 @@ export const formModelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: formCustomProviderConfigSchema.optional(),
 });
 
@@ -1677,6 +1698,7 @@ export const addProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1694,6 +1716,7 @@ export const updateProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1826,6 +1849,11 @@ export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
 	if (error) ctx.addIssue({ code: "custom", message: error });
 });
 
+const safeguardModelSchema = z.object({
+	provider: z.string().regex(/^[^/\s]+$/),
+	model: z.string().regex(/^\S+$/),
+});
+
 export const coreConfigSchema = z.object({
 	drop_excess_requests: z.boolean().default(false),
 	initial_pool_size: z.number().min(1).default(10),
@@ -1839,6 +1867,7 @@ export const coreConfigSchema = z.object({
 	skip_access_profile_user_virtual_key_creation: z.boolean().default(false),
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
 	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
+	safeguards_classifier: z.object({ classifier: safeguardModelSchema, reviewer: safeguardModelSchema }).nullish(),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),
@@ -1871,6 +1900,9 @@ export const coreConfigSchema = z.object({
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
+	object_storage_tags: z
+		.record(z.string(), z.array(z.object({ key: z.string(), field: z.string().optional(), value: secretVarSchema.optional() })))
+		.optional(),
 });
 
 // Bifrost config schema
@@ -1923,6 +1955,7 @@ export const debuggingFormSchema = z.object({
 	send_back_raw_request: z.boolean(),
 	send_back_raw_response: z.boolean(),
 	store_raw_request_response: z.boolean(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]),
 });
 
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
@@ -1977,6 +2010,8 @@ export const otelConfigSchema = z
 		overhead_breakdown_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
+		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
 		disable_content_logging: z.boolean().default(false),
 		apply_trace_dimensions_to_child_spans: z.boolean().default(false),
@@ -2230,6 +2265,30 @@ export const mcpOpenAPIConfigSchema = mcpOpenAPIConfigBaseSchema.superRefine((v,
 export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 
 // MCP Client update schema
+// Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
+export const MCP_CLIENT_DESCRIPTION_MAX_LENGTH = 200;
+
+// The whitespace the server trims from a description (Go's unicode.IsSpace), which differs from String.prototype.trim.
+const MCP_CLIENT_DESCRIPTION_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** normalizeMCPClientDescription trims a description the way the server stores it; "" stays "", which clears it. */
+export function normalizeMCPClientDescription(value: string): string {
+	// Scanned inward from both ends, so a long run of spaces inside the text costs one pass.
+	let start = 0;
+	let end = value.length;
+	while (start < end && MCP_CLIENT_DESCRIPTION_SPACE.test(value[start])) start++;
+	while (end > start && MCP_CLIENT_DESCRIPTION_SPACE.test(value[end - 1])) end--;
+	return value.slice(start, end);
+}
+
+/** mcpClientDescriptionIssue is why the server would refuse a description, checked after the same trim, or null. */
+export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLine" | null {
+	const normalized = normalizeMCPClientDescription(value);
+	if ([...normalized].length > MCP_CLIENT_DESCRIPTION_MAX_LENGTH) return "tooLong";
+	if (/[\p{Cc}\u2028\u2029]/u.test(normalized)) return "notOneLine";
+	return null;
+}
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2253,6 +2312,16 @@ export const mcpClientUpdateSchema = z
 			.refine((val) => !/^[0-9]/.test(val), {
 				error: () => i18n.t("validation.clientNameCannotStartWithANumber"),
 			}),
+		description: z
+			.string()
+			.overwrite(normalizeMCPClientDescription)
+			.refine((val) => mcpClientDescriptionIssue(val) !== "tooLong", {
+				error: () => i18n.t("validation.descriptionMustBe200CharactersOrFewer"),
+			})
+			.refine((val) => mcpClientDescriptionIssue(val) !== "notOneLine", {
+				error: () => i18n.t("validation.descriptionMustBeASingleLine"),
+			})
+			.optional(), // "" clears it
 		headers: z.record(z.string(), secretVarSchema).optional().nullable(),
 		per_user_header_keys: z
 			.array(z.string().trim().min(1, msg("validation.headerNameCannotBeEmpty")))
@@ -3075,6 +3144,7 @@ export const relayJobSchema = z
 	});
 
 export const relayRouteFormSchema = z.object({
+	id: z.string().optional(),
 	method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]),
 	path: relayGlob,
 	headers: z.array(relayHeaderPairSchema).superRefine((pairs, ctx) => {

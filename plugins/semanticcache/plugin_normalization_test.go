@@ -14,9 +14,9 @@ import (
 )
 
 // Exercise native matching through the client and provider boundary without an
-// external vector store: normalized FAQ text and reordered tool sets replay the
-// first answer instead of making another provider request.
-func TestDirectCacheKeepsNativeMatching(t *testing.T) {
+// external vector store: exact repeats replay; different case, whitespace and
+// tool order have distinct direct identities.
+func TestDirectCachePreservesExactMatching(t *testing.T) {
 	const question = "How Do I Reset My Password?"
 	const answer = "Use the password reset link on the sign-in page."
 	tools := []schemas.ChatTool{
@@ -35,12 +35,13 @@ func TestDirectCacheKeepsNativeMatching(t *testing.T) {
 				strings.ToLower(question),
 				" \t" + question + "\n ",
 				" \t" + strings.ToLower(question) + "\n ",
+				question,
 			},
 		},
 		{
 			name:       "ToolSetOrder",
-			prompts:    []string{question, question},
-			toolOrders: [][]schemas.ChatTool{tools, {tools[1], tools[0]}},
+			prompts:    []string{question, question, question},
+			toolOrders: [][]schemas.ChatTool{tools, {tools[1], tools[0]}, tools},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,24 +84,33 @@ func TestDirectCacheKeepsNativeMatching(t *testing.T) {
 					t.Fatalf("request %d changed the cached answer: %q", i, got)
 				}
 				debug := response.ExtraFields.CacheDebug
-				if debug == nil || debug.CacheHit != (i > 0) || sends.Load() != 1 {
-					t.Fatalf("request %d: want cached=%v with one provider send, got cache=%+v sends=%d", i, i > 0, debug, sends.Load())
+				wantHit := i == len(tc.prompts)-1
+				wantSends := int32(i + 1)
+				if wantHit {
+					wantSends--
+				}
+				if debug == nil || debug.CacheHit != wantHit || sends.Load() != wantSends {
+					t.Fatalf("request %d: want cached=%v with %d provider sends, got cache=%+v sends=%d", i, wantHit, wantSends, debug, sends.Load())
 				}
 				if debug.CacheID == nil || *debug.CacheID == "" {
 					t.Fatalf("request %d has no cache ID", i)
 				}
 				if i == 0 {
 					cacheID = *debug.CacheID
-				} else if debug.HitType == nil || *debug.HitType != "direct" || *debug.CacheID != cacheID {
-					t.Fatalf("request %d did not directly replay cache ID %q: %+v", i, cacheID, debug)
+				} else if wantHit {
+					if debug.HitType == nil || *debug.HitType != "direct" || *debug.CacheID != cacheID {
+						t.Fatalf("identical request did not replay cache ID %q: %+v", cacheID, debug)
+					}
+				} else if *debug.CacheID == cacheID {
+					t.Fatalf("distinct request reused first cache ID %q", cacheID)
 				}
 			}
 		})
 	}
 }
 
-// TestTextNormalizationDirectCache tests that text normalization works correctly
-// for direct cache (hash-based) matching across all input types
+// TestTextNormalizationDirectCache checks that text variants remain distinct
+// in direct cache matching across input types
 func TestTextNormalizationDirectCache(t *testing.T) {
 	t.Parallel()
 	setup := NewTestSetup(t)
@@ -201,7 +211,7 @@ func testChatCompletionNormalization(t *testing.T, setup *TestSetup) {
 	AssertNoCacheHit(t, &schemas.BifrostResponse{ChatResponse: response1})
 	WaitForCache(setup.Plugin)
 
-	// Test all other variations should hit cache due to normalization
+	// Test all other variations must miss the exact cache
 	for i := 1; i < len(testCases); i++ {
 		tc := testCases[i]
 		t.Logf("Testing variation '%s' with user: '%s', system: '%s'", tc.name, tc.userMsg, tc.systemMsg)
@@ -215,8 +225,8 @@ func testChatCompletionNormalization(t *testing.T, setup *TestSetup) {
 			t.Fatalf("Response for case '%s' is invalid", tc.name)
 		}
 
-		// Should be cache hit due to normalization
-		AssertCacheHit(t, &schemas.BifrostResponse{ChatResponse: response}, "direct")
+		// Distinct input must not directly replay a different request
+		AssertNoCacheHit(t, &schemas.BifrostResponse{ChatResponse: response})
 		t.Logf("✓ Cache hit for '%s' variation", tc.name)
 	}
 }
@@ -263,7 +273,7 @@ func testSpeechNormalization(t *testing.T, setup *TestSetup) {
 	AssertNoCacheHit(t, &schemas.BifrostResponse{SpeechResponse: response1})
 	WaitForCache(setup.Plugin)
 
-	// Test all other variations should hit cache due to normalization
+	// Test all other variations must miss the exact cache
 	for i := 1; i < len(testCases); i++ {
 		tc := testCases[i]
 		t.Logf("Testing variation '%s' with input: '%s'", tc.name, tc.input)
@@ -277,13 +287,13 @@ func testSpeechNormalization(t *testing.T, setup *TestSetup) {
 			t.Fatalf("Response for case '%s' is invalid", tc.name)
 		}
 
-		// Should be cache hit due to normalization
-		AssertCacheHit(t, &schemas.BifrostResponse{SpeechResponse: response}, "direct")
+		// Distinct input must not directly replay a different request
+		AssertNoCacheHit(t, &schemas.BifrostResponse{SpeechResponse: response})
 		t.Logf("✓ Cache hit for '%s' variation", tc.name)
 	}
 }
 
-// TestChatCompletionContentBlocksNormalization tests normalization for content blocks
+// TestChatCompletionContentBlocksNormalization checks exact content-block identity
 func TestChatCompletionContentBlocksNormalization(t *testing.T) {
 	t.Parallel()
 	setup := NewTestSetup(t)
@@ -362,7 +372,7 @@ func TestChatCompletionContentBlocksNormalization(t *testing.T) {
 	AssertNoCacheHit(t, &schemas.BifrostResponse{ChatResponse: response1})
 	WaitForCache(setup.Plugin)
 
-	// Test all other variations should hit cache due to normalization
+	// Test all other variations must miss the exact cache
 	for i := 1; i < len(testCases); i++ {
 		tc := testCases[i]
 		t.Logf("Testing variation '%s' with content blocks: %v", tc.name, tc.textBlocks)
@@ -376,8 +386,8 @@ func TestChatCompletionContentBlocksNormalization(t *testing.T) {
 			t.Fatalf("Response for case '%s' is invalid", tc.name)
 		}
 
-		// Should be cache hit due to normalization
-		AssertCacheHit(t, &schemas.BifrostResponse{ChatResponse: response}, "direct")
+		// Distinct input must not directly replay a different request
+		AssertNoCacheHit(t, &schemas.BifrostResponse{ChatResponse: response})
 		t.Logf("✓ Cache hit for '%s' variation", tc.name)
 	}
 }
@@ -417,9 +427,13 @@ func TestNormalizationWithSemanticCache(t *testing.T) {
 		}
 	}
 
-	// This should be a direct cache hit since the normalized text is identical
-	AssertCacheHit(t, &schemas.BifrostResponse{ChatResponse: response2}, "direct")
-	t.Log("✓ Direct cache hit with normalized text")
+	// A case variation is a different direct request. Explicitly enabled
+	// semantic matching may serve it, depending on the embedding model.
+	if debug := response2.ExtraFields.CacheDebug; debug != nil && debug.CacheHit &&
+		debug.HitType != nil && *debug.HitType == "direct" {
+		t.Fatal("case variation was replayed as an exact match")
+	}
+	WaitForCache(setup.Plugin)
 
 	// Test with semantically similar but different text
 	semanticRequest := CreateBasicChatRequest("can you explain machine learning concepts?", 0.5, 50)

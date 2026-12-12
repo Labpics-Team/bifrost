@@ -8,6 +8,8 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"runtime"
 	"slices"
@@ -2003,6 +2005,25 @@ func TestExecuteRequestWithRetries_KeyRotation(t *testing.T) {
 			t.Fatalf("expected empty selected key name, got %q", selectedName)
 		}
 	})
+}
+
+func BenchmarkConfiguredProviderLookup(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 2, 16)
+	client, err := Init(b.Context(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(client.Shutdown)
+	b.ReportAllocs()
+	for b.Loop() {
+		if client.getProviderByKey(schemas.OpenAI) == nil {
+			b.Fatal("configured provider missing")
+		}
+		if _, err := client.getProviderQueue(schemas.OpenAI); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // Test UpdateProvider functionality
@@ -4941,6 +4962,142 @@ func TestApplyRawCaptureSignals_RunsAfterPassthroughClear(t *testing.T) {
 			// Nothing is stored, so the client-strip flag stays off either way.
 			if dropResp, _ := ctx.Value(schemas.BifrostContextKeyDropRawResponseFromClient).(bool); dropResp {
 				t.Error("DropRawResponseFromClient = true, want false (store is off)")
+			}
+		})
+	}
+}
+
+// TestApplyRawCaptureSignals_ErrorsOnlyMode pins that errors_only moves capture off the
+// success path and onto the error helpers, and that a later "all" attempt clears it.
+func TestApplyRawCaptureSignals_ErrorsOnlyMode(t *testing.T) {
+	tests := []struct {
+		name                                 string
+		config                               schemas.ProviderConfig
+		overrides                            map[schemas.BifrostContextKey]bool
+		wantReq, wantResp                    bool // captured on a successful attempt
+		wantReqOnError, wantRespOnError      bool // captured on a failed attempt
+		wantDropReq, wantDropResp, wantStore bool
+	}{
+		{
+			name:   "errors_only keeps a passthrough route's raw response on success",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyPassthroughOverridesPresent: true,
+				schemas.BifrostContextKeySendBackRawResponse:         true,
+			},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:   "errors_only keeps header-requested sides on success",
+			config: schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawRequest:         true,
+				schemas.BifrostContextKeySendBackRawResponse:        true,
+			},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantStore: true,
+		},
+		{
+			name:   "errors_only ignores a header when per-request overrides are not allowed",
+			config: schemas.ProviderConfig{SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeySendBackRawRequest: true,
+			},
+			wantRespOnError: true,
+		},
+		{
+			name:   "errors_only with a header turning a side off",
+			config: schemas.ProviderConfig{SendBackRawRequest: true, SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawResponse:        false,
+			},
+			wantReqOnError: true,
+		},
+		{
+			name:    "all mode captures on every request",
+			config:  schemas.ProviderConfig{SendBackRawRequest: true, StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeAll},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:     "empty mode is all",
+			config:   schemas.ProviderConfig{SendBackRawResponse: true},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:           "errors_only with store",
+			config:         schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true, wantRespOnError: true, wantDropReq: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:           "errors_only with send back request only",
+			config:         schemas.ProviderConfig{SendBackRawRequest: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true,
+		},
+		{
+			name:   "errors_only with every toggle off",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			for key, value := range tt.overrides {
+				ctx.SetValue(key, value)
+			}
+			applyRawCaptureSignals(ctx, &tt.config)
+			errorsOnly := tt.config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+			for name, check := range map[string][2]bool{
+				"success raw request":  {providerUtils.ShouldSendBackRawRequest(ctx, false), tt.wantReq},
+				"success raw response": {providerUtils.ShouldSendBackRawResponse(ctx, false), tt.wantResp},
+				"error raw request":    {providerUtils.ShouldCaptureRawRequestOnError(ctx, false), tt.wantReqOnError},
+				"error raw response":   {providerUtils.ShouldCaptureRawResponseOnError(ctx, false), tt.wantRespOnError},
+			} {
+				if check[0] != check[1] {
+					t.Errorf("%s capture = %v, want %v", name, check[0], check[1])
+				}
+			}
+			for key, want := range map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyCaptureRawErrorsOnly:      errorsOnly,
+				schemas.BifrostContextKeyDropRawRequestFromClient:  tt.wantDropReq,
+				schemas.BifrostContextKeyDropRawResponseFromClient: tt.wantDropResp,
+				schemas.BifrostContextKeyShouldStoreRawInLogs:      tt.wantStore,
+			} {
+				got, ok := ctx.Value(key).(bool)
+				if !ok || got != want {
+					t.Errorf("%s = %v (set=%v), want %v", key, got, ok, want)
+				}
+			}
+		})
+	}
+
+	// A fallback to an "all" provider on the same context must not inherit errors_only.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly})
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true})
+	if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+		t.Error("RawErrorsOnly leaked from the previous attempt")
+	}
+	if !providerUtils.ShouldSendBackRawResponse(ctx, false) {
+		t.Error("success raw response capture = false, want true on the all-mode attempt")
+	}
+}
+
+func BenchmarkApplyRawCaptureSignals(b *testing.B) {
+	for _, bm := range []struct {
+		name   string
+		config schemas.ProviderConfig
+	}{
+		{"off", schemas.ProviderConfig{}},
+		{"all", schemas.ProviderConfig{StoreRawRequestResponse: true}},
+		{"errors_only", schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly}},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				applyRawCaptureSignals(ctx, &bm.config)
 			}
 		})
 	}
@@ -11360,6 +11517,22 @@ func TestResolveRawAdvisorToolAliases_AllocationScaling(t *testing.T) {
 // TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool pins that a request with no aliased
 // advisor tool pays nothing proportional to its tools array: nothing is built until a match is found.
 func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T) {
+	const childEnv = "BIFROST_TEST_ADVISOR_ALLOCS_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		// AllocsPerRun measures process-wide Mallocs. A fresh process excludes
+		// unrelated background work started by the other core tests.
+		cmd := exec.CommandContext(t.Context(), os.Args[0],
+			"-test.run=^TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool$",
+			"-test.count=1",
+			"-test.timeout=30s",
+		)
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated allocation check: %v\n%s", err, output)
+		}
+		return
+	}
+
 	aliases := schemas.KeyAliases{"advisor-alias": {ModelID: "claude-opus-4-8"}}
 	build := func(tools int) []byte {
 		var b strings.Builder
@@ -11383,5 +11556,54 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+func TestRemoveProviderDrainDoesNotHoldLifecycleLock(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 4)
+	account.AddProvider(schemas.Anthropic, 1, 4)
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	value, ok := client.waitGroups.Load(schemas.OpenAI)
+	if !ok {
+		t.Fatal("provider workers missing")
+	}
+	wg := value.(*sync.WaitGroup)
+	wg.Add(1)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(wg.Done) }
+	defer release()
+	retired := make(chan struct{})
+	removed := make(chan error, 1)
+	go func() { removed <- client.RemoveProviderWithCommit(schemas.OpenAI, nil, func() { close(retired) }) }()
+	select {
+	case <-retired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("provider did not retire before drain")
+	}
+	updated := make(chan error, 1)
+	go func() { updated <- client.UpdateProvider(schemas.Anthropic) }()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unrelated provider update waited for old workers")
+	}
+	// Re-creation owns new maps; finishing the old drain cannot delete them.
+	if err := client.UpdateProvider(schemas.OpenAI); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := client.requestQueues.Load(schemas.OpenAI); !ok {
+		t.Fatal("old drain removed the replacement queue")
 	}
 }

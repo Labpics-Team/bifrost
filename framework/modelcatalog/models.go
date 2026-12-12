@@ -77,14 +77,11 @@ func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider)
 		if providersWithPartialListModels[provider] {
 			datasheetModelsToAppend = mc.datasheet.DatasheetModelsForProvider(provider)
 		}
-		out = mc.appendAllowedDatasheetModels(out, datasheetModelsToAppend, allowed, blacklisted)
+		out = mc.appendAllowedDatasheetModels(provider, out, datasheetModelsToAppend, allowed)
 	} else if datasheetModels := mc.datasheet.DatasheetModelsForProvider(provider); len(datasheetModels) > 0 && allowed != nil {
 		out = make([]string, 0, len(datasheetModels))
 		for _, m := range datasheetModels {
-			if blacklisted.IsBlocked(m) {
-				continue
-			}
-			if allowed.IsAllowed(m) {
+			if mc.keyconf.IsAllowed(provider, m) {
 				out = append(out, m)
 			}
 		}
@@ -104,7 +101,7 @@ func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider)
 			if schemas.IsRegexEntry(alias) || blacklisted.IsBlocked(alias) {
 				continue
 			}
-			if allowed == nil || !allowed.IsAllowed(alias) {
+			if !e.Allowed.IsAllowed(alias) || e.Blacklisted.IsBlocked(alias) {
 				continue
 			}
 			if _, ok := seen[alias]; ok {
@@ -114,7 +111,7 @@ func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider)
 			out = append(out, alias)
 		}
 		for _, m := range e.Allowed {
-			if m == "*" || schemas.IsRegexEntry(m) || blacklisted.IsBlocked(m) {
+			if m == "*" || schemas.IsRegexEntry(m) || e.Blacklisted.IsBlocked(m) {
 				continue
 			}
 			if _, ok := seen[m]; ok {
@@ -127,7 +124,7 @@ func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider)
 	return out
 }
 
-func (mc *ModelCatalog) appendAllowedDatasheetModels(out []string, models []string, allowed schemas.WhiteList, blacklisted schemas.BlackList) []string {
+func (mc *ModelCatalog) appendAllowedDatasheetModels(provider schemas.ModelProvider, out []string, models []string, allowed schemas.WhiteList) []string {
 	if len(models) == 0 {
 		return out
 	}
@@ -139,10 +136,7 @@ func (mc *ModelCatalog) appendAllowedDatasheetModels(out []string, models []stri
 		if _, ok := seen[m]; ok {
 			continue
 		}
-		if blacklisted.IsBlocked(m) {
-			continue
-		}
-		if allowed != nil && !allowed.IsAllowed(m) {
+		if allowed != nil && !mc.keyconf.IsAllowed(provider, m) {
 			continue
 		}
 		seen[m] = struct{}{}
@@ -300,7 +294,7 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 		if _, ok := seen[p]; ok {
 			continue
 		}
-		if mc.keyconf.BlacklistedFor(p).IsBlocked(model) {
+		if !mc.keyconf.IsAllowed(p, model) {
 			continue
 		}
 		allowed := mc.keyconf.AllowedFor(p)

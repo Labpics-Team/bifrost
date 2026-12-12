@@ -268,10 +268,8 @@ func (c *Controller) maintain(ctx context.Context) error {
 		}
 	}
 	c.mu.Unlock()
-	for id, generation := range pending {
-		if err := c.retryReset(ctx, id, generation); err != nil {
-			return err
-		}
+	if err := c.retryResets(ctx, pending); err != nil {
+		return err
 	}
 	c.flushDiagnostics()
 	if err := c.reconcileCooldowns(ctx); err != nil {
@@ -339,21 +337,22 @@ func (c *Controller) Start(ctx context.Context, logger schemas.Logger) {
 				case <-ctx.Done():
 					return
 				case <-timer.C:
-					writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					err := c.maintain(writeCtx)
-					interval := time.Duration(c.Config().SnapshotIntervalSeconds) * time.Second
-					if err == nil && time.Since(lastCheckpoint) >= interval {
-						err = c.Checkpoint(writeCtx)
-						if err == nil {
-							lastCheckpoint = time.Now()
-						}
-					}
-					cancel()
-					if err != nil && logger != nil {
-						logger.Warn("[Routing] adaptive state maintenance failed: %v", err)
-					}
-					timer.Reset(min(30*time.Second, interval))
+				case <-c.resetWake:
 				}
+				writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err := c.maintain(writeCtx)
+				interval := time.Duration(c.Config().SnapshotIntervalSeconds) * time.Second
+				if err == nil && time.Since(lastCheckpoint) >= interval {
+					err = c.Checkpoint(writeCtx)
+					if err == nil {
+						lastCheckpoint = time.Now()
+					}
+				}
+				cancel()
+				if err != nil && logger != nil {
+					logger.Warn("[Routing] adaptive state maintenance failed: %v", err)
+				}
+				timer.Reset(min(30*time.Second, interval))
 			}
 		}()
 	})

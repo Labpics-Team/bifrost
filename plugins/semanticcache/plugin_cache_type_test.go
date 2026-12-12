@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -641,8 +642,8 @@ func TestPrewarmChangesParamsHash(t *testing.T) {
 		if hashOf(reqType, `{"ttl":"30m","prewarm":true}`) == hashOf(reqType, `{"ttl":"30m"}`) {
 			t.Errorf("%s: prewarm and real request share a params hash", reqType)
 		}
-		if hashOf(reqType, `{"ttl":"30m","prewarm":false}`) != hashOf(reqType, `{"ttl":"30m"}`) {
-			t.Errorf("%s: prewarm=false must hash like an omitted prewarm", reqType)
+		if hashOf(reqType, `{"ttl":"30m","prewarm":false}`) == hashOf(reqType, `{"ttl":"30m"}`) {
+			t.Errorf("%s: explicit prewarm=false must preserve the native parameter shape", reqType)
 		}
 		if hashOf(reqType, `{"comparison_response_id":"resp_a"}`) == hashOf(reqType, `{"comparison_response_id":"resp_b"}`) {
 			t.Errorf("%s: different comparison_response_id values share a params hash", reqType)
@@ -725,6 +726,29 @@ func TestResponsesThatMustReachProviderBypassSemanticCache(t *testing.T) {
 	}
 }
 
+// A safeguard classifier call judges one tool call, and its prompts differ only
+// in a short transcript, so a cached verdict would be replayed for a different call.
+func TestPreLLMHookSkipsCacheForSafeguardClassifier(t *testing.T) {
+	plugin := &Plugin{
+		config: getDefaultTestConfig(),
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		store:  newDirectFastPathStore(),
+	}
+	for _, stage := range []int{1, 2} {
+		chatReq := CreateBasicChatRequest("Review this tool call", 0, 64)
+		chatReq.SafeguardStage = stage
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: chatReq}
+		ctx := CreateContextWithCacheKeyAndType(t, fmt.Sprintf("safeguard-stage-%d", stage), CacheTypeDirect)
+		if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit != nil {
+			t.Fatalf("stage %d: PreLLMHook shortCircuit=%v err=%v", stage, shortCircuit, err)
+		}
+		requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		if state := plugin.getCacheState(requestID); state != nil {
+			t.Errorf("stage %d: classifier call must skip caching, got state with ParamsHash=%q", stage, state.ParamsHash)
+		}
+	}
+}
+
 // runDirectSearchForTest is a small helper for the unit tests that directly
 // exercise performDirectSearch. It builds the metadata + paramsHash + state
 // the way PreLLMHook would and then calls the search.
@@ -744,7 +768,7 @@ func runDirectSearchForTest(t *testing.T, plugin *Plugin, ctx *schemas.BifrostCo
 		t.Fatalf("hashMap failed: %v", err)
 	}
 	state.ParamsHash = paramsHash
-	sc, err := plugin.performDirectSearch(ctx, state, req, cacheKey, metadata, paramsHash)
+	sc, err := plugin.performDirectSearch(ctx, state, req, cacheKey, paramsHash)
 	return state, sc, err
 }
 

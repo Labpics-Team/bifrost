@@ -777,6 +777,18 @@ func TestRegexEntries_AggregateKeepsExactNamesNextToRegex(t *testing.T) {
 	}
 }
 
+func TestRegexEntries_CatalogPreservesDistinctPatternText(t *testing.T) {
+	s, _ := newStoreFromFixture(map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{
+			ID: "key-1", Models: schemas.WhiteList{"regex:(?-i:A)", "regex:(?-i:a)"},
+			BlacklistedModels: schemas.BlackList{"regex:regex:.*"},
+		}},
+	})
+	if !s.IsAllowed(schemas.OpenAI, "A") || !s.IsAllowed(schemas.OpenAI, "a") {
+		t.Fatal("catalog must apply patterns to model names and keep distinct pattern entries")
+	}
+}
+
 func TestResolveAliasPatternFallback(t *testing.T) {
 	s, _ := newStoreFromFixture(map[schemas.ModelProvider][]schemas.Key{
 		schemas.Bedrock: {
@@ -839,5 +851,16 @@ func TestResolveAliasPatternSkipsKeysThatCannotServe(t *testing.T) {
 		if got != want {
 			t.Errorf("ResolveAlias(%q) = %q, want %q", model, got, want)
 		}
+	}
+}
+
+func TestBlacklistIntersectionCountsEachKeyOnce(t *testing.T) {
+	s := New(nil)
+	s.SetProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "blocked", Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"model-Σ", "model-ς"}},
+		{ID: "allowed", Models: schemas.WhiteList{"*"}},
+	})
+	if s.BlacklistedFor(schemas.OpenAI).IsBlocked("model-σ") || !s.IsAllowed(schemas.OpenAI, "model-σ") {
+		t.Fatal("two spellings on one key counted as two blocking keys")
 	}
 }

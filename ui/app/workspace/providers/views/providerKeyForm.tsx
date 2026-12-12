@@ -26,7 +26,7 @@ interface Props {
 
 // Create a simple form schema using only ModelProviderKeySchema
 const providerKeyFormSchema = z.object({
-	key: modelProviderKeySchema,
+	key: modelProviderKeySchema.safeExtend({ name: z.string() }),
 });
 
 type ProviderKeyFormValues = z.infer<typeof modelProviderKeySchema>;
@@ -35,10 +35,12 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const hasUpdateProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
+	const hasCreateProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Create);
 	const [createProviderKey, { isLoading: isCreatingProviderKey }] = useCreateProviderKeyMutation();
 	const [updateProviderKey, { isLoading: isUpdatingProviderKey }] = useUpdateProviderKeyMutation();
 	const { data: keys = [] } = useGetProviderKeysQuery(provider.name);
 	const isEditing = keyId !== null;
+	const hasWriteProviderAccess = isEditing ? hasUpdateProviderAccess : hasCreateProviderAccess;
 	const currentKey = keyId ? keys.find((k) => k.id === keyId) : undefined;
 
 	const form = useForm({
@@ -72,7 +74,7 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 	}, [isEditing, form]);
 
 	const getTooltipContent = useCallback(() => {
-		if (!hasUpdateProviderAccess) {
+		if (!hasWriteProviderAccess) {
 			return t("providers.noPermissionModifyKeys");
 		}
 		if (!form.formState.isValid && form.formState.errors.root?.message) {
@@ -82,7 +84,7 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 			return t("providers.noChanges");
 		}
 		return null;
-	}, [form?.formState.errors, form?.formState.isValid, form?.formState.isDirty, hasUpdateProviderAccess, t]);
+	}, [form?.formState.errors, form?.formState.isValid, form?.formState.isDirty, hasWriteProviderAccess, t]);
 
 	const onSubmit = (value: any) => {
 		if (isEditing && !currentKey) return;
@@ -139,7 +141,7 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 									<span>
 										<Button
 											type="submit"
-											disabled={!form.formState.isDirty || !hasUpdateProviderAccess}
+											disabled={!form.formState.isDirty || !hasWriteProviderAccess}
 											isLoading={form.formState.isSubmitting || isCreatingProviderKey || isUpdatingProviderKey}
 											data-testid="key-save-btn"
 										>

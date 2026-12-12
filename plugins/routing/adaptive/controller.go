@@ -82,6 +82,7 @@ type Controller struct {
 	providerRevisions  map[schemas.ModelProvider]string
 	providerChecks     map[routeID]providerCheck
 	pendingResets      map[routeID]uint64
+	resetWake          chan struct{}
 	pendingDiagnostics map[routeID]pendingDiagnostic
 	resetSequence      uint64
 	incidents          map[routeID]*Incident
@@ -107,6 +108,7 @@ func New(config Config) *Controller {
 	c := &Controller{routes: make(map[routeID]*route), conditions: make(map[routeID]*condition), releasedHolds: make(map[routeID]releasedHold), keyStates: make(map[routeID]*keyState), incidents: make(map[routeID]*Incident), persistence: PersistenceStatus{Healthy: true}, now: time.Now}
 	c.providerRevisions = make(map[schemas.ModelProvider]string)
 	c.pendingResets = make(map[routeID]uint64)
+	c.resetWake = make(chan struct{}, 1)
 	c.config.store(config)
 	c.enabled.Store(true)
 	return c

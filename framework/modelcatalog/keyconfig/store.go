@@ -331,10 +331,9 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 		allModelsAllowed bool
 		enabledKeysCount int
 		allowed          schemas.WhiteList
-		// blacklistAgg accumulates the cross-key blacklist intersection. Keyed by
-		// lowercased model for case-insensitive counting; name holds the original
-		// casing of the first key that blacklisted it, so the emitted blacklist
-		// preserves casing like allowed does.
+		allowedSeen      = make(map[string]struct{})
+		// blacklistAgg accumulates the cross-key blacklist intersection. Name
+		// preserves the representation of the first key that blocked an entry.
 		blacklistAgg = make(map[string]struct {
 			count int
 			name  string
@@ -365,26 +364,32 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 		}
 		enabledKeysCount++
 
+		keyBlacklist := make(map[string]struct{}, len(key.BlacklistedModels))
 		for _, m := range key.BlacklistedModels {
-			lower := strings.ToLower(m)
-			agg := blacklistAgg[lower]
+			identity := schemas.ListEntryIdentity(m)
+			if _, counted := keyBlacklist[identity]; counted {
+				continue
+			}
+			keyBlacklist[identity] = struct{}{}
+			agg := blacklistAgg[identity]
 			if agg.count == 0 {
 				agg.name = m
 			}
 			agg.count++
-			blacklistAgg[lower] = agg
+			blacklistAgg[identity] = agg
 		}
 
 		if key.Models.IsUnrestricted() {
 			allModelsAllowed = true
 		} else {
 			for _, m := range key.Models {
-				if key.BlacklistedModels.IsBlocked(m) {
+				if !schemas.IsRegexEntry(m) && key.BlacklistedModels.IsBlocked(m) {
 					continue
 				}
-				// Literal dedup: a regex entry from another key must not swallow an exact name.
-				if !slices.ContainsFunc(allowed, func(s string) bool { return strings.EqualFold(s, m) }) {
+				identity := schemas.ListEntryIdentity(m)
+				if _, exists := allowedSeen[identity]; !exists {
 					allowed = append(allowed, m)
+					allowedSeen[identity] = struct{}{}
 				}
 			}
 		}

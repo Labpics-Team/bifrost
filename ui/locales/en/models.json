@@ -1,5 +1,50 @@
 {
 	"providers": {
+		"bulk": {
+			"autoName": "Generated automatically",
+			"import": "Import keys",
+			"completed": "Key changes saved",
+			"failed": "Key operation failed",
+			"deleteTitle": "Delete {{count}} selected key?",
+			"deleteTitle_other": "Delete {{count}} selected keys?",
+			"deleteDescription": "The selected keys and their references will be removed. This cannot be undone.",
+			"selected": "Selected: {{count}}",
+			"selectionLimit": "Select up to {{limit}} keys per action.",
+			"clear": "Clear",
+			"actions": "Actions",
+			"enable": "Enable",
+			"disable": "Disable",
+			"search": "Search keys or models",
+			"filter": "Key status",
+			"all": "All statuses",
+			"disabled": "Disabled",
+			"selectAll": "Select all matching keys",
+			"selectKey": "Select {{name}}",
+			"keep": "Leave unchanged",
+			"replace": "Replace list",
+			"add": "Add entries",
+			"remove": "Remove entries",
+			"removeWildcard": "Select All Models to remove the wildcard, or replace the list.",
+			"mixed": "Mixed",
+			"emptyList": "None",
+			"batchApi": "Batch API access",
+			"serviceTier": "Service tier",
+			"format": "Format",
+			"textHelp": "One API key per line. Use JSON for provider-specific credentials.",
+			"csvHelp": "CSV header: value, name, weight, enabled, models, blacklisted_models, use_for_batch_api, service_tier, config. Only value is required; separate models with |. config accepts JSON.",
+			"jsonHelp": "An array of native key configurations or an object with defaults and keys. Entries can override shared defaults.",
+			"upload": "Choose a file",
+			"paste": "Paste keys",
+			"invalidImport": "Check the format, duplicates and weight. Up to {{limit}} keys (file up to {{megabytes}} MB).",
+			"defaults": "Shared defaults",
+			"defaultsHelp": "Individual settings from the file take precedence.",
+			"preview": "Preview: {{count}} key",
+			"preview_other": "Preview: {{count}} keys",
+			"editTitle": "Edit {{count}} key",
+			"editTitle_other": "Edit {{count}} keys",
+			"importDescription": "Add multiple keys to this provider in one operation.",
+			"editDescription": "Only changed fields will be applied to selected keys."
+		},
 		"title": "Providers",
 		"configuredProviders": "Configured Providers",
 		"selectProvider": "Select a provider",
@@ -143,7 +188,11 @@
 			"sendBackRawResponseHint": "Override per-request with header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Store Raw Request/Response",
 			"storeRawHelp": "Persist raw request and response payloads in log records.",
-			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Apply To",
+			"rawModeHelp": "Choose whether the raw request/response settings above apply to every request or only to requests that reached the provider and failed.",
+			"rawModeAll": "All requests",
+			"rawModeErrorsOnly": "Failed requests only"
 		},
 		"openaiConfig": "OpenAI Config",
 		"network": {
@@ -945,7 +994,8 @@
 				"addRule": "Add a rule, or choose Off to forward nothing"
 			}
 		},
-		"customBaseUrlRequired": "Base URL is required"
+		"customBaseUrlRequired": "Base URL is required",
+		"safeguardsClassifier": "Auto mode classifier"
 	},
 	"modelCatalog": {
 		"editInDatasheet": "Edit datasheet entry",
@@ -1645,6 +1695,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Output / standard speech audio token (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Input / custom speech audio token (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Output / custom speech audio token (Voice Live)",
+			"output_cost_per_avatar_second": "Output / avatar second",
+			"output_cost_per_custom_avatar_second": "Output / custom avatar second",
 			"output_cost_per_video_token": "Output / video token",
 			"input_cost_per_image_token": "Input / image token",
 			"input_cost_per_image": "Input / image",

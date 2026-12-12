@@ -85,7 +85,7 @@ describe("pricingFieldUnit", () => {
 	});
 
 	// Guards future additions: every catalogued field must resolve to a unit,
-	// and only the one known multiplier may be non-currency/non-token.
+	// and the known multiplier and character fields must retain their units.
 	it("resolves a unit for every catalogued pricing field", () => {
 		const byUnit: Record<string, string[]> = { token: [], currency: [], multiplier: [], character: [] };
 		for (const field of PRICING_FIELDS) {
@@ -93,7 +93,7 @@ describe("pricingFieldUnit", () => {
 			expect(byUnit[unit], `${field.key} resolved to unexpected unit ${unit}`).toBeDefined();
 			byUnit[unit].push(field.key);
 		}
-		expect(PRICING_FIELDS).toHaveLength(137);
+		expect(PRICING_FIELDS).toHaveLength(139);
 		expect(byUnit.multiplier).toEqual(["inference_geo_us_multiplier", "off_peak_cost_multiplier"]);
 		expect(byUnit.character).toEqual(["input_cost_per_character"]);
 		// Sanity: the split is real, not everything collapsing into one bucket.
@@ -132,6 +132,17 @@ describe("pricingFieldError", () => {
 	});
 });
 describe("request type groups", () => {
+	it.each(["output_cost_per_avatar_second", "output_cost_per_custom_avatar_second"])(
+		"offers %s as a per-second currency rate for chat and audio",
+		(key) => {
+			expect(PRICING_FIELDS.find((field) => field.key === key)).toMatchObject({
+				group: "audio",
+				requestTypeGroups: ["chat", "audio"],
+			});
+			expect(pricingFieldUnit(key)).toBe("currency");
+		},
+	);
+
 	// GPT Live bills voice time per second, so its overrides use the audio fields.
 	it("offers live under the audio group with per-second pricing", () => {
 		expect(REQUEST_TYPE_OPTIONS).toContain("live");

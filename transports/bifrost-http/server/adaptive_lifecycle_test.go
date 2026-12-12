@@ -48,6 +48,7 @@ func TestAdaptivePersistenceFailureDoesNotAbortNativeConfiguration(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
+				cfg.SetBifrostClient(server.Client)
 				defer server.Client.Shutdown()
 			}
 			if err := store.DB().Exec("CREATE TRIGGER fail_adaptive_commit BEFORE UPDATE ON adaptive_routing_state BEGIN SELECT RAISE(ABORT, 'adaptive unavailable'); END").Error; err != nil {
