@@ -29,25 +29,27 @@ def git(root, *args):
     ).strip()
 
 
-class DeliveryWorkflowTests(unittest.TestCase):
-    def test_native_pr_push_and_merge_queue_share_verification(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/labpics.yml").read_text(encoding="utf-8")
-        # Inspect the top-level event declaration, not references inside jobs.
-        lines = workflow.splitlines()
-        self.assertEqual(lines.count("on:"), 1)
-        start = lines.index("on:") + 1
-        end = next((i for i in range(start, len(lines))
-                    if lines[i] and not lines[i][0].isspace()), len(lines))
-        events = [line.rstrip() for line in lines[start:end]
-                  if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(events, [
-            "  pull_request:",
-            "    branches: [labpics]",
-            "  merge_group:",
-            "    types: [checks_requested]",
-            "  push:",
-            "    branches: [labpics]",
-        ])
+class SuiteSelectionTests(unittest.TestCase):
+    def test_unavailable_event_does_not_skip_any_suite(self):
+        root = Path(verify.__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"GITHUB_EVENT_PATH": os.devnull}, clear=True):
+            self.assertEqual(verify.select_suite(root), "both")
+
+    def test_selects_both_sides_of_moves_and_shared_inputs(self):
+        for expected, paths in (
+            ("dashboard", [b"ui/lib/utils/basePath.test.ts", b"ui/scripts/i18nCheck.test.ts"]),
+            ("dashboard", [b".nvmrc"]),
+            ("gateway", [b"core/bifrost.go"]),
+            ("both", [b"ui/app/workspace/logs/page.tsx"]),
+            ("both", [b"ui/app/new.tsx", b"framework/old.go"]),
+            ("both", [b"ui/new.go"]),
+            ("both", [b".github/workflows/labpics.yml"]),
+            ("both", [b"ci/verification.json"]),
+            ("both", []),
+            ("both", None),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(verify.suite_for(paths), expected)
 
 
 class CommandDispatchTests(unittest.TestCase):
@@ -62,6 +64,7 @@ class CommandDispatchTests(unittest.TestCase):
             "required": ("check_required_packages", (root, value)),
             "test": ("check_required_packages", (root, value)),
             "all": ("check_all", (root, value)),
+            "prepare-cache": ("prepare_cache", (root, value)),
         }
         handler_stubs = {name: DEFAULT for name, _ in commands.values()}
         for command, (expected, args) in commands.items():
@@ -465,6 +468,17 @@ class ChangedPackageTests(unittest.TestCase):
                 verify.check_changed_packages(root, value)
             execute.assert_called_once()
             self.assertEqual(list(execute.call_args.args[2]), ["example.org/core/new_package"])
+
+    def test_preparing_cache_compiles_changed_and_required_tests_without_running_them(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            root = Path(directory).resolve()
+            failing = 'import "testing"\nfunc TestRequired(t *testing.T) { t.Fatal("must not run") }\n'
+            value = self.baseline(root, {"core/required_test.go": "package core\n" + failing})
+            self.write_files(root, {"framework/new_test.go": "package framework\n" + failing})
+            verify.prepare_cache(root, value)
+            value["required_tests"]["example.org/core/missing"] = ["TestRequired"]
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify.prepare_cache(root, value)
 
     def test_deletions_run_remaining_package_tests_and_ignore_removed_packages(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):

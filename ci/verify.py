@@ -319,14 +319,54 @@ def check_all(root, manifest):
     check_required_corpus(root, env, modules, required)
 
 
+def prepare_cache(root, manifest):
+    """Populate the default branch's Go cache without running test binaries."""
+    env, modules = workspace(root)
+    packages = set(changed_test_packages(root, manifest, env, modules)) | manifest["required_tests"].keys()
+    subprocess.run(
+        ["go", "test", "-race", "-c", "-o", os.devnull, *sorted(packages)],
+        cwd=root, env=env, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+
+def suite_for(paths):
+    if not paths or any(path.startswith((b".github/", b"ci/")) for path in paths):
+        return "both"
+    dashboard = {path for path in paths if path.startswith(b"ui/") or path == b".nvmrc"}
+    if not dashboard:
+        return "gateway"
+    # TestWarpLogsPageParamsMatchTheLogsPage reads the dashboard source directly.
+    if dashboard != set(paths) or b"ui/app/workspace/logs/page.tsx" in dashboard:
+        return "both"
+    return "both" if any(path.endswith(b".go") for path in dashboard) else "dashboard"
+
+
+def select_suite(root):
+    sys.path.insert(0, str(root / ".github/scripts"))
+    import source_transition
+
+    transition = source_transition.from_ci(root)
+    try:
+        paths = source_transition.changed_paths(root, transition)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        paths = None
+    return suite_for(paths)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("workspace", "format", "changed", "required", "all", "unit", "test"))
+    parser.add_argument("command", choices=(
+        "workspace", "format", "changed", "required", "all", "unit", "test", "scope", "prepare-cache",
+    ))
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     try:
         manifest = load_manifest(root)
-        if args.command == "workspace":
+        if args.command == "scope":
+            print("suite=" + select_suite(root))
+        elif args.command == "prepare-cache":
+            prepare_cache(root, manifest)
+        elif args.command == "workspace":
             workspace(root)
         elif args.command == "format":
             check_format(root, manifest)
