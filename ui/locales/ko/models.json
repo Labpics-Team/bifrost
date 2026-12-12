@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "모든 키",
+			"availability": "활성 상태",
+			"allResults": "모든 결과",
+			"discovery": "모델 조회",
+			"discoverySuccess": "모델 조회 성공",
+			"discoveryFailed": "모델 조회 실패",
+			"discoveryUnknown": "미확인",
+			"resetFilters": "필터 초기화",
+			"dropHelp": "TXT, CSV 또는 JSON 파일을 여기에 놓으세요",
+			"pasteAlternative": "또는 키 붙여넣기",
 			"autoName": "자동 생성",
 			"import": "키 가져오기",
 			"completed": "변경 사항을 저장했습니다",

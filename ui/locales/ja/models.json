@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "すべてのキー",
+			"availability": "有効状態",
+			"allResults": "すべての結果",
+			"discovery": "モデルの取得",
+			"discoverySuccess": "取得成功",
+			"discoveryFailed": "取得失敗",
+			"discoveryUnknown": "未確認",
+			"resetFilters": "フィルターをリセット",
+			"dropHelp": "TXT、CSV、JSON ファイルをここにドロップ",
+			"pasteAlternative": "またはキーを貼り付け",
 			"autoName": "自動生成",
 			"import": "キーをインポート",
 			"completed": "変更を保存しました",

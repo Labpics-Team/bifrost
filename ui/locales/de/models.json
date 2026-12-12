@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "Alle Schlüssel",
+			"availability": "Verfügbarkeit",
+			"allResults": "Alle Ergebnisse",
+			"discovery": "Modellermittlung",
+			"discoverySuccess": "Modelle abgerufen",
+			"discoveryFailed": "Ermittlung fehlgeschlagen",
+			"discoveryUnknown": "Nicht geprüft",
+			"resetFilters": "Filter zurücksetzen",
+			"dropHelp": "TXT-, CSV- oder JSON-Datei hier ablegen",
+			"pasteAlternative": "Oder Schlüssel einfügen",
 			"autoName": "Automatisch generiert",
 			"import": "Schlüssel importieren",
 			"completed": "Änderungen gespeichert",

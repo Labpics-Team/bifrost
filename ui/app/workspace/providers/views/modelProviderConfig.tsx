@@ -27,30 +27,33 @@ export default function ModelProviderConfig({ provider, onRequestDelete }: Props
 	}, [provider.name, provider.custom_provider_config?.is_key_less]);
 
 	const editConfigButton = (
-		<div className="flex min-w-0 flex-wrap items-center gap-2">
+		<div className="flex shrink-0 items-center gap-2">
 			{onRequestDelete && hasDeleteProviderAccess && (
-				<Button
-					variant="outline"
-					onClick={onRequestDelete}
-					className="text-destructive hover:bg-destructive/10 hover:text-destructive size-9 px-0"
-					aria-label={t("providers.deleteProviderAria")}
-					data-testid="provider-delete-btn"
-				>
-					<Trash className="h-4 w-4" />
-				</Button>
+				<Tooltip>
+					<TooltipTrigger asChild>
+						<Button
+							variant="outline"
+							size="icon-sm"
+							onClick={onRequestDelete}
+							className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+							aria-label={t("providers.deleteProviderAria")}
+							data-testid="provider-delete-btn"
+						>
+							<Trash className="size-4" />
+						</Button>
+					</TooltipTrigger>
+					<TooltipContent>{t("providers.deleteProviderAria")}</TooltipContent>
+				</Tooltip>
 			)}
 			<Tooltip>
 				<TooltipTrigger asChild>
 					<Button
 						variant="outline"
-						className="size-9 px-0 @3xl/card-header:h-9 @3xl/card-header:w-auto @3xl/card-header:px-4"
+						size="icon-sm"
 						onClick={() => setShowConfigSheet(true)}
 						aria-label={hasUpdateProviderAccess ? t("providers.editConfigAria") : t("providers.viewConfigAria")}
 					>
 						<SettingsIcon className="h-4 w-4" />
-						<span className="hidden @3xl/card-header:inline">
-							{hasUpdateProviderAccess ? t("providers.editConfig") : t("providers.viewConfig")}
-						</span>
 					</Button>
 				</TooltipTrigger>
 				<TooltipContent>{hasUpdateProviderAccess ? t("providers.editConfig") : t("providers.viewConfig")}</TooltipContent>

@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "所有金鑰",
+			"availability": "啟用狀態",
+			"allResults": "所有結果",
+			"discovery": "模型取得",
+			"discoverySuccess": "模型已取得",
+			"discoveryFailed": "取得失敗",
+			"discoveryUnknown": "尚未檢查",
+			"resetFilters": "重設篩選",
+			"dropHelp": "將 TXT、CSV 或 JSON 檔案拖曳到這裡",
+			"pasteAlternative": "或貼上金鑰",
 			"autoName": "自動產生",
 			"import": "匯入金鑰",
 			"completed": "金鑰變更已儲存",

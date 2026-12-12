@@ -170,11 +170,13 @@ test.describe("Provider Key Management", () => {
     const sheet = page.getByTestId("provider-key-bulk-sheet");
     const source = sheet.getByTestId("bulk-key-source");
     const submit = sheet.getByTestId("submit-provider-key-import");
-    await sheet.getByTestId("bulk-key-file").setInputFiles({
-      name: "old.json",
-      mimeType: "application/json",
-      buffer: Buffer.from('["old-synthetic-secret"]'),
+    const droppedFile = await page.evaluateHandle(() => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(['["old-synthetic-secret"]'], "old.json", { type: "application/json" }));
+      return transfer;
     });
+    await sheet.getByTestId("bulk-key-dropzone").dispatchEvent("drop", { dataTransfer: droppedFile });
+    await droppedFile.dispose();
     await expect(sheet.getByRole("status")).toBeVisible();
     await expect(submit).toBeDisabled();
     await source.fill("new-synthetic-first\nnew-synthetic-second");
@@ -227,6 +229,13 @@ test.describe("Provider Key Management", () => {
       await expect(sheet).not.toBeVisible({ timeout: 30000 });
 
       await search.fill(marker);
+      await expect(rows).toHaveCount(100);
+      const availability = page.getByTestId("provider-key-filter");
+      await availability.click();
+      await page.getByRole("option", { name: "Enabled", exact: true }).click();
+      await expect(rows).toHaveCount(0);
+      await availability.click();
+      await page.getByRole("option", { name: "Disabled", exact: true }).click();
       await expect(rows).toHaveCount(100);
       await rows.first().scrollIntoViewIfNeeded();
       const first = await rows.first().boundingBox();
