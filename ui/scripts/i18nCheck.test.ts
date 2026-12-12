@@ -110,28 +110,31 @@ afterAll(() => {
 });
 
 describe("literal scan", () => {
-	const result = () => run("--literals");
+	let scan: ReturnType<typeof run>;
+
+	beforeAll(() => {
+		scan = run("--literals");
+	});
 
 	it("flags hardcoded validation messages, including quoted property names", () => {
-		const list = found(result(), "app/literals.tsx");
+		const list = found(scan, "app/literals.tsx");
 		expect(list).toContain("validation:Name is required");
 		expect(list).toContain("validation:Quoted message");
 		expect(list).not.toContain("validation:validation.required");
 	});
 
 	it("flags bare toast() calls and JSX text but not translated calls", () => {
-		const list = found(result(), "app/literals.tsx");
+		const list = found(scan, "app/literals.tsx");
 		expect(list).toContain("toast:Saved changes");
 		expect(list).toContain("jsx-text:Hello there");
 		expect(list.some((entry: string) => entry.includes("saved") && !entry.includes("Saved"))).toBe(false);
 	});
 
 	it("honours i18n-ignore", () => {
-		expect(found(result(), "app/ignored.tsx")).toEqual([]);
+		expect(found(scan, "app/ignored.tsx")).toEqual([]);
 	});
 
 	it("excludes developer tooling and locale registration on every platform", () => {
-		const scan = result();
 		expect(Object.keys(scan.literals)).not.toContain("app/pprof/page.tsx");
 		expect(Object.keys(scan.literals)).not.toContain("components/devProfiler.tsx");
 		expect(Object.keys(scan.literals)).not.toContain("lib/i18n/index.ts");
@@ -144,36 +147,40 @@ describe("literal scan", () => {
 });
 
 describe("locale scan", () => {
-	const issues = () => run("--locales").locales.de;
+	let scan: ReturnType<typeof run>;
+
+	beforeAll(() => {
+		scan = run("--locales");
+	});
 
 	it("reports a Trans tag that a translation dropped", () => {
-		expect(issues().tags.some((entry: string) => entry.startsWith("common:bold"))).toBe(true);
+		expect(scan.locales.de.tags.some((entry: string) => entry.startsWith("common:bold"))).toBe(true);
 	});
 
 	it("checks named Trans component tags for keys rendered with <Trans components>", () => {
-		expect(issues().tags.some((entry: string) => entry.startsWith("common:named"))).toBe(true);
+		expect(scan.locales.de.tags.some((entry: string) => entry.startsWith("common:named"))).toBe(true);
 	});
 
 	it("leaves literal angle-bracket text alone", () => {
-		expect(issues().tags.some((entry: string) => entry.startsWith("common:literalAngle"))).toBe(false);
+		expect(scan.locales.de.tags.some((entry: string) => entry.startsWith("common:literalAngle"))).toBe(false);
 	});
 
 	it("reports empty translations, including blank array items", () => {
-		expect(issues().empty).toEqual(expect.arrayContaining(["common:blank", "common:list"]));
+		expect(scan.locales.de.empty).toEqual(expect.arrayContaining(["common:blank", "common:list"]));
 	});
 
 	it("reports keys defined twice in one file", () => {
 		// Duplicates are reported under the language whose file holds them.
-		expect(run("--locales").locales.en.duplicates).toContain("dup:a");
+		expect(scan.locales.en.duplicates).toContain("dup:a");
 	});
 
 	it("lets a singular plural form drop the count", () => {
-		const all = Object.values(issues()).flat() as string[];
+		const all = Object.values(scan.locales.de).flat() as string[];
 		expect(all.some((entry) => entry.startsWith("common:day_one"))).toBe(false);
 	});
 
 	it("exits non-zero when anything is reported", () => {
-		expect(run("--locales").status).toBe(1);
+		expect(scan.status).toBe(1);
 	});
 });
 

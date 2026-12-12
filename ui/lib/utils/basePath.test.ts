@@ -73,11 +73,11 @@ describe("root-absolute asset references", () => {
 			for (const entry of readdirSync(join(uiRoot, dir), { recursive: true, withFileTypes: true })) {
 				if (!entry.isFile() || !/\.tsx?$/.test(entry.name) || /\.test\.tsx?$/.test(entry.name)) continue;
 				const file = join(entry.parentPath, entry.name);
-				readFileSync(file, "utf8")
-					.split("\n")
-					.forEach((line, i) => {
-						if (rootAbsolute.test(line)) offenders.push(`${file.slice(uiRoot.length + 1)}:${i + 1}`);
-					});
+				const source = readFileSync(file, "utf8");
+				if (!rootAbsolute.test(source)) continue;
+				source.split("\n").forEach((line, i) => {
+					if (rootAbsolute.test(line)) offenders.push(`${file.slice(uiRoot.length + 1)}:${i + 1}`);
+				});
 			}
 		}
 		expect(offenders).toEqual([]);
