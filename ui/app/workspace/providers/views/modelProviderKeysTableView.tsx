@@ -422,13 +422,13 @@ export default function ModelProviderKeysTableView({ provider, className, header
 						>
 							<SelectTrigger
 								size="sm"
-								className="min-w-36"
+								className="w-52 max-w-full"
 								aria-label={t("providers.bulk.discovery")}
 								data-testid="provider-key-discovery-filter"
 							>
-								<SelectValue>{discovery === "all" ? t("providers.bulk.discovery") : undefined}</SelectValue>
+								<SelectValue />
 							</SelectTrigger>
-							<SelectContent className="min-w-52">
+							<SelectContent>
 								<SelectItem value="all">{t("providers.bulk.allResults")}</SelectItem>
 								<SelectItem value="success">{t("providers.bulk.discoverySuccess")}</SelectItem>
 								<SelectItem value="list_models_failed">{t("providers.bulk.discoveryFailed")}</SelectItem>
