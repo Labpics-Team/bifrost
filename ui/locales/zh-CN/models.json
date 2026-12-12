@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "所有密钥",
+			"availability": "启用状态",
+			"allResults": "所有结果",
+			"discovery": "模型获取",
+			"discoverySuccess": "模型已获取",
+			"discoveryFailed": "获取失败",
+			"discoveryUnknown": "未检查",
+			"resetFilters": "重置筛选",
+			"dropHelp": "将 TXT、CSV 或 JSON 文件拖到这里",
+			"pasteAlternative": "或粘贴密钥",
 			"autoName": "自动生成",
 			"import": "导入密钥",
 			"completed": "密钥更改已保存",

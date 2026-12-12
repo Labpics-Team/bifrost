@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "Todas las claves",
+			"availability": "Disponibilidad",
+			"allResults": "Todos los resultados",
+			"discovery": "Obtención de modelos",
+			"discoverySuccess": "Modelos obtenidos",
+			"discoveryFailed": "Error al obtener modelos",
+			"discoveryUnknown": "Sin comprobar",
+			"resetFilters": "Restablecer filtros",
+			"dropHelp": "Arrastra aquí un archivo TXT, CSV o JSON",
+			"pasteAlternative": "O pega las claves",
 			"autoName": "Generado automáticamente",
 			"import": "Importar claves",
 			"completed": "Cambios guardados",

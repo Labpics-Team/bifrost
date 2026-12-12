@@ -37,6 +37,7 @@ import { BulkProviderKeySheet } from "../dialogs/bulkProviderKeySheet";
 import AddNewKeySheet from "../dialogs/addNewKeySheet";
 import { useTranslation } from "react-i18next";
 import { MAX_PROVIDER_KEY_BATCH_SIZE } from "./providerKeyImport";
+import { matchesProviderKey, type KeyAvailability, type KeyDiscovery } from "./providerKeyFilter";
 
 interface Props {
 	className?: string;
@@ -68,6 +69,7 @@ function ProviderKeyActionsMenu({
 				<Button
 					onClick={(e) => e.stopPropagation()}
 					variant="ghost"
+					size="icon-sm"
 					aria-label={t("providers.keyActions")}
 					data-testid="key-actions-trigger"
 				>
@@ -129,24 +131,15 @@ export default function ModelProviderKeysTableView({ provider, className, header
 	const [batchProviderKeys, { isLoading: isBatchPending }] = useBatchProviderKeysMutation();
 	const [selected, setSelected] = useState<Set<string>>(new Set());
 	const [search, setSearch] = useState("");
-	const [filter, setFilter] = useState("all");
+	const [availability, setAvailability] = useState<KeyAvailability>("all");
+	const [discovery, setDiscovery] = useState<KeyDiscovery>("all");
 	const [batchSheet, setBatchSheet] = useState<{ mode: "import" } | { mode: "edit"; keys: ModelProviderKey[] } | null>(null);
 	const [deleteSelection, setDeleteSelection] = useState<string[] | null>(null);
 	const batchInFlight = useRef(false);
 	const drag = useRef<{ order: string[]; last: string; checked: boolean } | null>(null);
 	const anchor = useRef<string | null>(null);
-	const visible = keys.filter((key) => {
-		const matches =
-			!search.trim() || [key.name, ...(key.models ?? [])].some((value) => value.toLowerCase().includes(search.trim().toLowerCase()));
-		const enabled = key.enabled !== false;
-		return (
-			matches &&
-			(filter === "all" ||
-				(filter === "enabled" && enabled) ||
-				(filter === "disabled" && !enabled) ||
-				(filter === "failed" && key.status === "list_models_failed"))
-		);
-	});
+	const visible = keys.filter((key) => matchesProviderKey(key, search, availability, discovery));
+	const filtersActive = Boolean(search.trim() || availability !== "all" || discovery !== "all");
 	const visibleIds = visible.map((key) => key.id);
 	const selectedKeys = visible.filter((key) => selected.has(key.id));
 	const ids = selectedKeys.map((key) => key.id);
@@ -333,64 +326,54 @@ export default function ModelProviderKeysTableView({ provider, className, header
 					providerName={providerName}
 				/>
 			)}
-			<CardHeader className="mb-4 px-0">
-				<CardTitle className="flex flex-col items-stretch gap-3 md:flex-row md:items-center md:justify-between">
-					<div className="flex items-center gap-2">{t("providers.configuredEntities", { entities: entityLabelPlural })}</div>
-					<div className="flex min-w-0 flex-wrap items-center gap-2">
+			<CardHeader className="mb-4 flex flex-wrap items-center justify-between gap-3 px-0">
+				<CardTitle>{t("providers.configuredEntities", { entities: entityLabelPlural })}</CardTitle>
+				<div className="flex flex-wrap items-center justify-end gap-2" data-testid="provider-header-actions">
+					<div className="flex shrink-0 items-center gap-2">
 						{headerActions}
-						{hasCreateProviderAccess ? (
+						{hasCreateProviderAccess && (
 							<Tooltip>
 								<TooltipTrigger asChild>
 									<Button
 										variant="outline"
-										className="size-9 px-0 @3xl/card-header:h-9 @3xl/card-header:w-auto @3xl/card-header:px-4"
+										size="icon-sm"
 										disabled={isRefreshing}
 										data-testid="provider-refresh-models"
 										aria-label={isRefreshingProvider ? t("providers.refreshingModelList") : t("providers.refreshModelList")}
 										onClick={handleRefreshProviderModels}
 									>
-										<RefreshCwIcon className={cn("h-4 w-4", isRefreshingProvider && "animate-spin")} />
-										<span className="hidden @3xl/card-header:inline">
-											{isRefreshingProvider ? t("providers.refreshing") : t("providers.refreshModelList")}
-										</span>
+										<RefreshCwIcon className={cn("size-4", isRefreshingProvider && "animate-spin")} />
 									</Button>
 								</TooltipTrigger>
 								<TooltipContent className="max-w-xs">{t("providers.refreshTooltip")}</TooltipContent>
 							</Tooltip>
-						) : null}
-						{!isKeyless && hasCreateProviderAccess && (
+						)}
+					</div>
+					{!isKeyless && hasCreateProviderAccess && (
+						<div className="flex flex-wrap items-center gap-2">
 							<Button
 								variant="outline"
+								size="sm"
 								disabled={busy}
 								onClick={() => setBatchSheet({ mode: "import" })}
 								data-testid="import-provider-keys"
 							>
-								<UploadIcon className="h-4 w-4" />
+								<UploadIcon className="size-4" />
 								{t("providers.bulk.import")}
 							</Button>
-						)}
-
-						{!isKeyless && hasCreateProviderAccess ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<Button
-										disabled={busy}
-										data-testid="add-key-btn"
-										aria-label={t("providers.addEntity", { entity: EntityLabel })}
-										className="size-9 px-0 @3xl/card-header:h-9 @3xl/card-header:w-auto @3xl/card-header:px-4"
-										onClick={() => {
-											handleAddKey();
-										}}
-									>
-										<PlusIcon className="h-4 w-4" />
-										<span className="hidden @3xl/card-header:inline">{t("providers.addEntity", { entity: EntityLabel })}</span>
-									</Button>
-								</TooltipTrigger>
-								<TooltipContent>{t("providers.addEntity", { entity: EntityLabel })}</TooltipContent>
-							</Tooltip>
-						) : null}
-					</div>
-				</CardTitle>
+							<Button
+								size="sm"
+								disabled={busy}
+								data-testid="add-key-btn"
+								aria-label={t("providers.addEntity", { entity: entityLabel })}
+								onClick={handleAddKey}
+							>
+								<PlusIcon className="size-4" />
+								{t("providers.addEntity", { entity: entityLabel })}
+							</Button>
+						</div>
+					)}
+				</div>
 			</CardHeader>
 			{isKeyless ? (
 				<div className="text-muted-foreground flex flex-col items-center justify-center gap-2 rounded-sm border py-10 text-center text-sm">
@@ -398,125 +381,164 @@ export default function ModelProviderKeysTableView({ provider, className, header
 					<p>{t("providers.editConfigHint")}</p>
 				</div>
 			) : (
-				<div className="flex w-full flex-col gap-2 rounded-sm border">
-					<div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-						{ids.length > 0 ? (
-							<>
-								<div className="flex items-center gap-2 text-sm">
-									<span className="font-medium">{t("providers.bulk.selected", { count: ids.length })}</span>
-									<Button
-										variant="ghost"
-										data-testid="clear-provider-key-selection"
-										size="icon"
-										className="size-7"
-										aria-label={t("providers.bulk.clear")}
-										onClick={clearSelection}
-										disabled={busy}
-									>
-										<XIcon className="size-4" />
-									</Button>
-									{selectionOverLimit && (
-										<span role="status" className="text-muted-foreground">
-											{t("providers.bulk.selectionLimit", { limit: MAX_PROVIDER_KEY_BATCH_SIZE })}
-										</span>
-									)}
-								</div>
-								<div className="flex flex-wrap items-center gap-1">
-									{hasUpdateProviderAccess && (
-										<Button
-											variant="outline"
-											size="sm"
-											disabled={batchActionsDisabled}
-											onClick={() => setBatchSheet({ mode: "edit", keys: selectedKeys })}
-											data-testid="edit-provider-keys"
-										>
-											<PencilIcon className="size-4" />
-											{tc("edit")}
-										</Button>
-									)}
-									{(hasCreateProviderAccess || hasUpdateProviderAccess) && (
-										<DropdownMenu>
-											<DropdownMenuTrigger asChild>
-												<Button variant="outline" size="sm" disabled={batchActionsDisabled} data-testid="provider-key-batch-actions">
-													{t("providers.bulk.actions")}
-												</Button>
-											</DropdownMenuTrigger>
-											<DropdownMenuContent align="end">
-												{hasUpdateProviderAccess && (
-													<>
-														<DropdownMenuItem
-															data-testid="enable-provider-key-selection"
-															onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: true } })}
-														>
-															{t("providers.bulk.enable")}
-														</DropdownMenuItem>
-														<DropdownMenuItem
-															data-testid="disable-provider-key-selection"
-															onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: false } })}
-														>
-															{t("providers.bulk.disable")}
-														</DropdownMenuItem>
-													</>
-												)}
-												{hasCreateProviderAccess && (
-													<DropdownMenuItem
-														data-testid="refresh-provider-key-selection"
-														disabled={!selectedKeys.some((key) => key.enabled !== false)}
-														onSelect={() => void runBatch({ action: "refresh", ids })}
-													>
-														{t("providers.refreshModelList")}
-													</DropdownMenuItem>
-												)}
-											</DropdownMenuContent>
-										</DropdownMenu>
-									)}
-									{hasDeleteProviderAccess && (
-										<Button
-											variant="outline"
-											size="sm"
-											disabled={batchActionsDisabled}
-											onClick={() => setDeleteSelection(ids)}
-											data-testid="delete-provider-keys"
-										>
-											<TrashIcon className="size-4" />
-											{tc("delete")}
-										</Button>
-									)}
-								</div>
-							</>
-						) : (
-							<>
-								<Input
-									data-testid="provider-key-search"
-									className="h-8 max-w-64"
-									placeholder={t("providers.bulk.search")}
-									aria-label={t("providers.bulk.search")}
-									value={search}
-									onChange={(event) => {
-										clearSelection();
-										setSearch(event.target.value);
-									}}
-								/>
-								<Select
-									value={filter}
-									onValueChange={(value) => {
-										clearSelection();
-										setFilter(value);
-									}}
-								>
-									<SelectTrigger className="h-8 w-auto" aria-label={t("providers.bulk.filter")} data-testid="provider-key-filter">
-										<SelectValue />
-									</SelectTrigger>
-									<SelectContent>
-										<SelectItem value="all">{t("providers.bulk.all")}</SelectItem>
-										<SelectItem value="enabled">{t("providers.enabled")}</SelectItem>
-										<SelectItem value="disabled">{t("providers.bulk.disabled")}</SelectItem>
-										<SelectItem value="failed">{t("providers.keyStatusFailed")}</SelectItem>
-									</SelectContent>
-								</Select>
-							</>
+				<div className="flex w-full flex-col rounded-sm border">
+					<div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
+						<Input
+							data-testid="provider-key-search"
+							disabled={busy}
+							className="h-8 min-w-0 flex-1 basis-44"
+							placeholder={t("providers.bulk.search")}
+							aria-label={t("providers.bulk.search")}
+							value={search}
+							onChange={(event) => {
+								clearSelection();
+								setSearch(event.target.value);
+							}}
+						/>
+						<Select
+							value={availability}
+							disabled={busy}
+							onValueChange={(value) => {
+								clearSelection();
+								setAvailability(value as KeyAvailability);
+							}}
+						>
+							<SelectTrigger size="sm" className="min-w-32" aria-label={t("providers.bulk.availability")} data-testid="provider-key-filter">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">{t("providers.bulk.allKeys")}</SelectItem>
+								<SelectItem value="enabled">{t("providers.enabled")}</SelectItem>
+								<SelectItem value="disabled">{t("providers.bulk.disabled")}</SelectItem>
+							</SelectContent>
+						</Select>
+						<Select
+							value={discovery}
+							disabled={busy}
+							onValueChange={(value) => {
+								clearSelection();
+								setDiscovery(value as KeyDiscovery);
+							}}
+						>
+							<SelectTrigger
+								size="sm"
+								className="w-52 max-w-full"
+								aria-label={t("providers.bulk.discovery")}
+								data-testid="provider-key-discovery-filter"
+							>
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">{t("providers.bulk.allResults")}</SelectItem>
+								<SelectItem value="success">{t("providers.bulk.discoverySuccess")}</SelectItem>
+								<SelectItem value="list_models_failed">{t("providers.bulk.discoveryFailed")}</SelectItem>
+								<SelectItem value="unknown">{t("providers.bulk.discoveryUnknown")}</SelectItem>
+							</SelectContent>
+						</Select>
+						{filtersActive && (
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								aria-label={t("providers.bulk.resetFilters")}
+								title={t("providers.bulk.resetFilters")}
+								data-testid="reset-provider-key-filters"
+								disabled={busy}
+								onClick={() => {
+									clearSelection();
+									setSearch("");
+									setAvailability("all");
+									setDiscovery("all");
+								}}
+							>
+								<XIcon className="size-4" />
+							</Button>
 						)}
 					</div>
+					{ids.length > 0 && (
+						<div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+							<div className="flex items-center gap-2 text-sm">
+								<span className="font-medium">{t("providers.bulk.selected", { count: ids.length })}</span>
+								<Button
+									variant="ghost"
+									data-testid="clear-provider-key-selection"
+									size="icon"
+									className="size-7"
+									aria-label={t("providers.bulk.clear")}
+									onClick={clearSelection}
+									disabled={busy}
+								>
+									<XIcon className="size-4" />
+								</Button>
+								{selectionOverLimit && (
+									<span role="status" className="text-muted-foreground">
+										{t("providers.bulk.selectionLimit", { limit: MAX_PROVIDER_KEY_BATCH_SIZE })}
+									</span>
+								)}
+							</div>
+							<div className="flex flex-wrap items-center gap-1">
+								{hasUpdateProviderAccess && (
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={batchActionsDisabled}
+										onClick={() => setBatchSheet({ mode: "edit", keys: selectedKeys })}
+										data-testid="edit-provider-keys"
+									>
+										<PencilIcon className="size-4" />
+										{tc("edit")}
+									</Button>
+								)}
+								{(hasCreateProviderAccess || hasUpdateProviderAccess) && (
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<Button variant="outline" size="sm" disabled={batchActionsDisabled} data-testid="provider-key-batch-actions">
+												{t("providers.bulk.actions")}
+											</Button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent align="end">
+											{hasUpdateProviderAccess && (
+												<>
+													<DropdownMenuItem
+														data-testid="enable-provider-key-selection"
+														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: true } })}
+													>
+														{t("providers.bulk.enable")}
+													</DropdownMenuItem>
+													<DropdownMenuItem
+														data-testid="disable-provider-key-selection"
+														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: false } })}
+													>
+														{t("providers.bulk.disable")}
+													</DropdownMenuItem>
+												</>
+											)}
+											{hasCreateProviderAccess && (
+												<DropdownMenuItem
+													data-testid="refresh-provider-key-selection"
+													disabled={!selectedKeys.some((key) => key.enabled !== false)}
+													onSelect={() => void runBatch({ action: "refresh", ids })}
+												>
+													{t("providers.refreshModelList")}
+												</DropdownMenuItem>
+											)}
+										</DropdownMenuContent>
+									</DropdownMenu>
+								)}
+								{hasDeleteProviderAccess && (
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={batchActionsDisabled}
+										onClick={() => setDeleteSelection(ids)}
+										data-testid="delete-provider-keys"
+									>
+										<TrashIcon className="size-4" />
+										{tc("delete")}
+									</Button>
+								)}
+							</div>
+						</div>
+					)}
 
 					<Table className="w-full min-w-[560px] table-fixed" data-testid="keys-table">
 						<colgroup>
@@ -731,7 +753,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 															<span tabIndex={!isKeyEnabled ? 0 : undefined}>
 																<Button
 																	variant="ghost"
-																	size="icon"
+																	size="icon-sm"
 																	// A disabled key is never fetched, so refreshing it
 																	// would report a failure the user cannot act on.
 																	disabled={isRefreshing || !isKeyEnabled}

@@ -1,6 +1,16 @@
 {
 	"providers": {
 		"bulk": {
+			"allKeys": "Все ключи",
+			"availability": "Доступность",
+			"allResults": "Все результаты",
+			"discovery": "Получение моделей",
+			"discoverySuccess": "Модели получены",
+			"discoveryFailed": "Ошибка получения",
+			"discoveryUnknown": "Не проверено",
+			"resetFilters": "Сбросить фильтры",
+			"dropHelp": "Перетащите сюда файл TXT, CSV или JSON",
+			"pasteAlternative": "Или вставьте ключи",
 			"autoName": "Автоматическое имя",
 			"import": "Импорт ключей",
 			"completed": "Изменения ключей сохранены",

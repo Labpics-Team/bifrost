@@ -1,10 +1,11 @@
 import Provider from "@/components/provider";
 import { isWildcardList, ModelAccessSelector, summarizeModelAccess } from "@/components/modelAccess";
 import { Button } from "@/components/ui/button";
+import { FileDropzone } from "@/components/ui/fileDropzone";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
+import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { PROVIDER_SERVICE_TIERS } from "@/lib/constants/config";
@@ -52,9 +53,9 @@ function Choice({
 }) {
 	return (
 		<div className="space-y-2">
-			<Label>{label}</Label>
+			<Label htmlFor={testId}>{label}</Label>
 			<Select value={value} onValueChange={onChange} disabled={disabled}>
-				<SelectTrigger className="w-full" aria-label={label} data-testid={testId}>
+				<SelectTrigger id={testId} className="w-full" aria-label={label} data-testid={testId}>
 					<SelectValue />
 				</SelectTrigger>
 				<SelectContent>
@@ -179,7 +180,7 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 		hasBlockedWildcardRemoval(patch.models, hasAllowedWildcard) || hasBlockedWildcardRemoval(patch.blacklisted_models, hasBlockedWildcard);
 	return (
 		<>
-			<div className="grow space-y-5 overflow-y-auto px-4 py-4 md:px-8">
+			<SheetBody>
 				<Choice
 					label={t("providers.enabled") + ": " + summary(commonEnabled)}
 					testId="bulk-edit-enabled"
@@ -255,8 +256,8 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 						}
 					/>
 				)}
-			</div>
-			<div className="bg-card flex justify-end gap-2 border-t px-4 py-4 md:px-8">
+			</SheetBody>
+			<SheetFooter className="bg-card shrink-0 flex-row justify-end border-t px-4 py-4 md:px-6">
 				<Button variant="outline" data-testid="cancel-provider-key-edit" disabled={busy} onClick={onClose}>
 					{tc("cancel")}
 				</Button>
@@ -276,7 +277,7 @@ function BulkEdit({ provider, selected, busy, onClose, onSubmit }: Omit<Props, "
 				>
 					{tc("save")}
 				</Button>
-			</div>
+			</SheetFooter>
 		</>
 	);
 }
@@ -301,10 +302,15 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 	useEffect(() => cancelFileRead, [cancelFileRead]);
 	const readFile = (next: File) => {
 		cancelFileRead();
+		const name = next.name.toLowerCase();
+		if (next.size > MAX_PROVIDER_KEY_IMPORT_BYTES || !/\.(txt|csv|json)$/.test(name)) {
+			setFile((previous) => (previous?.reading ? null : previous));
+			setFileError(true);
+			return;
+		}
 		setSource("");
 		setFile(null);
-		setFileError(next.size > MAX_PROVIDER_KEY_IMPORT_BYTES);
-		if (next.size > MAX_PROVIDER_KEY_IMPORT_BYTES) return;
+		setFileError(false);
 
 		const reader = new FileReader();
 		fileRead.current = reader;
@@ -319,7 +325,6 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 			}
 			setSource(reader.result);
 			setFile({ name: next.name, reading: false });
-			const name = next.name.toLowerCase();
 			setFormat(name.endsWith(".json") ? "json" : name.endsWith(".csv") ? "csv" : "text");
 		};
 		reader.readAsText(next);
@@ -343,64 +348,69 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 	}, [source, format, weight, enabled, models, blocked]);
 	return (
 		<>
-			<div className="grow space-y-5 overflow-y-auto px-4 py-4 md:px-8">
-				<div className="space-y-2">
-					<Choice
-						label={t("providers.bulk.format")}
-						testId="bulk-import-format"
-						value={format}
-						disabled={busy}
-						onChange={(value) => {
-							cancelFileRead();
-							if (file?.reading) setFile(null);
-							setFormat(value as ImportFormat);
-							setFileError(false);
-						}}
-						options={[
-							["text", "TXT"],
-							["csv", "CSV"],
-							["json", "JSON"],
-						]}
-					/>
-					<p className="text-muted-foreground text-xs">
-						{t(format === "text" ? "providers.bulk.textHelp" : format === "csv" ? "providers.bulk.csvHelp" : "providers.bulk.jsonHelp")}
-					</p>
-					<Label htmlFor="bulk-key-file">{t("providers.bulk.upload")}</Label>
-					<Input
-						id="bulk-key-file"
-						data-testid="bulk-key-file"
-						type="file"
+			<SheetBody>
+				<div className="space-y-4">
+					<FileDropzone
+						inputId="bulk-key-file"
+						inputTestId="bulk-key-file"
+						testId="bulk-key-dropzone"
 						accept=".txt,.csv,.json"
+						label={t("providers.bulk.upload")}
+						hint={t("providers.bulk.dropHelp")}
 						disabled={busy}
-						onChange={(event) => {
-							const next = event.currentTarget.files?.[0];
-							event.currentTarget.value = "";
-							if (next) readFile(next);
-						}}
+						onFile={readFile}
+						onReject={() => setFileError(true)}
+						selected={
+							file
+								? {
+										name: file.name,
+										status: file.reading ? tc("loading") : undefined,
+										clearLabel: t("providers.bulk.clear"),
+										clearTestId: "clear-provider-key-file",
+										onClear: () => {
+											cancelFileRead();
+											setFile(null);
+											setFileError(false);
+											setSource("");
+										},
+									}
+								: undefined
+						}
 					/>
-					{file && (
-						<div className="flex items-center justify-between gap-2 text-sm">
-							<span className="truncate">{file.name}</span>
-							{file.reading && <span role="status">{tc("loading")}</span>}
-							<Button
-								data-testid="clear-provider-key-file"
-								variant="ghost"
-								size="sm"
+					<div className="space-y-2">
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							{!file || file.reading ? (
+								<Label htmlFor="bulk-key-source">{t("providers.bulk.pasteAlternative")}</Label>
+							) : (
+								<Label htmlFor="bulk-import-format">{t("providers.bulk.format")}</Label>
+							)}
+							<Select
+								value={format}
 								disabled={busy}
-								onClick={() => {
+								onValueChange={(value) => {
 									cancelFileRead();
-									setFile(null);
+									if (file?.reading) setFile(null);
+									setFormat(value as ImportFormat);
 									setFileError(false);
-									setSource("");
 								}}
 							>
-								{t("providers.bulk.clear")}
-							</Button>
+								<SelectTrigger
+									id="bulk-import-format"
+									size="sm"
+									className="min-w-24"
+									aria-label={t("providers.bulk.format")}
+									data-testid="bulk-import-format"
+								>
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									<SelectItem value="text">TXT</SelectItem>
+									<SelectItem value="csv">CSV</SelectItem>
+									<SelectItem value="json">JSON</SelectItem>
+								</SelectContent>
+							</Select>
 						</div>
-					)}
-					{(!file || file.reading) && (
-						<>
-							<Label htmlFor="bulk-key-source">{t("providers.bulk.paste")}</Label>
+						{(!file || file.reading) && (
 							<Textarea
 								id="bulk-key-source"
 								data-testid="bulk-key-source"
@@ -413,12 +423,17 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 								}}
 								autoComplete="off"
 								spellCheck={false}
-								rows={6}
+								rows={4}
 								disabled={busy}
 								className="font-mono text-xs"
 							/>
-						</>
-					)}
+						)}
+						{(!file || file.reading || parsed.error) && (
+							<p className="text-muted-foreground text-xs">
+								{t(format === "text" ? "providers.bulk.textHelp" : format === "csv" ? "providers.bulk.csvHelp" : "providers.bulk.jsonHelp")}
+							</p>
+						)}
+					</div>
 					{(fileError || parsed.error) && (
 						<p role="alert" className="text-destructive text-sm">
 							{t("providers.bulk.invalidImport", {
@@ -429,28 +444,32 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 					)}
 				</div>
 				<div className="space-y-4 border-t pt-4">
-					<h3 className="text-sm font-medium">{t("providers.bulk.defaults")}</h3>
-					<p className="text-muted-foreground text-xs">{t("providers.bulk.defaultsHelp")}</p>
-					<div className="flex items-center gap-3">
-						<Switch
-							id="bulk-import-enabled"
-							data-testid="bulk-import-enabled"
-							checked={enabled}
-							onCheckedChange={setEnabled}
-							disabled={busy}
-						/>
-						<Label htmlFor="bulk-import-enabled">{t("providers.enabled")}</Label>
+					<div className="space-y-1">
+						<h3 className="text-sm font-medium">{t("providers.bulk.defaults")}</h3>
+						<p className="text-muted-foreground text-xs">{t("providers.bulk.defaultsHelp")}</p>
 					</div>
-					<div className="space-y-2">
-						<Label htmlFor="bulk-import-weight">{t("providers.weight")}</Label>
-						<Input
-							id="bulk-import-weight"
-							data-testid="bulk-import-weight"
-							inputMode="decimal"
-							value={weight}
-							onChange={(event) => setWeight(event.target.value)}
-							disabled={busy}
-						/>
+					<div className="grid grid-cols-2 items-end gap-4">
+						<div className="space-y-2">
+							<Label htmlFor="bulk-import-weight">{t("providers.weight")}</Label>
+							<Input
+								id="bulk-import-weight"
+								data-testid="bulk-import-weight"
+								inputMode="decimal"
+								value={weight}
+								onChange={(event) => setWeight(event.target.value)}
+								disabled={busy}
+							/>
+						</div>
+						<div className="flex h-9 items-center gap-2">
+							<Switch
+								id="bulk-import-enabled"
+								data-testid="bulk-import-enabled"
+								checked={enabled}
+								onCheckedChange={setEnabled}
+								disabled={busy}
+							/>
+							<Label htmlFor="bulk-import-enabled">{t("providers.enabled")}</Label>
+						</div>
 					</div>
 					<ModelAccessSelector
 						data-testid="bulk-import-allowed-models"
@@ -488,8 +507,8 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 						</div>
 					</div>
 				)}
-			</div>
-			<div className="bg-card flex justify-end gap-2 border-t px-4 py-4 md:px-8">
+			</SheetBody>
+			<SheetFooter className="bg-card shrink-0 flex-row justify-end border-t px-4 py-4 md:px-6">
 				<Button variant="outline" data-testid="cancel-provider-key-import" disabled={busy} onClick={onClose}>
 					{tc("cancel")}
 				</Button>
@@ -500,9 +519,9 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 					aria-label={t("providers.bulk.import")}
 					onClick={() => onSubmit({ action: "import", keys: parsed.keys })}
 				>
-					{t("providers.bulk.import")} {parsed.keys.length || ""}
+					{t("providers.bulk.import")}
 				</Button>
-			</div>
+			</SheetFooter>
 		</>
 	);
 }
@@ -516,18 +535,20 @@ export function BulkProviderKeySheet(props: Props) {
 				if (!open && !props.busy) props.onClose();
 			}}
 		>
-			<SheetContent
-				className="overflow-hidden p-0 pt-4"
-				onInteractOutside={(event) => event.preventDefault()}
-				data-testid="provider-key-bulk-sheet"
-			>
-				<SheetHeader className="flex flex-col items-start py-4" headerClassName="mb-0 px-4 md:px-8" showCloseButton={!props.busy}>
-					<SheetTitle className="flex items-center gap-2">
-						<Provider provider={props.provider.name} size={24} />
+			<SheetContent className="overflow-hidden" onInteractOutside={(event) => event.preventDefault()} data-testid="provider-key-bulk-sheet">
+				<SheetHeader
+					className="flex-col items-start gap-1"
+					headerClassName="mb-0 shrink-0 px-4 pt-5 pb-2 md:px-6"
+					showCloseButton={!props.busy}
+				>
+					<SheetTitle>
 						{props.mode === "import" ? t("providers.bulk.import") : t("providers.bulk.editTitle", { count: props.selected.length })}
 					</SheetTitle>
-					<SheetDescription>
-						{t(props.mode === "import" ? "providers.bulk.importDescription" : "providers.bulk.editDescription")}
+					<SheetDescription asChild>
+						<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+							<Provider provider={props.provider.name} size={16} />
+							{props.mode === "edit" && <span>{t("providers.bulk.editDescription")}</span>}
+						</div>
 					</SheetDescription>
 				</SheetHeader>
 				{props.mode === "edit" ? <BulkEdit {...props} /> : <BulkImport {...props} />}
