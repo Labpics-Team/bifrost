@@ -1117,17 +1117,18 @@ func TestWarpAdminRoutesAdmitRBACAuthorizedCaller(t *testing.T) {
 	handler.startBackfill(startCtx)
 	require.Equal(t, fasthttp.StatusAccepted, startCtx.Response.StatusCode(), string(startCtx.Response.Body()))
 	require.Equal(t, 1, jobs.createdCount())
-
-	job := &tables.TableSidekiqJob{ID: "job-1", Kind: warp.BackfillJobKind, Status: tables.SidekiqStatusRunning, Metadata: `{}`}
-	jobs.jobs[job.ID] = job
-	jobs.inFlight = job
+	var started struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, sonic.Unmarshal(startCtx.Response.Body(), &started))
+	require.NotEmpty(t, started.ID)
 
 	statusCtx := rbacAdminCtx("")
-	statusCtx.QueryArgs().Set("id", job.ID)
+	statusCtx.QueryArgs().Set("id", started.ID)
 	handler.backfillStatus(statusCtx)
 	require.Equal(t, fasthttp.StatusOK, statusCtx.Response.StatusCode(), string(statusCtx.Response.Body()))
 
-	cancelCtx := rbacAdminCtx(`{"id":"job-1"}`)
+	cancelCtx := rbacAdminCtx(`{"id":"` + started.ID + `"}`)
 	handler.cancelBackfill(cancelCtx)
 	require.Equal(t, fasthttp.StatusOK, cancelCtx.Response.StatusCode(), string(cancelCtx.Response.Body()))
 }
