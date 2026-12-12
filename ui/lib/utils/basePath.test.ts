@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getBasePath, getCurrentAppPath, stripBasePath, withBasePath } from "./basePath";
 import { buildLoginHref, normalizeLoginGoto } from "./loginGoto";
@@ -63,9 +65,7 @@ describe("getCurrentAppPath", () => {
 describe("root-absolute asset references", () => {
 	// A src/href literal starting with "/" bypasses the base path and 404s when
 	// Bifrost is served under a prefix; wrap it with withBasePath instead.
-	it("are not hardcoded in UI sources", async () => {
-		const { readdirSync, readFileSync } = await import("node:fs");
-		const { join, resolve } = await import("node:path");
+	it("are not hardcoded in UI sources", () => {
 		const uiRoot = resolve(__dirname, "../..");
 		const rootAbsolute = /\b(?:src|href)=(?:\{`|\{"|")\/(?!\/)/;
 		const offenders: string[] = [];

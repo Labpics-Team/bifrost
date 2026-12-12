@@ -110,28 +110,32 @@ afterAll(() => {
 });
 
 describe("literal scan", () => {
-	const result = () => run("--literals");
+	let result: ReturnType<typeof run>;
+
+	beforeAll(() => {
+		result = run("--literals");
+	});
 
 	it("flags hardcoded validation messages, including quoted property names", () => {
-		const list = found(result(), "app/literals.tsx");
+		const list = found(result, "app/literals.tsx");
 		expect(list).toContain("validation:Name is required");
 		expect(list).toContain("validation:Quoted message");
 		expect(list).not.toContain("validation:validation.required");
 	});
 
 	it("flags bare toast() calls and JSX text but not translated calls", () => {
-		const list = found(result(), "app/literals.tsx");
+		const list = found(result, "app/literals.tsx");
 		expect(list).toContain("toast:Saved changes");
 		expect(list).toContain("jsx-text:Hello there");
 		expect(list.some((entry: string) => entry.includes("saved") && !entry.includes("Saved"))).toBe(false);
 	});
 
 	it("honours i18n-ignore", () => {
-		expect(found(result(), "app/ignored.tsx")).toEqual([]);
+		expect(found(result, "app/ignored.tsx")).toEqual([]);
 	});
 
 	it("excludes developer tooling and locale registration on every platform", () => {
-		const scan = result();
+		const scan = result;
 		expect(Object.keys(scan.literals)).not.toContain("app/pprof/page.tsx");
 		expect(Object.keys(scan.literals)).not.toContain("components/devProfiler.tsx");
 		expect(Object.keys(scan.literals)).not.toContain("lib/i18n/index.ts");
@@ -144,7 +148,13 @@ describe("literal scan", () => {
 });
 
 describe("locale scan", () => {
-	const issues = () => run("--locales").locales.de;
+	let result: ReturnType<typeof run>;
+
+	beforeAll(() => {
+		result = run("--locales");
+	});
+
+	const issues = () => result.locales.de;
 
 	it("reports a Trans tag that a translation dropped", () => {
 		expect(issues().tags.some((entry: string) => entry.startsWith("common:bold"))).toBe(true);
@@ -164,7 +174,7 @@ describe("locale scan", () => {
 
 	it("reports keys defined twice in one file", () => {
 		// Duplicates are reported under the language whose file holds them.
-		expect(run("--locales").locales.en.duplicates).toContain("dup:a");
+		expect(result.locales.en.duplicates).toContain("dup:a");
 	});
 
 	it("lets a singular plural form drop the count", () => {
@@ -173,13 +183,19 @@ describe("locale scan", () => {
 	});
 
 	it("exits non-zero when anything is reported", () => {
-		expect(run("--locales").status).toBe(1);
+		expect(result.status).toBe(1);
 	});
 });
 
 describe("unused keys", () => {
+	let result: ReturnType<typeof run>;
+
+	beforeAll(() => {
+		result = run("--unused");
+	});
+
 	it("lists English keys no source string references", () => {
-		const { unused } = run("--unused");
+		const { unused } = result;
 		expect(unused.common).toContain("orphan");
 		expect(unused.common).not.toContain("used");
 		expect(unused.common).not.toContain("named");
