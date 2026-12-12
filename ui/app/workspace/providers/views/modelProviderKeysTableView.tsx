@@ -428,7 +428,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 							>
 								<SelectValue>{discovery === "all" ? t("providers.bulk.discovery") : undefined}</SelectValue>
 							</SelectTrigger>
-							<SelectContent className="min-w-48">
+							<SelectContent className="min-w-52">
 								<SelectItem value="all">{t("providers.bulk.allResults")}</SelectItem>
 								<SelectItem value="success">{t("providers.bulk.discoverySuccess")}</SelectItem>
 								<SelectItem value="list_models_failed">{t("providers.bulk.discoveryFailed")}</SelectItem>

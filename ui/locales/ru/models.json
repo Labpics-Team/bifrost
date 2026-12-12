@@ -6,7 +6,7 @@
 			"allResults": "Все результаты",
 			"discovery": "Получение моделей",
 			"discoverySuccess": "Модели получены",
-			"discoveryFailed": "Ошибка получения моделей",
+			"discoveryFailed": "Ошибка получения",
 			"discoveryUnknown": "Не проверено",
 			"resetFilters": "Сбросить фильтры",
 			"dropHelp": "Перетащите сюда файл TXT, CSV или JSON",
