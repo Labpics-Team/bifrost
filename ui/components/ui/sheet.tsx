@@ -172,13 +172,7 @@ function SheetHeader({
 }
 
 function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
-	return (
-		<div
-			data-slot="sheet-body"
-			className={cn("min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 md:px-6", className)}
-			{...props}
-		/>
-	);
+	return <div data-slot="sheet-body" className={cn("min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 md:px-6", className)} {...props} />;
 }
 
 function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {

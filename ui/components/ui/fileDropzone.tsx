@@ -67,7 +67,9 @@ export function FileDropzone({ inputId, inputTestId, testId, accept, label, hint
 				<UploadIcon className="text-muted-foreground size-5 shrink-0" aria-hidden="true" />
 				<span className="flex min-w-0 flex-col gap-1">
 					<span className="text-sm font-medium">{label}</span>
-					<span id={`${inputId}-hint`} className="text-muted-foreground text-xs">{hint}</span>
+					<span id={`${inputId}-hint`} className="text-muted-foreground text-xs">
+						{hint}
+					</span>
 				</span>
 			</button>
 		</div>

@@ -365,11 +365,11 @@ export default function ModelProviderKeysTableView({ provider, className, header
 								size="sm"
 								disabled={busy}
 								data-testid="add-key-btn"
-								aria-label={t("providers.addEntity", { entity: EntityLabel })}
+								aria-label={t("providers.addEntity", { entity: entityLabel })}
 								onClick={handleAddKey}
 							>
 								<PlusIcon className="size-4" />
-								{t("providers.addEntity", { entity: EntityLabel })}
+								{t("providers.addEntity", { entity: entityLabel })}
 							</Button>
 						</div>
 					)}
@@ -381,10 +381,11 @@ export default function ModelProviderKeysTableView({ provider, className, header
 					<p>{t("providers.editConfigHint")}</p>
 				</div>
 			) : (
-				<div className="flex w-full flex-col gap-2 rounded-sm border">
+				<div className="flex w-full flex-col rounded-sm border">
 					<div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
 						<Input
 							data-testid="provider-key-search"
+							disabled={busy}
 							className="h-8 min-w-0 flex-1 basis-44"
 							placeholder={t("providers.bulk.search")}
 							aria-label={t("providers.bulk.search")}
@@ -396,6 +397,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 						/>
 						<Select
 							value={availability}
+							disabled={busy}
 							onValueChange={(value) => {
 								clearSelection();
 								setAvailability(value as KeyAvailability);
@@ -412,13 +414,19 @@ export default function ModelProviderKeysTableView({ provider, className, header
 						</Select>
 						<Select
 							value={discovery}
+							disabled={busy}
 							onValueChange={(value) => {
 								clearSelection();
 								setDiscovery(value as KeyDiscovery);
 							}}
 						>
-							<SelectTrigger size="sm" className="min-w-36" aria-label={t("providers.bulk.discovery")} data-testid="provider-key-discovery-filter">
-								<SelectValue />
+							<SelectTrigger
+								size="sm"
+								className="min-w-36"
+								aria-label={t("providers.bulk.discovery")}
+								data-testid="provider-key-discovery-filter"
+							>
+								<SelectValue>{discovery === "all" ? t("providers.bulk.discovery") : undefined}</SelectValue>
 							</SelectTrigger>
 							<SelectContent className="min-w-48">
 								<SelectItem value="all">{t("providers.bulk.allResults")}</SelectItem>
@@ -434,6 +442,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 								aria-label={t("providers.bulk.resetFilters")}
 								title={t("providers.bulk.resetFilters")}
 								data-testid="reset-provider-key-filters"
+								disabled={busy}
 								onClick={() => {
 									clearSelection();
 									setSearch("");

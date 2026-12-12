@@ -166,8 +166,16 @@ test.describe("Provider Key Management", () => {
         }, { once: true });
       };
     });
+    const toolbar = page.getByTestId("provider-header-actions");
+    await expect(toolbar).toBeVisible();
+    const heights = await toolbar.locator("button").evaluateAll((buttons) =>
+      buttons.map((button) => Math.round(button.getBoundingClientRect().height)),
+    );
+    expect(heights.length).toBeGreaterThan(1);
+    expect(new Set(heights).size).toBe(1);
     await page.getByTestId("import-provider-keys").click();
     const sheet = page.getByTestId("provider-key-bulk-sheet");
+    await expect(sheet.getByRole("button", { name: "Choose a file" })).toBeVisible();
     const source = sheet.getByTestId("bulk-key-source");
     const submit = sheet.getByTestId("submit-provider-key-import");
     const droppedFile = await page.evaluateHandle(() => {

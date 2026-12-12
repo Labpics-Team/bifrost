@@ -304,7 +304,7 @@ function BulkImport({ provider, busy, onClose, onSubmit }: Omit<Props, "mode">) 
 		cancelFileRead();
 		const name = next.name.toLowerCase();
 		if (next.size > MAX_PROVIDER_KEY_IMPORT_BYTES || !/\.(txt|csv|json)$/.test(name)) {
-			setFile((previous) => previous?.reading ? null : previous);
+			setFile((previous) => (previous?.reading ? null : previous));
 			setFileError(true);
 			return;
 		}
@@ -523,12 +523,12 @@ export function BulkProviderKeySheet(props: Props) {
 				if (!open && !props.busy) props.onClose();
 			}}
 		>
-			<SheetContent
-				className="overflow-hidden"
-				onInteractOutside={(event) => event.preventDefault()}
-				data-testid="provider-key-bulk-sheet"
-			>
-				<SheetHeader className="flex-col items-start gap-1" headerClassName="mb-0 shrink-0 px-4 pt-5 pb-2 md:px-6" showCloseButton={!props.busy}>
+			<SheetContent className="overflow-hidden" onInteractOutside={(event) => event.preventDefault()} data-testid="provider-key-bulk-sheet">
+				<SheetHeader
+					className="flex-col items-start gap-1"
+					headerClassName="mb-0 shrink-0 px-4 pt-5 pb-2 md:px-6"
+					showCloseButton={!props.busy}
+				>
 					<SheetTitle className="flex items-center gap-2">
 						<Provider provider={props.provider.name} size={24} />
 						{props.mode === "import" ? t("providers.bulk.import") : t("providers.bulk.editTitle", { count: props.selected.length })}
