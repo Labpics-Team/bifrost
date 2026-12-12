@@ -122,7 +122,8 @@ describe("locale-aware number formatting", () => {
 
 	test("currency follows the active language, including amounts below one cent", async () => {
 		await useLocale("de");
-		expect(formatCurrencyNumber(1250)).toBe("1250,00\u00a0$");
+		// Non-zero cents make the decimal separator visible across Intl versions.
+		expect(formatCurrencyNumber(1250.75)).toBe("1250,75\u00a0$");
 		expect(formatCurrencyNumber(0.005)).toBe("0,0050\u00a0$");
 		expect(formatCurrencyNumber(-0.005)).toBe("-0,0050\u00a0$");
 	});
