@@ -103,8 +103,6 @@
 		"removeSecurityHeader_other": "移除安全请求头：{{headers}}"
 	},
 	"caching": {
-		"lookupTimeout": "缓存查询时限（毫秒）",
-		"lookupTimeoutHelp": "缓存查询允许的总时间，包括嵌入计算。超过此时限后，请求将继续发送到模型。默认值为500毫秒。提高时限可以等待更多缓存命中，但也会延长慢查询的等待时间。",
 		"title": "本地缓存",
 		"description": "在本地缓存响应，提供两条互补查找路径：直接哈希匹配用于精确回放，语义相似度搜索用于相关内容。",
 		"enableCaching": "启用缓存",
@@ -164,7 +162,6 @@
 		"selectProviderFirst": "请先选择供应商",
 		"unexpectedError": "发生意外错误，请重试。",
 		"validation": {
-			"lookupTimeout": "缓存查询时限必须为正整数，单位为毫秒。",
 			"provider": "请选择用于语义缓存的嵌入向量供应商，或切换为仅直接缓存模式。",
 			"model": "请选择用于语义缓存的嵌入模型。",
 			"dimension": "语义缓存模式需要填写嵌入模型的实际向量维度（必须大于 1）。",

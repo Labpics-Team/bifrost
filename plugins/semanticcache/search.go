@@ -31,7 +31,7 @@ func (e *cacheStoreError) Unwrap() error { return e.err }
 // performDirectSearch does an O(1) point fetch on the deterministic directCacheID
 // derived from (provider, model, cacheKey, request_hash, params_hash). Caller
 // supplies the prebuilt paramsHash shared by the semantic path.
-func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, budget context.Context, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
+func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
 	requestHash, err := plugin.generateRequestHash(state, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate request hash: %w", err)
@@ -43,18 +43,12 @@ func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, budget co
 		return nil, fmt.Errorf("failed to generate direct cache ID: %w", err)
 	}
 	state.DirectCacheID = directCacheID
-	if err := budget.Err(); err != nil {
-		return nil, err
-	}
 
 	// All filters (cacheKey, provider, model, requestHash, paramsHash) are
 	// encoded into directCacheID, so a Get-by-ID is sufficient.
-	lookupCtx, cancel := context.WithTimeout(budget, cacheStoreLookupTimeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, cacheStoreLookupTimeout)
 	result, err := plugin.store.GetChunk(lookupCtx, plugin.config.VectorStoreNamespace, directCacheID)
 	cancel()
-	if err := budget.Err(); err != nil {
-		return nil, err
-	}
 	if err != nil {
 		if vectorstore.IsUnavailable(err) {
 			return nil, &cacheStoreError{fmt.Errorf("failed to fetch direct cache chunk: %w", err)}
@@ -79,13 +73,13 @@ func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, budget co
 
 // performSemanticSearch performs semantic similarity search and returns matching response if found.
 // Caller supplies the prebuilt paramsHash so it isn't recomputed.
-func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, budget context.Context, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
+func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, cacheKey string, paramsHash string) (*schemas.LLMPluginShortCircuit, error) {
 	text, err := plugin.extractTextForEmbedding(state, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract text for embedding: %w", err)
 	}
 
-	embedding, inputTokens, err := plugin.generateEmbedding(budget, text)
+	embedding, inputTokens, err := plugin.generateEmbedding(ctx, text)
 	if err != nil {
 		// Note: silent skip — provider misconfig or transient embedding errors
 		// fall through to the upstream LLM call.
@@ -100,9 +94,6 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, budget 
 		InputTokens:  bifrost.Ptr(inputTokens),
 	}) {
 		plugin.logger.Warn("Failed to store semantic cache metadata on request context")
-	}
-	if err := budget.Err(); err != nil {
-		return nil, err
 	}
 
 	cacheThreshold := plugin.resolveCacheThreshold(ctx)
@@ -121,14 +112,10 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, budget 
 	}
 
 	selectFields := selectFieldsForRequest(req.RequestType)
-	// The store still gets its own availability limit, capped by the remaining
-	// total lookup budget. Embedding never inherits this shorter store limit.
-	lookupCtx, cancel := context.WithTimeout(budget, cacheStoreLookupTimeout)
+	// Embedding work must not consume the following store read's availability budget.
+	lookupCtx, cancel := context.WithTimeout(ctx, cacheStoreLookupTimeout)
 	results, err := plugin.store.GetNearest(lookupCtx, plugin.config.VectorStoreNamespace, embedding, strictFilters, selectFields, cacheThreshold, 1)
 	cancel()
-	if err := budget.Err(); err != nil {
-		return nil, err
-	}
 	if err != nil {
 		return nil, &cacheStoreError{fmt.Errorf("failed to search semantic cache: %w", err)}
 	}
@@ -167,7 +154,7 @@ func selectFieldsForRequest(requestType schemas.RequestType) []string {
 }
 
 // generateEmbedding generates an embedding for the given text using the configured provider.
-func (plugin *Plugin) generateEmbedding(ctx context.Context, text string) ([]float32, int, error) {
+func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string) ([]float32, int, error) {
 	embeddingReq := &schemas.BifrostEmbeddingRequest{
 		Provider: plugin.config.Provider,
 		Model:    plugin.config.EmbeddingModel,

@@ -1073,7 +1073,6 @@ export { DefaultCoreConfig } from "./coreConfigDefaults";
 // Semantic cache configuration types
 interface BaseCacheConfig {
 	ttl: number;
-	lookup_timeout_ms?: number;
 	threshold: number;
 	conversation_history_threshold?: number;
 	exclude_system_prompt?: boolean;

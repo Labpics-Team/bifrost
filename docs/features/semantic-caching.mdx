@@ -344,7 +344,6 @@ bifrostConfig := schemas.BifrostConfig{
 | `embedding_model` | string | — | Embedding model name. Required when `provider` is set. |
 | `dimension` | integer | — | Vector size. Use `1` for direct-only mode; the embedding model's real dimension (`> 1`) for semantic mode. **Required.** |
 | `ttl` | duration / seconds | `5m` (300s) | How long entries live before they expire. Accepts a duration string (`"5m"`) or numeric seconds (`300`). |
-| `lookup_timeout_ms` | integer milliseconds | `500` | Total budget for an optional cache lookup, including direct lookup, embedding and semantic search. Omitted or `0` uses the default. Expiration continues to the provider as a cache miss. |
 | `threshold` | number (0–1) | `0.8` | Minimum cosine similarity for a semantic hit. Semantic mode only. |
 | `conversation_history_threshold` | integer | `3` | Skip caching when a conversation has **more than** this many messages. UI range: 1–50. |
 | `exclude_system_prompt` | boolean | `false` | Exclude system messages from cache-key generation. |
@@ -358,19 +357,6 @@ bifrostConfig := schemas.BifrostConfig{
 ---
 
 ## Direct vs. semantic mode
-
-Cache lookup has one shared `lookup_timeout_ms` budget. Each store read also
-keeps its 250 ms availability limit; embedding calls do not inherit that shorter
-limit. When the total budget expires, Bifrost cancels only the cache work and
-continues the original request. A completed direct-cache identity or embedding
-can still be used to store the provider's eventual response. Budget expiration
-does not mark the cache store unavailable and appears in the request's plugin
-logs. A caller's earlier deadline still takes precedence.
-
-The budget bounds cancellable waiting. Request hashing and cached-response
-decoding run synchronously, so unusually large payloads or scheduler pauses can
-still take the hook beyond the configured time. Increasing the limit can retain
-slow semantic hits at the cost of delaying misses before inference starts.
 
 | | Direct only | Direct + Semantic |
 |---|---|---|

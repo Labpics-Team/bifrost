@@ -103,8 +103,6 @@
 		"removeSecurityHeader_other": "移除安全請求頭：{{headers}}"
 	},
 	"caching": {
-		"lookupTimeout": "快取查詢時限（毫秒）",
-		"lookupTimeoutHelp": "快取查詢允許的總時間，包括嵌入計算。超過此時限後，請求將繼續傳送至模型。預設值為500毫秒。提高時限可以等待更多快取命中，但也會延長慢速查詢的等待時間。",
 		"title": "本地快取",
 		"description": "在本地快取響應，提供兩條互補查詢路徑：直接雜湊匹配用於精確回放，語義相似度搜尋用於相關內容。",
 		"enableCaching": "啟用快取",
@@ -164,7 +162,6 @@
 		"selectProviderFirst": "請先選擇供應商",
 		"unexpectedError": "發生意外錯誤，請重試。",
 		"validation": {
-			"lookupTimeout": "快取查詢時限必須為正整數，單位為毫秒。",
 			"provider": "請選擇用於語義快取的嵌入向量供應商，或切換為僅直接快取模式。",
 			"model": "請選擇用於語義快取的嵌入模型。",
 			"dimension": "語義快取模式需要填寫嵌入模型的實際向量維度（必須大於 1）。",
