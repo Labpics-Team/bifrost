@@ -124,11 +124,10 @@ func (m *ChannelMessage) abandonDelivery() bool {
 	var tracer schemas.Tracer
 	var traceID string
 	ownedDeferral := false
-	// An internal plugin request shares its caller's trace but cannot defer or
-	// finish it. For the owning inference, install the deferral before publishing
-	// abandonment: the worker can export as soon as it observes the CAS.
-	// Preserve an existing deferral.
-	if ctx != nil && !isInternalRequest(ctx) {
+	// An internal request cannot defer its caller's trace. A request with its
+	// own trace installs the deferral before publishing abandonment: the worker
+	// can export as soon as it observes the CAS. Preserve an existing deferral.
+	if ctx != nil && !sharesCallerTrace(ctx) {
 		var err error
 		tracer, traceID, err = GetTracerFromContext(ctx)
 		if err == nil && !tracer.IsTraceCompletionDeferred(traceID) {
@@ -9185,7 +9184,7 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 // Ends the root span and flushes a trace whose completion the transport skipped,
 // mirroring the streaming trace completer.
 func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
-	if isInternalRequest(ctx) {
+	if sharesCallerTrace(ctx) {
 		return
 	}
 	tracer, traceID, err := GetTracerFromContext(ctx)

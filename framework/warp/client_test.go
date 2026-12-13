@@ -397,9 +397,24 @@ func TestStreamedResponsesReturnsOpenErrors(t *testing.T) {
 // stream had closed by then.
 type completionTracer struct {
 	schemas.NoOpTracer
-	streamDone chan struct{}
-	completed  []string
-	afterDrain []bool
+	streamDone    chan struct{}
+	completed     []string
+	afterDrain    []bool
+	deferred      bool
+	handedOff     []string
+	logs          []schemas.PluginLogEntry
+	logsAtHandoff int
+}
+
+func (c *completionTracer) IsTraceCompletionDeferred(string) bool { return c.deferred }
+
+func (c *completionTracer) AttachPluginLogs(_ string, logs []schemas.PluginLogEntry) {
+	c.logs = append(c.logs, logs...)
+}
+
+func (c *completionTracer) SignalTransportHandoff(traceID string) {
+	c.handedOff = append(c.handedOff, traceID)
+	c.logsAtHandoff = len(c.logs)
 }
 
 func (c *completionTracer) CompleteAndFlushTrace(traceID string) {
@@ -448,6 +463,30 @@ func TestStreamedResponsesCompletesTheTraceTheGatewayOpened(t *testing.T) {
 		_, bifrostErr := StreamedResponses(opensTrace(tracer, "trace-2", refused))(schemas.NewBifrostContext(context.Background(), time.Time{}), &schemas.BifrostResponsesRequest{})
 		require.NotNil(t, bifrostErr)
 		require.Equal(t, []string{"trace-2"}, tracer.completed)
+	})
+
+	t.Run("cancelled call hands its trace to the worker after attaching logs", func(t *testing.T) {
+		done := make(chan struct{})
+		tracer := &completionTracer{streamDone: done}
+		cancelled := func(ctx *schemas.BifrostContext, _ *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			scoped := ctx.WithPluginScope(new("warp"))
+			scoped.Log(schemas.LogLevelInfo, "cancelled before delivery")
+			scoped.ReleasePluginScope()
+			tracer.deferred = true
+			ctx.Cancel()
+			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: context.Canceled.Error()}}
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		_, bifrostErr := StreamedResponses(opensTrace(tracer, "worker-trace", cancelled))(ctx, &schemas.BifrostResponsesRequest{})
+		require.NotNil(t, bifrostErr)
+		require.Empty(t, tracer.completed, "Warp completed a trace still owned by the worker")
+		require.Equal(t, []string{"worker-trace"}, tracer.handedOff)
+		require.Equal(t, 1, tracer.logsAtHandoff, "handoff preceded attaching plugin logs")
+		require.Empty(t, ctx.DrainPluginLogs())
+		close(done)
+		tracer.CompleteAndFlushTrace("worker-trace")
+		require.Equal(t, []string{"worker-trace"}, tracer.completed)
+		require.Equal(t, []bool{true}, tracer.afterDrain)
 	})
 
 	t.Run("a trace the caller already had is left to the caller", func(t *testing.T) {
