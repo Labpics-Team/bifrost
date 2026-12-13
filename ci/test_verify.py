@@ -58,6 +58,7 @@ class CommandDispatchTests(unittest.TestCase):
         value = manifest()
         commands = {
             "workspace": ("workspace", (root,)),
+            "example-workspace": ("workspace", (root, Path.cwd() / "build")),
             "format": ("check_format", (root, value)),
             "changed": ("check_changed_packages", (root, value)),
             "unit": ("check_changed_packages", (root, value)),
@@ -312,6 +313,23 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(result["Main"])
             self.assertEqual(Path(result["Dir"]).resolve(), plugin)
             self.assertFalse((root / "external.work").exists())
+
+    def test_examples_share_gateway_modules_without_changing_the_host_workspace(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            root = Path(directory).resolve()
+            for name in ("core", "framework", "transports", "plugins/extra", "examples/plugins"):
+                module = root / name
+                module.mkdir(parents=True)
+                (module / "go.mod").write_text(f"module example.org/{name}\n\ngo 1.20\n")
+            build = root / "examples/plugins/demo/build"
+            build.mkdir(parents=True)
+            with patch.dict(os.environ, {"GOPROXY": "off", "GOTOOLCHAIN": "local", "GOFLAGS": ""}):
+                _, host = verify.workspace(root)
+                before = (root / "go.work").read_bytes()
+                env, examples = verify.workspace(root, build)
+            self.assertEqual(env["GOWORK"], str(build / "go.work"))
+            self.assertEqual(examples, {**host, "example.org/examples/plugins": root / "examples/plugins"})
+            self.assertEqual((root / "go.work").read_bytes(), before)
 
 
 class FormatToolchainTests(unittest.TestCase):

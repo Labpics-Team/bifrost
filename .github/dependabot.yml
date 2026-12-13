@@ -116,25 +116,7 @@ updates:
     open-pull-requests-limit: 0
 
   - package-ecosystem: gomod
-    directory: /examples/plugins/http-transport-only
-    schedule:
-      interval: daily
-    open-pull-requests-limit: 0
-
-  - package-ecosystem: gomod
-    directory: /examples/plugins/llm-only
-    schedule:
-      interval: daily
-    open-pull-requests-limit: 0
-
-  - package-ecosystem: gomod
-    directory: /examples/plugins/mcp-only
-    schedule:
-      interval: daily
-    open-pull-requests-limit: 0
-
-  - package-ecosystem: gomod
-    directory: /examples/plugins/multi-interface
+    directory: /examples/plugins
     schedule:
       interval: daily
     open-pull-requests-limit: 0

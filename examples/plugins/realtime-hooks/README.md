@@ -16,13 +16,12 @@ No audio, transcripts, credentials, or request bodies are logged by this example
 From this directory:
 
 ```sh
-GOWORK=off go mod tidy
 make build
 ```
 
-Build the plugin with the same Go toolchain, Bifrost core revision, and shared
-dependency versions as the target gateway. The local `replace` uses this
-checkout's core. Go plugins must match the host's shared packages exactly.
+Use the same Go toolchain and build flags as the target gateway. The build uses
+Python 3 to select this checkout’s gateway modules and keeps its Go workspace
+under `build/`.
 
 Add this entry to the gateway's `plugins` array:
 
