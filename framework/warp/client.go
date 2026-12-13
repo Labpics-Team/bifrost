@@ -76,6 +76,14 @@ func completeOwnTrace(ctx *schemas.BifrostContext) {
 	if logs := ctx.DrainPluginLogs(); len(logs) > 0 {
 		tracer.AttachPluginLogs(traceID, logs)
 	}
+	// Cancellation can return before the worker finishes. Let that owner flush
+	// after our logs are attached, following the HTTP transport's handoff.
+	if tracer.IsTraceCompletionDeferred(traceID) {
+		if handoff, ok := tracer.(interface{ SignalTransportHandoff(string) }); ok {
+			handoff.SignalTransportHandoff(traceID)
+		}
+		return
+	}
 	tracer.CompleteAndFlushTrace(traceID)
 }
 

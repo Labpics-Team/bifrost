@@ -603,8 +603,25 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 // ClearContextForInternalRequest. Plugins should call this instead of setting
 // BifrostContextKeySkipPluginPipeline (a reserved core key) themselves.
 func PrepareContextForInternalRequest(ctx *schemas.BifrostContext) {
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	// Store even an empty ID, so a newly prepared request cannot inherit an
+	// ancestor's ownership marker when the gateway later creates its own trace.
+	ctx.SetValue(internalRequestContextKey{}, traceID)
 	ctx.SetValue(schemas.BifrostContextKeySkipPluginPipeline, true)
 	ClearContextForInternalRequest(ctx)
+}
+
+// Records the trace inherited at preparation. A trace created or replaced
+// afterwards belongs to this request and follows normal completion ownership.
+type internalRequestContextKey struct{}
+
+func sharesCallerTrace(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	callerTraceID, _ := ctx.Value(internalRequestContextKey{}).(string)
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	return callerTraceID != "" && callerTraceID == traceID
 }
 
 // PrepareContextForInternalEmbeddingRequest prepares a plugin-owned embedding request without capturing its raw payloads.
