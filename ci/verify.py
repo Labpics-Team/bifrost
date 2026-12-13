@@ -51,11 +51,14 @@ def run(command, root, env=None):
     ).stdout
 
 
-def workspace(root):
+def workspace(root, example_build=None):
     """Discover modules once and prove Go uses this checkout for every one."""
     root = root.resolve()
     module_files = [root / name / "go.mod" for name in ("core", "framework", "transports")]
     module_files.extend(sorted((root / "plugins").glob("*/go.mod")))
+    workdir = root if example_build is None else example_build
+    if example_build is not None:
+        module_files.append(root / "examples/plugins/go.mod")
     modules = {}
     for module_file in module_files:
         declaration = re.search(
@@ -69,14 +72,14 @@ def workspace(root):
             raise VerificationError(f"duplicate local module: {name}")
         modules[name] = module_file.parent.resolve()
 
-    env = {**os.environ, "GOWORK": str(root / "go.work")}
-    if not (root / "go.work").exists():
-        run(["go", "work", "init"], root, env)
+    env = {**os.environ, "GOWORK": str(workdir / "go.work")}
+    if not (workdir / "go.work").exists():
+        run(["go", "work", "init"], workdir, env)
     existing = json.loads(run(["go", "work", "edit", "-json"], root, env))
     # A plugin can disappear after a branch switch. Remove its stale use entry
     # before `go work use` tries to load every module in the existing workspace.
     missing = [entry["DiskPath"] for entry in existing.get("Use") or []
-               if not (root / entry["DiskPath"] / "go.mod").is_file()]
+               if not (workdir / entry["DiskPath"] / "go.mod").is_file()]
     if missing:
         run(["go", "work", "edit", *[f"-dropuse={path}" for path in missing]], root, env)
     run(["go", "work", "use", *[str(path) for path in modules.values()]], root, env)
@@ -356,7 +359,7 @@ def select_suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
-        "workspace", "format", "changed", "required", "all", "unit", "test", "scope", "prepare-cache",
+        "workspace", "example-workspace", "format", "changed", "required", "all", "unit", "test", "scope", "prepare-cache",
     ))
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -368,6 +371,8 @@ def main():
             prepare_cache(root, manifest)
         elif args.command == "workspace":
             workspace(root)
+        elif args.command == "example-workspace":
+            workspace(root, Path.cwd() / "build")
         elif args.command == "format":
             check_format(root, manifest)
         elif args.command in ("changed", "unit"):
