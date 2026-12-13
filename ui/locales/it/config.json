@@ -103,6 +103,8 @@
 		"removeSecurityHeader_other": "Rimuovi header di sicurezza: {{headers}}"
 	},
 	"caching": {
+		"lookupTimeout": "Tempo massimo di ricerca nella cache (ms)",
+		"lookupTimeoutHelp": "Tempo totale consentito per la ricerca nella cache, inclusi gli embedding. Scaduto il limite, la richiesta prosegue verso il modello. Valore predefinito: 500 ms. Un limite maggiore consente più risposte dalla cache, ma prolunga le ricerche lente.",
 		"title": "Cache locale",
 		"description": "Memorizza localmente le risposte nella cache con due percorsi di ricerca complementari: corrispondenza hash diretta per riproduzioni esatte e ricerca per somiglianza semantica per contenuti correlati.",
 		"enableCaching": "Abilita la cache",
@@ -162,6 +164,7 @@
 		"selectProviderFirst": "Seleziona prima un provider",
 		"unexpectedError": "Si è verificato un errore imprevisto. Riprova.",
 		"validation": {
+			"lookupTimeout": "Il tempo massimo di ricerca nella cache deve essere un numero intero positivo di millisecondi.",
 			"provider": "Scegli un provider di embedding per la modalità semantica oppure passa a Direct only.",
 			"model": "Scegli un modello di embedding per la modalità semantica.",
 			"dimension": "La modalità semantica richiede la dimensione reale del modello di embedding (deve essere > 1).",

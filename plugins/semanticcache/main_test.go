@@ -1056,7 +1056,7 @@ func TestCacheAvailabilityEmbeddingKeepsCallerDeadline(t *testing.T) {
 			}
 			return nil, nil
 		}
-		plugin := cacheAvailabilityInit(t, store, &Config{Provider: schemas.OpenAI, EmbeddingModel: "synthetic-embedding", Dimension: 4})
+		plugin := cacheAvailabilityInit(t, store, &Config{Provider: schemas.OpenAI, EmbeddingModel: "synthetic-embedding", Dimension: 4, LookupTimeoutMs: 1000})
 		defer plugin.Cleanup()
 		plugin.SetEmbeddingRequestExecutor(func(ctx *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 			if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) {
@@ -1119,7 +1119,7 @@ func TestCacheAvailabilityStoreReadDeadlines(t *testing.T) {
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}
-				plugin := cacheAvailabilityInit(t, store, &Config{Provider: schemas.OpenAI, EmbeddingModel: "synthetic-embedding", Dimension: 4})
+				plugin := cacheAvailabilityInit(t, store, &Config{Provider: schemas.OpenAI, EmbeddingModel: "synthetic-embedding", Dimension: 4, LookupTimeoutMs: 2000})
 				defer plugin.Cleanup()
 				plugin.SetEmbeddingRequestExecutor(func(*schemas.BifrostContext, *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 					embeddings.Add(1)

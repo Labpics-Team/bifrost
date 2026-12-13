@@ -103,6 +103,8 @@
 		"removeSecurityHeader_other": "Eliminar headers de seguridad: {{headers}}"
 	},
 	"caching": {
+		"lookupTimeout": "Tiempo máximo de búsqueda en caché (ms)",
+		"lookupTimeoutHelp": "Tiempo total permitido para buscar en caché, incluidos los embeddings. Al agotarse, la solicitud continúa hacia el modelo. Valor predeterminado: 500 ms. Un límite mayor permite más aciertos de caché, pero prolonga las búsquedas lentas.",
 		"title": "Caché local",
 		"description": "Cache responde localmente con dos caminos complementarios de búsqueda: hash directo que coincide con las repeticiones exactas, y semántica búsqueda de contenido relacionado.",
 		"enableCaching": "Activar el caché",
@@ -162,6 +164,7 @@
 		"selectProviderFirst": "Selecciona un proveedor primero",
 		"unexpectedError": "Se produjo un error inesperado, por favor intente de nuevo.",
 		"validation": {
+			"lookupTimeout": "El tiempo máximo de búsqueda en caché debe ser un número entero positivo de milisegundos.",
 			"provider": "Elija un proveedor de incrustación para el modo semántico, o cambie a Direct solamente.",
 			"model": "Escoja un modelo de incrustación para el modo semántico.",
 			"dimension": "El modo semántico requiere la dimensión real del modelo de incrustación (debe ser ≤ 1).",

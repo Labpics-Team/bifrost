@@ -603,8 +603,21 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 // ClearContextForInternalRequest. Plugins should call this instead of setting
 // BifrostContextKeySkipPluginPipeline (a reserved core key) themselves.
 func PrepareContextForInternalRequest(ctx *schemas.BifrostContext) {
+	ctx.SetValue(internalRequestContextKey{}, true)
 	ctx.SetValue(schemas.BifrostContextKeySkipPluginPipeline, true)
 	ClearContextForInternalRequest(ctx)
+}
+
+// Internal requests share their caller's trace but never own its completion.
+// Their optional deadline may expire while the caller continues inference.
+type internalRequestContextKey struct{}
+
+func isInternalRequest(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	internal, _ := ctx.Value(internalRequestContextKey{}).(bool)
+	return internal
 }
 
 // PrepareContextForInternalEmbeddingRequest prepares a plugin-owned embedding request without capturing its raw payloads.

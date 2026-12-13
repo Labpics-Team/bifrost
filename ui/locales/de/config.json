@@ -103,6 +103,8 @@
 		"removeSecurityHeader_other": "Sicherheits-Header entfernen: {{headers}}"
 	},
 	"caching": {
+		"lookupTimeout": "Zeitlimit für die Cache-Suche (ms)",
+		"lookupTimeoutHelp": "Gesamtzeit für die Cache-Suche einschließlich Embeddings. Nach Ablauf wird die Anfrage an das Modell weitergeleitet. Standard: 500 ms. Ein höheres Limit ermöglicht mehr Cache-Treffer, verlängert aber langsame Suchvorgänge.",
 		"title": "Lokale Cache",
 		"description": "Antworten lokal speichern mit zwei komplementären Suchpfaden: direktes Hash-Match für exakte Replay-Abfragen und semantische Ähnlichkeitssuche für verwandte Inhalte.",
 		"enableCaching": "Cache aktivieren",
@@ -162,6 +164,7 @@
 		"selectProviderFirst": "Select einen Anbieter zuerst",
 		"unexpectedError": "Ein unerwartetes Fehler ist aufgetreten. Bitte versuche es erneut.",
 		"validation": {
+			"lookupTimeout": "Das Zeitlimit für die Cache-Suche muss eine positive ganze Zahl in Millisekunden sein.",
 			"provider": "Wähle einen Embedding-Anbieter für semantisches Modus oder wechsle zu nur direktem Modus.",
 			"model": "Wähle einen Embedding-Modell für semantischen Modus aus.",
 			"dimension": "Der Semantische Modus erfordert die echte Dimension des Embedding-Modells (muss größer als 1 sein).",

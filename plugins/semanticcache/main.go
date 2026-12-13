@@ -39,6 +39,7 @@ type Config struct {
 	Threshold            float64       `json:"threshold,omitempty"`              // Cosine similarity threshold for semantic matching (0 = unset → default 0.8)
 	VectorStoreNamespace string        `json:"vector_store_namespace,omitempty"` // Namespace for vector store (optional)
 	Dimension            int           `json:"dimension"`                        // Dimension for vector store (must be > 0 when Provider is set; use 1 for direct-only mode)
+	LookupTimeoutMs      int           `json:"lookup_timeout_ms,omitempty"`      // Total optional lookup budget, including embedding (default: 500ms)
 
 	// Advanced caching behavior
 	DefaultCacheKey              string `json:"default_cache_key,omitempty"`              // Default cache key used when no per-request key is provided (optional, caching is disabled when empty and no per-request key is set)
@@ -204,6 +205,7 @@ const (
 	CreateNamespaceTimeout              time.Duration = 30 * time.Second
 	CacheSetTimeout                     time.Duration = 30 * time.Second
 	DefaultCacheTTL                     time.Duration = 5 * time.Minute
+	DefaultLookupTimeoutMs              int           = 500
 	DefaultCacheThreshold               float64       = 0.8
 	DefaultConversationHistoryThreshold int           = 3
 )
@@ -290,10 +292,16 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, store vect
 	if config.Dimension < 0 {
 		return nil, fmt.Errorf("dimension must be non-negative, got %d", config.Dimension)
 	}
+	if config.LookupTimeoutMs < 0 || int64(config.LookupTimeoutMs) > int64((1<<63-1)/time.Millisecond) {
+		return nil, fmt.Errorf("lookup_timeout_ms must be non-negative and fit a duration")
+	}
 	if config.Provider != "" && config.Dimension <= 0 {
 		return nil, fmt.Errorf("dimension must be > 0 when provider is set (got dimension=%d, provider=%q)", config.Dimension, config.Provider)
 	}
 	// Set plugin-specific defaults
+	if config.LookupTimeoutMs == 0 {
+		config.LookupTimeoutMs = DefaultLookupTimeoutMs
+	}
 	if config.VectorStoreNamespace == "" {
 		logger.Debug("Vector store namespace is not set, using default of %s", DefaultVectorStoreNamespace)
 		config.VectorStoreNamespace = DefaultVectorStoreNamespace
@@ -606,6 +614,12 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 
+	// This optional work gets one total budget. Derive cancellation from the
+	// stable request root, not the plugin scope which is released after this
+	// hook. Keep all cache metadata on the original request context.
+	lookupCtx, cancelLookup := context.WithTimeout(ctx.Root(), plugin.lookupTimeout())
+	defer cancelLookup()
+
 	// Compute metadata + paramsHash once and reuse across both search paths.
 	// The identity scope rides inside the metadata, so it reaches the params
 	// hash, the request hash and the direct cache ID together.
@@ -626,6 +640,10 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		return req, nil, nil
 	}
 	state.ParamsHash = paramsHash
+	if lookupCtx.Err() != nil {
+		plugin.finishExpiredLookup(ctx, state, requestID)
+		return req, nil, nil
+	}
 	// No comparable text means there is no semantic search to perform.
 	// Keep the direct path instead of paying for an unrelated embedding.
 	if strings.TrimSpace(state.SemanticText) == "" {
@@ -637,7 +655,11 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	}
 
 	if performDirectSearch {
-		shortCircuit, err := plugin.performDirectSearch(ctx, state, req, cacheKey, paramsHash)
+		shortCircuit, err := plugin.performDirectSearch(ctx, lookupCtx, state, req, cacheKey, paramsHash)
+		if lookupCtx.Err() != nil && shortCircuit == nil {
+			plugin.finishExpiredLookup(ctx, state, requestID)
+			return req, nil, nil
+		}
 		if err != nil {
 			msg := fmt.Sprintf("direct search failed (vector store unreachable?): %v", err)
 			plugin.logger.Warn(msg)
@@ -658,7 +680,11 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		if !canDoSemanticSearch {
 			plugin.setPlaceholderVectorIfRequired(state)
 		} else {
-			shortCircuit, err := plugin.performSemanticSearch(ctx, state, req, cacheKey, paramsHash)
+			shortCircuit, err := plugin.performSemanticSearch(ctx, lookupCtx, state, req, cacheKey, paramsHash)
+			if lookupCtx.Err() != nil && shortCircuit == nil {
+				plugin.finishExpiredLookup(ctx, state, requestID)
+				return req, nil, nil
+			}
 			if err != nil {
 				// Embedding failures (rate-limit, auth, timeout) are
 				// operationally important — surface at Warn and on the response.
@@ -690,6 +716,29 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 
 	plugin.recordCacheLookupMiss(ctx, state, requestID)
 	return req, nil, nil
+}
+
+// Exhausting optional work is a cache miss, not evidence that the store is
+// unavailable. A usable direct ID or embedding can still cache the eventual
+// provider response. Caller cancellation, in contrast, leaves no writer.
+func (plugin *Plugin) finishExpiredLookup(ctx *schemas.BifrostContext, state *cacheState, requestID string) {
+	if ctx.Err() != nil || state.DirectCacheID == "" && (state.PlaceholderEmbeddings || len(state.Embeddings) == 0) {
+		plugin.clearCacheState(requestID)
+		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
+		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
+	} else {
+		plugin.recordCacheLookupMiss(ctx, state, requestID)
+	}
+	if ctx.Err() == nil {
+		ctx.Log(schemas.LogLevelInfo, fmt.Sprintf("cache lookup exceeded its %s budget; continuing with the provider", plugin.lookupTimeout()))
+	}
+}
+
+func (plugin *Plugin) lookupTimeout() time.Duration {
+	if plugin.config.LookupTimeoutMs == 0 {
+		return time.Duration(DefaultLookupTimeoutMs) * time.Millisecond
+	}
+	return time.Duration(plugin.config.LookupTimeoutMs) * time.Millisecond
 }
 
 // disableUnavailableCache drops this request's cache work only when the store

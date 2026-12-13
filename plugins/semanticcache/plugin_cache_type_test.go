@@ -768,7 +768,7 @@ func runDirectSearchForTest(t *testing.T, plugin *Plugin, ctx *schemas.BifrostCo
 		t.Fatalf("hashMap failed: %v", err)
 	}
 	state.ParamsHash = paramsHash
-	sc, err := plugin.performDirectSearch(ctx, state, req, cacheKey, paramsHash)
+	sc, err := plugin.performDirectSearch(ctx, ctx, state, req, cacheKey, paramsHash)
 	return state, sc, err
 }
 

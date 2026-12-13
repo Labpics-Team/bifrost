@@ -103,6 +103,8 @@
 		"removeSecurityHeader_other": "Supprimer les en-têtes de sécurité : {{headers}}"
 	},
 	"caching": {
+		"lookupTimeout": "Délai maximal de recherche en cache (ms)",
+		"lookupTimeoutHelp": "Temps total accordé à la recherche en cache, embeddings compris. Une fois ce délai écoulé, la requête est envoyée au modèle. Par défaut : 500 ms. Un délai plus long permet davantage de réponses en cache, mais prolonge les recherches lentes.",
 		"title": "Cache local",
 		"description": "Mettez en cache les réponses localement avec deux chemins de recherche complémentaires : correspondance de hachage directe pour les rejeux exacts, et recherche de similarité sémantique pour le contenu associé.",
 		"enableCaching": "Activer le cache",
@@ -162,6 +164,7 @@
 		"selectProviderFirst": "Sélectionnez d’abord un fournisseur",
 		"unexpectedError": "Une erreur inattendue s’est produite. Veuillez réessayer.",
 		"validation": {
+			"lookupTimeout": "Le délai de recherche en cache doit être un nombre entier positif de millisecondes.",
 			"provider": "Choisissez un fournisseur d’embeddings pour le mode sémantique, ou passez en Direct uniquement.",
 			"model": "Choisissez un modèle d’embedding pour le mode sémantique.",
 			"dimension": "Le mode sémantique exige la dimension réelle du modèle d’embedding (doit être > 1).",

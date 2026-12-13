@@ -44,6 +44,7 @@ const supportsEmbedding = (provider: ModelProvider): boolean => {
 
 const defaultDirectConfig: EditorCacheConfig = {
 	ttl: 300,
+	lookup_timeout_ms: 500,
 	threshold: 0.8,
 	dimension: 1,
 	conversation_history_threshold: 3,
@@ -68,7 +69,7 @@ const toEditorCacheConfig = (config?: Partial<EditorCacheConfig>): EditorCacheCo
 	if (!config || isEmptyConfig(config)) {
 		return { ...defaultDirectConfig };
 	}
-	return { ...defaultDirectConfig, ...config };
+	return { ...defaultDirectConfig, ...config, lookup_timeout_ms: config.lookup_timeout_ms || 500 };
 };
 
 const inferMode = (config: EditorCacheConfig): CacheMode => {
@@ -82,6 +83,7 @@ const inferMode = (config: EditorCacheConfig): CacheMode => {
 const buildPayload = (config: EditorCacheConfig, mode: CacheMode): CacheConfig => {
 	const base = {
 		ttl: config.ttl ?? 0,
+		lookup_timeout_ms: config.lookup_timeout_ms ?? 500,
 		threshold: config.threshold ?? 0,
 		conversation_history_threshold: config.conversation_history_threshold,
 		exclude_system_prompt: config.exclude_system_prompt,
@@ -113,6 +115,12 @@ const validateForSave = (config: EditorCacheConfig, mode: CacheMode, t: TFunctio
 		}
 	}
 	if (config.ttl !== undefined && config.ttl < 0) return t("caching.validation.ttl");
+	if (
+		config.lookup_timeout_ms !== undefined &&
+		(!Number.isInteger(config.lookup_timeout_ms) || config.lookup_timeout_ms < 1 || config.lookup_timeout_ms > 9223372036854)
+	) {
+		return t("caching.validation.lookupTimeout");
+	}
 	if (config.threshold !== undefined && (config.threshold < 0 || config.threshold > 1)) {
 		return t("caching.validation.threshold");
 	}
@@ -188,6 +196,7 @@ export default function CachingView() {
 			"embedding_model",
 			"dimension",
 			"ttl",
+			"lookup_timeout_ms",
 			"threshold",
 			"conversation_history_threshold",
 			"exclude_system_prompt",
@@ -439,7 +448,7 @@ export default function CachingView() {
 								{/* Cache settings shared across modes. */}
 								<div className="space-y-4">
 									<h3 className="text-sm font-medium">{t("caching.cacheSettings")}</h3>
-									<div className={cn("grid gap-4", mode === "semantic" ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1")}>
+									<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
 										<div className="space-y-2">
 											<Label htmlFor="ttl">{t("caching.ttl")}</Label>
 											<Input
@@ -463,6 +472,20 @@ export default function CachingView() {
 											<p className="text-muted-foreground text-xs">
 												<Trans t={t} i18nKey="caching.ttlHelp" components={{ b0: <b /> }} />
 											</p>
+										</div>
+										<div className="space-y-2">
+											<Label htmlFor="lookup_timeout_ms">{t("caching.lookupTimeout")}</Label>
+											<Input
+												id="lookup_timeout_ms"
+												data-testid="caching-lookup-timeout-input"
+												type="number"
+												min="1"
+												step="1"
+												placeholder="500"
+												value={cacheConfig.lookup_timeout_ms ?? ""}
+												onChange={(e) => updateLocal({ lookup_timeout_ms: e.target.value === "" ? undefined : Number(e.target.value) })}
+											/>
+											<p className="text-muted-foreground text-xs">{t("caching.lookupTimeoutHelp")}</p>
 										</div>
 										{mode === "semantic" && (
 											<div className="space-y-2">

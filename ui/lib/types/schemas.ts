@@ -1727,6 +1727,7 @@ export const updateProviderRequestSchema = z.object({
 // Cache config schema
 const baseCacheConfigSchema = z.object({
 	ttl: z.number().int().min(1).default(3600),
+	lookup_timeout_ms: z.number().int().min(0).max(9223372036854).optional(),
 	threshold: z.number().min(0).max(1).default(0.8),
 	conversation_history_threshold: z.number().int().min(0).optional(),
 	exclude_system_prompt: z.boolean().optional(),

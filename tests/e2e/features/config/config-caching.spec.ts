@@ -127,6 +127,7 @@ test.describe("Caching mode switch", () => {
       provider: "openai",
       embedding_model: "text-embedding-3-small",
       dimension: 1536,
+      lookup_timeout_ms: 750,
       ttl: 300,
       threshold: 0.8,
       cache_by_model: true,
@@ -142,6 +143,29 @@ test.describe("Caching mode switch", () => {
     await page.getByTestId("caching-mode-direct-tab").click();
     await page.getByTestId("caching-save-button").click();
     await expect.poll(() => savedBodies.length).toBe(1);
-    expect(savedBodies[0].config).toMatchObject({ provider: "", embedding_model: "", dimension: 1 });
+    expect(savedBodies[0].config).toMatchObject({ provider: "", embedding_model: "", dimension: 1, lookup_timeout_ms: 750 });
+    await expect(page.getByTestId("caching-lookup-timeout-input")).toHaveValue("750");
   });
+});
+
+test("cache lookup limit defaults, saves and reloads", async ({ configSettingsPage }) => {
+  const page = configSettingsPage.page;
+  const savedBodies = await mockCachePlugin(page, {
+    dimension: 1,
+    ttl: 300,
+    threshold: 0.8,
+    cache_by_model: true,
+    cache_by_provider: true,
+  });
+
+  await configSettingsPage.goto("caching");
+  const input = page.getByTestId("caching-lookup-timeout-input");
+  await expect(input).toHaveValue("500");
+  await input.fill("750");
+  await page.getByTestId("caching-save-button").click();
+  await expect.poll(() => savedBodies.length).toBe(1);
+  expect(savedBodies[0].config.lookup_timeout_ms).toBe(750);
+
+  await configSettingsPage.goto("caching");
+  await expect(input).toHaveValue("750");
 });
