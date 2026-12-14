@@ -2129,6 +2129,7 @@
 			"workerSetup": "워커 설정",
 			"workerHandoff": "워커 인계",
 			"queueWait": "큐 대기",
+			"retryWait": "재시도 대기",
 			"attributePopulation": "속성 채우기",
 			"miscellaneous": "미측정 연결 처리",
 			"providerInternal": "공급자 처리",

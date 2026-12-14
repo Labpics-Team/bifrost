@@ -2129,6 +2129,7 @@
 			"workerSetup": "Worker 初始化",
 			"workerHandoff": "Worker 交接",
 			"queueWait": "队列等待",
+			"retryWait": "重试等待",
 			"attributePopulation": "属性填充",
 			"miscellaneous": "未捕获的衔接开销",
 			"providerInternal": "提供商处理",

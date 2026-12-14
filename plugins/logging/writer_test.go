@@ -1855,7 +1855,10 @@ func TestProcessBatchAppliesInsertsBeforeUpdates(t *testing.T) {
 
 	partial := buildInitialLogEntry(evictablePending("order-1", "input first"))
 	partial.CreatedAt = time.Now().UTC()
-	update := &logstore.Log{ID: "order-1", Status: "success", TotalTokens: 15}
+	partial.MetadataParsed = map[string]interface{}{"x": "y"}
+	transformations := inputTransformationFixture()
+	update := &logstore.Log{ID: "order-1", Status: "success", TotalTokens: 15,
+		MetadataParsed: map[string]interface{}{inputTransformationsMetadataKey: transformations}}
 
 	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{{logUpdate: update}, {log: partial}}); len(left) != 0 {
 		t.Fatalf("expected no unwritten entries, got %d", len(left))
@@ -1871,6 +1874,10 @@ func TestProcessBatchAppliesInsertsBeforeUpdates(t *testing.T) {
 	if len(row.InputHistoryParsed) != 1 {
 		t.Fatalf("expected input from the insert preserved, got %d messages", len(row.InputHistoryParsed))
 	}
+	if row.MetadataParsed["x"] != "y" {
+		t.Fatalf("expected metadata from the insert preserved, got %v", row.MetadataParsed)
+	}
+	assertLoggedInputTransformations(t, row, &transformations)
 }
 
 // TestReconcileLeavesPartialMetadataIntact guards the metadata column: the
@@ -1893,7 +1900,15 @@ func TestReconcileLeavesPartialMetadataIntact(t *testing.T) {
 
 	ctx := evictionRequestCtx(id)
 	ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, map[string]string{schemas.LoadBalancerMetadataPrefix + "node": "a"})
-	if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult("late output"), nil); err != nil {
+	transformations := inputTransformationFixture()
+	lateResponse := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		InputTransformations: &transformations,
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType: schemas.ResponsesRequest, Provider: schemas.OpenAI,
+			OriginalModelRequested: "model", ResolvedModelUsed: "model",
+		},
+	}}
+	if _, _, err := plugin.PostLLMHook(ctx, lateResponse, nil); err != nil {
 		t.Fatalf("PostLLMHook() error = %v", err)
 	}
 	if err := plugin.Cleanup(); err != nil {
@@ -1909,6 +1924,65 @@ func TestReconcileLeavesPartialMetadataIntact(t *testing.T) {
 	}
 	if got := row.MetadataParsed["x"]; got != "y" {
 		t.Fatalf("expected partial metadata preserved, got %v", row.MetadataParsed)
+	}
+	assertLoggedInputTransformations(t, row, &transformations)
+}
+
+type metadataRetryStore struct {
+	logstore.LogStore
+	reads, writes int
+}
+
+func (s *metadataRetryStore) FindByID(ctx context.Context, id string) (*logstore.Log, error) {
+	s.reads++
+	if s.reads == 1 {
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	}
+	return s.LogStore.FindByID(ctx, id)
+}
+
+func (s *metadataRetryStore) BatchUpdate(ctx context.Context, entries []*logstore.Log) error {
+	s.writes++
+	if s.writes == 1 {
+		// Another metadata update lands after the batch read, before its fallback.
+		if err := s.LogStore.BatchUpdate(ctx, []*logstore.Log{{ID: entries[0].ID, MetadataParsed: map[string]interface{}{"x": "newer"}}}); err != nil {
+			return err
+		}
+		return errors.New("row-level update failure")
+	}
+	return s.LogStore.BatchUpdate(ctx, entries)
+}
+
+// Read errors use the writer's retry policy; per-row fallback must re-read the
+// persisted metadata instead of replaying the map from its failed batch attempt.
+func TestReconcileInputTransformationsRetriesWithCurrentMetadata(t *testing.T) {
+	base := newTestStore(t)
+	t.Cleanup(func() { _ = base.Close(context.Background()) })
+	partial := makeTestLog("metadata-retry")
+	partial.MetadataParsed = map[string]interface{}{"x": "original"}
+	if err := base.CreateIfNotExists(context.Background(), partial); err != nil {
+		t.Fatal(err)
+	}
+	store := &metadataRetryStore{LogStore: base}
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{}}
+	transformations := inputTransformationFixture()
+	update := &logstore.Log{ID: partial.ID, Status: "success", MetadataParsed: map[string]interface{}{inputTransformationsMetadataKey: transformations}}
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{{logUpdate: update}}); len(left) != 0 {
+		t.Fatalf("unexpected unwritten updates: %d", len(left))
+	}
+	if store.reads != 3 || store.writes != 2 || plugin.droppedRequests.Load() != 0 {
+		t.Fatalf("expected read retry and per-row reconcile, got reads=%d writes=%d dropped=%d", store.reads, store.writes, plugin.droppedRequests.Load())
+	}
+	row, err := base.FindByID(context.Background(), partial.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.MetadataParsed["x"] != "newer" {
+		t.Fatalf("fallback restored stale metadata: %v", row.MetadataParsed)
+	}
+	assertLoggedInputTransformations(t, row, &transformations)
+	if len(update.MetadataParsed) != 1 || update.Metadata != nil {
+		t.Fatalf("writer mutated the queued patch: %+v", update)
 	}
 }
 

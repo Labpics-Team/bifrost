@@ -2135,6 +2135,7 @@
 			"workerSetup": "Configuración del worker",
 			"workerHandoff": "Traspaso al worker",
 			"queueWait": "Espera en cola",
+			"retryWait": "Espera antes de reintentar",
 			"attributePopulation": "Población de atributos",
 			"miscellaneous": "Código de enlace no medido",
 			"providerInternal": "Procesamiento del proveedor",

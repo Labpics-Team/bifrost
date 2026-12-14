@@ -5,6 +5,13 @@
     "version": "2.9.1"
   },
   "required_tests": {
+    "github.com/maximhq/bifrost/plugins/logging": [
+      "TestInputTransformationsPersistWithoutContent",
+      "TestReconcileInputTransformationsRetriesWithCurrentMetadata",
+      "TestReconcileLeavesPartialMetadataIntact",
+      "TestProcessBatchAppliesInsertsBeforeUpdates",
+      "TestNativeRetryWaitIsGatewayOverhead"
+    ],
     "github.com/maximhq/bifrost/framework/logstore": [
       "TestSQLiteFilterIndexesPreserveResultsAndCoverQueries"
     ],
@@ -106,10 +113,12 @@
       "TestChatGPTPassthroughStreamEndsWithResponseFailedOnUpstreamError",
       "Test_handleStreaming_ConverterPanicIsRecovered",
       "Test_handleStreaming_TeardownPanicsAreRecovered",
-      "TestPassthroughStreamTeardownPanicIsRecovered"
+      "TestPassthroughStreamTeardownPanicIsRecovered",
+      "TestOpenAIResponsesHTTPInputTransformations"
     ],
     "github.com/maximhq/bifrost/core": [
       "TestStreamStartupDiagnostics",
+      "TestStreamAttemptWindowCoversGenerationAndQueueWait",
       "TestExecuteRequestWithRetries_FailedStreamAttemptLeavesRetrySpanAlone",
       "TestExecuteRequestWithRetries_EmptyStreamSpanEndsOk",
       "TestExecuteRequestWithRetries_StreamSetupDiagnostics",
@@ -154,7 +163,19 @@
       "TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
-      "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal"
+      "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal",
+      "TestSessionRetryRentsOnceThenUsesAvailableKey",
+      "TestSessionAffinityLateKeyOutcomeKeepsNewBinding",
+      "TestSessionAffinityLateRouteOutcomeKeepsNewBinding",
+      "TestSessionAffinityDoesNotMistakeReboundKeyForOldBinding",
+      "TestSessionAffinityLateSuccessDoesNotReviveRetiredBinding",
+      "TestSessionAffinityLateFallbackKeepsNewKeyBinding",
+      "TestSessionAffinitySameRouteFallbackUsesItsOwnSnapshot",
+      "TestSessionAffinityPinnedFallbackSnapshotsBeforeDispatch",
+      "TestSessionAffinityStaleEligibilityReadKeepsNewBinding",
+      "TestSessionRetryPreservesPortableResponsesWire",
+      "TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback",
+      "TestScenarioBoundKeyRateLimitSpillsWithoutProviderFallback"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -176,7 +197,8 @@
       "TestListModelsPaginationLargePage",
       "TestFasthttpContextCancellationReachesChildrenSynchronously",
       "TestFasthttpContextChildDeadlineStaysIndependent",
-      "TestGatewayAutoExecutionOwnershipIsNotWireData"
+      "TestGatewayAutoExecutionOwnershipIsNotWireData",
+      "TestResponsesInputTransformationsWithDefaults"
     ],
     "github.com/maximhq/bifrost/plugins/governance": [
       "TestRateLimitFeedbackWindows",
@@ -211,7 +233,10 @@
     ],
     "github.com/maximhq/bifrost/core/providers/anthropic": [
       "TestToAnthropicChatCompletionError",
-      "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage"
+      "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage",
+      "TestInputTransformations_ResponseRoundTrip",
+      "TestAnthropicMessageStartInputTransformationsRoundTrip",
+      "TestInputTransformations_AnthropicProjection"
     ],
     "github.com/maximhq/bifrost/framework/configstore": [
       "TestOIDCConfig",
@@ -331,7 +356,9 @@
       "TestAdaptiveNativeAffinityDoesNotPromoteARoutingRestrictedFallback",
       "TestAdaptiveNativeAffinitySkipsAnEmptyKeyGrant",
       "TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures",
-      "TestAdaptiveRestoreRetiresLegacyRateHolds"
+      "TestAdaptiveRestoreRetiresLegacyRateHolds",
+      "TestAdaptiveIgnoredAttemptsDoNotPostponeRecovery",
+      "TestAdaptiveCheckpointPreservesObservationAge"
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",
@@ -339,6 +366,16 @@
       "TestConvertMCPToolToBifrostSchema_RetainsRootKeywords",
       "TestMCPDiscoveryKeepsExactSchemaConstraints",
       "TestMCPDiscoverySkipsAmbiguousListEntries"
+    ],
+    "github.com/maximhq/bifrost/framework/kvstore": [
+      "TestStoreCompareAndSwapVersionSurvivesABA",
+      "TestStoreCompareAndSwapHonoursExpiryAndRemoteWrites",
+      "TestStoreCompareAndSwapHasOneWinner",
+      "TestStoreCompareAndSwapReplicatesOnlyAcceptedChanges",
+      "TestStoreSetGetDelete",
+      "TestStoreTTLExpiration",
+      "TestStoreGetAndDelete",
+      "TestStoreClose"
     ]
   }
 }

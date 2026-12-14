@@ -2135,6 +2135,7 @@
 			"workerSetup": "Worker setup",
 			"workerHandoff": "Worker handoff",
 			"queueWait": "Queue wait",
+			"retryWait": "Retry wait",
 			"attributePopulation": "Attribute population",
 			"miscellaneous": "Uncaptured glue",
 			"providerInternal": "Provider processing",

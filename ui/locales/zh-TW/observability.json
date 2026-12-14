@@ -2129,6 +2129,7 @@
 			"workerSetup": "Worker 設定",
 			"workerHandoff": "Worker 交接",
 			"queueWait": "佇列等待",
+			"retryWait": "重試等待",
 			"attributePopulation": "屬性填充",
 			"miscellaneous": "未歸類的銜接開銷",
 			"providerInternal": "供應商處理",

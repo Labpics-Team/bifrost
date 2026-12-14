@@ -15,6 +15,14 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
 
+func cloneInputTransformations(original *[]schemas.InputTransformation) *[]schemas.InputTransformation {
+	if original == nil {
+		return nil
+	}
+	copied := slices.Clone(*original)
+	return &copied
+}
+
 // deepCopyResponsesStreamResponse creates a deep copy of BifrostResponsesStreamResponse
 // to prevent shared data mutation between different plugin accumulators
 func deepCopyResponsesStreamResponse(original *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
@@ -32,6 +40,7 @@ func deepCopyResponsesStreamResponse(original *schemas.BifrostResponsesStreamRes
 	if original.Response != nil {
 		copy.Response = &schemas.BifrostResponsesResponse{}
 		*copy.Response = *original.Response // Shallow copy the struct
+		copy.Response.InputTransformations = cloneInputTransformations(original.Response.InputTransformations)
 
 		// Deep copy the Output slice if present
 		if original.Response.Output != nil {
@@ -1246,10 +1255,11 @@ func (a *Accumulator) processAccumulatedResponsesStreamingChunks(requestID strin
 		}
 		data.FinishReason = lastChunk.FinishReason
 	}
-	// The response envelope carrying service_tier can precede a later usage-only
-	// event, so retain the newest non-nil tier across the stream.
+	// Response metadata can precede a later usage-only event. A missing field
+	// does not erase the newest observation; an explicit empty slice does.
 	reasonChunkIndex := -1
 	tierChunkIndex := -1
+	transformationsChunkIndex := -1
 	for _, streamChunk := range accumulator.ResponsesStreamChunks {
 		if streamChunk.FinishReason != nil && streamChunk.ChunkIndex > reasonChunkIndex {
 			data.FinishReason = streamChunk.FinishReason
@@ -1258,6 +1268,11 @@ func (a *Accumulator) processAccumulatedResponsesStreamingChunks(requestID strin
 		if streamChunk.ServiceTier != nil && streamChunk.ChunkIndex > tierChunkIndex {
 			data.ServiceTier = streamChunk.ServiceTier
 			tierChunkIndex = streamChunk.ChunkIndex
+		}
+		if response := streamChunk.StreamResponse; response != nil && response.Response != nil &&
+			response.Response.InputTransformations != nil && streamChunk.ChunkIndex > transformationsChunkIndex {
+			data.InputTransformations = cloneInputTransformations(response.Response.InputTransformations)
+			transformationsChunkIndex = streamChunk.ChunkIndex
 		}
 	}
 

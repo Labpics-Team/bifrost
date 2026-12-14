@@ -13,7 +13,7 @@ latency = upstream + overhead
 ```
 
 - **Upstream** is time spent waiting on the provider: the network round trip and the provider's own compute. Bifrost cannot make this faster.
-- **Overhead** is Bifrost's own work: parsing the request, converting schemas, running plugins, selecting a key, handing the request between goroutines, and writing the response back.
+- **Overhead** is time spent inside the gateway: parsing the request, converting schemas, running plugins, selecting a key, waiting in its queue or before a retry, and writing the response back. It measures elapsed time, not CPU use.
 
 The **Overhead breakdown** in the log detail view decomposes that overhead into named buckets, grouped into nine categories, so you can see exactly which part of the pipeline a request spent time in.
 
@@ -126,6 +126,7 @@ The internal request pipeline: the glue that moves a request through the core, a
 | Worker setup | Per-attempt field re-read and setup after a worker dequeues the request |
 | Worker handoff | The goroutine-hop latency from the worker back to the caller |
 | Queue wait | Time the request waits in the provider queue before a worker picks it up |
+| Retry wait | Actual time waiting before a native retry, including an accepted provider retry hint; cancellation records only the elapsed wait |
 | Attribute population | Writing prompt and message attributes onto the LLM call span |
 
 ### Networking
@@ -184,6 +185,7 @@ A streamed response is accounted for differently, because most of its time is sp
 
 - **Provider processing and the Miscellaneous residual are not shown.** For a stream, the time between chunks is off-CPU waiting, not Bifrost work, so these two residuals are left out to avoid mislabeling it.
 - **Per-chunk work still appears in the usual rows.** Decoding each chunk shows up in **Response parse** (Serialization), converting chunks in **Stream convert (inbound)** and **Stream convert (outbound)** (Conversion), and writing chunks back to the client in **Client write** (Client delivery). A stream's numbers therefore read like a unary request's.
+- **Explicit gateway waits remain overhead.** Queue wait and retry wait appear under **Processing**, including interrupted waits. A provider's retry hint is a requested delay; the breakdown records the time actually spent waiting. These pauses are outside provider-attempt health timing.
 
 ---
 

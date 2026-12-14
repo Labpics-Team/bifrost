@@ -359,6 +359,7 @@ var overheadBreakdownSpanNames = map[string]struct{}{
 	"response-marshal":         {},
 	"convertor":                {},
 	"queue-wait":               {},
+	"retry-wait":               {},
 	"attribute-population":     {},
 }
 

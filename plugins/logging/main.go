@@ -1945,7 +1945,7 @@ func optionalString(v string) *string {
 }
 
 // captureLoggingHeaders extracts configured logging headers and x-bf-lh-* prefixed headers
-// from the request context, dropping any key under schemas.LoadBalancerMetadataPrefix.
+// from the request context, dropping reserved provider and routing diagnostics.
 // Returns a new metadata map, or nil if no headers were captured.
 // System entries (e.g. isAsyncRequest) and the virtual key's metadata (mergeVirtualKeyMetadata)
 // should be applied AFTER calling this so they take precedence.
@@ -1994,10 +1994,9 @@ func (p *LoggerPlugin) captureLoggingHeaders(ctx *schemas.BifrostContext) map[st
 		}
 	}
 
-	// The load balancer's prefix is reserved for the routing decision mergeLoadBalancerMetadata
-	// adds from the context: a caller key under it would read as a decision that was never made.
+	// Only native observations may populate provider and routing diagnostics.
 	for key := range metadata {
-		if strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
+		if key == inputTransformationsMetadataKey || strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
 			delete(metadata, key)
 		}
 	}
@@ -2638,6 +2637,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.Stream = true
 			applyModelAlias(entry, originalModelRequested, resolvedModelUsed)
 			entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
+			if streamResponse != nil && streamResponse.Data != nil {
+				applyInputTransformationsToEntry(entry, streamResponse.Data.InputTransformations)
+			}
 			// Backfill raw request/response on streaming-error path so cancellation/timeout
 			// log entries still carry raw payloads when content logging + raw storage are
 			// enabled. Mirrors the non-streaming Path A pattern at line 872. Prefer the
@@ -2742,6 +2744,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.Status = logStatusForError(bifrostErr)
 		applyModelAlias(entry, originalModelRequested, resolvedModelUsed)
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
+		if result != nil && result.ResponsesResponse != nil {
+			applyInputTransformationsToEntry(entry, result.ResponsesResponse.InputTransformations)
+		}
 		// Realtime turns that fail mid-stream still need their input transcript
 		// surfaced — backfill from bifrostErr.ExtraFields.RawRequest if present.
 		if requestType == schemas.RealtimeRequest {
@@ -3208,7 +3213,7 @@ func (p *LoggerPlugin) Inject(_ context.Context, trace *schemas.Trace) error {
 				entry.OverheadLatency = nil
 			}
 			if isStreaming && upOK && ovOK {
-				// Streaming: overhead is the measured Bifrost CPU (the breakdown buckets),
+				// Streaming: overhead is the measured gateway phases (the breakdown buckets),
 				// not total-upstream. The remainder (total - upstream - measured) is the
 				// off-CPU relay/scheduler wait the request goroutine spends parked between
 				// provider chunks — not Bifrost work — so it is folded into upstream. This

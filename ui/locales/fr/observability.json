@@ -2135,6 +2135,7 @@
 			"workerSetup": "Préparation du worker",
 			"workerHandoff": "Transmission au worker",
 			"queueWait": "Attente en file",
+			"retryWait": "Attente avant nouvelle tentative",
 			"attributePopulation": "Renseignement des attributs",
 			"miscellaneous": "Code de liaison non capturé",
 			"providerInternal": "Traitement par le fournisseur",

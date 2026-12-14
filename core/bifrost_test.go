@@ -1315,36 +1315,56 @@ func TestRunStreamPreHooks_ReturnsPreHookRequest(t *testing.T) {
 
 // mockKVStore implements schemas.KVStore for session stickiness tests.
 type mockKVStore struct {
-	mu   sync.RWMutex
-	data map[string]struct {
-		value any
-		ttl   time.Duration
-	}
+	mu      sync.RWMutex
+	data    map[string]mockKVEntry
+	version uint64
+}
+
+type mockKVEntry struct {
+	value   any
+	ttl     time.Duration
+	version uint64
 }
 
 func newMockKVStore() *mockKVStore {
-	return &mockKVStore{data: make(map[string]struct {
-		value any
-		ttl   time.Duration
-	})}
+	return &mockKVStore{data: make(map[string]mockKVEntry)}
 }
 
 func (m *mockKVStore) Get(key string) (any, error) {
+	value, _, err := m.GetWithVersion(key)
+	return value, err
+}
+
+func (m *mockKVStore) GetWithVersion(key string) (any, uint64, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if e, ok := m.data[key]; ok {
-		return e.value, nil
+		return e.value, e.version, nil
 	}
-	return nil, fmt.Errorf("key not found")
+	return nil, 0, fmt.Errorf("key not found")
+}
+
+func (m *mockKVStore) CompareAndSwap(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous, exists := m.data[key]
+	if (version == 0 && (exists || value == nil)) || (version != 0 && (!exists || previous.version != version)) {
+		return false, nil
+	}
+	if value == nil {
+		delete(m.data, key)
+	} else {
+		m.version++
+		m.data[key] = mockKVEntry{value: value, ttl: ttl, version: m.version}
+	}
+	return true, nil
 }
 
 func (m *mockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.data[key] = struct {
-		value any
-		ttl   time.Duration
-	}{value: value, ttl: ttl}
+	m.version++
+	m.data[key] = mockKVEntry{value: value, ttl: ttl, version: m.version}
 	return nil
 }
 
@@ -1354,10 +1374,8 @@ func (m *mockKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (bo
 	if _, ok := m.data[key]; ok {
 		return false, nil
 	}
-	m.data[key] = struct {
-		value any
-		ttl   time.Duration
-	}{value: value, ttl: ttl}
+	m.version++
+	m.data[key] = mockKVEntry{value: value, ttl: ttl, version: m.version}
 	return true, nil
 }
 
@@ -7397,10 +7415,10 @@ func TestScenarioDirectKeyGoesOnlyToTheFirstProvider(t *testing.T) {
 	})
 }
 
-// A session's key is used for every retry, so a rate limit does not rotate to a sibling; only the
-// fallback provider moves the session, and A's key binding is dropped. The same request without a
-// session rotates to a sibling on A (plan row IX-19).
-func TestScenarioBoundKeyOnARateLimitDoesNotRotate(t *testing.T) {
+// A portable session turn gives its key one rate-limit retry, then tries an eligible sibling
+// before changing providers. The session follows the key that serves. An independent request
+// has no affinity to preserve and moves to a sibling after the first refusal.
+func TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
 	// a2 and a3 have weight 0: a free pick always lands on a1, a rotation on one of them.
@@ -7414,30 +7432,32 @@ func TestScenarioBoundKeyOnARateLimitDoesNotRotate(t *testing.T) {
 
 	u.answer("sk-a1", http.StatusTooManyRequests)
 	u.clearHits()
-	served, err = scenarioChat(client, sessionCtx("s"), "", "m")
-	requireServed(t, served, err, provB)
-	requireHits(t, u, map[string]int{"sk-a1": 3, "sk-a2": 0, "sk-a3": 0, "sk-b1": 1})
-	if entry := kv.data[SessionStateKey(sessionCtx("s"), SessionStateKindRoute, "", "m")]; entry.value != "prov-b/m" {
-		t.Fatalf("the session should move to the fallback that served, got %+v", entry)
+	info, err := scenarioChatInfo(client, sessionCtx("s"), "", "m")
+	requireServed(t, info.Provider, err, provA)
+	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
+		t.Fatalf("a sibling should serve before the provider fallback: %+v", info)
 	}
-	if _, bound := kv.data[SessionStateKey(sessionCtx("s"), SessionStateKindKey, string(provA), "m")]; bound {
-		t.Fatal("the key binding the turn followed into a failure survived")
+	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1, "sk-b1": 0})
+	if u.count("sk-a2")+u.count("sk-a3") != 1 {
+		t.Fatal("the portable turn should be served by one sibling")
 	}
+	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", info.Key)
 
-	// Without a session the same rate limit rotates to a sibling on A.
+	// Without a session the same rate limit needs no same-key retry on A.
 	u.clearHits()
 	served, err = scenarioChat(client, sessionCtx(""), "", "m")
 	requireServed(t, served, err, provA)
+	requireHits(t, u, map[string]int{"sk-a1": 1})
 	if u.count("sk-a2")+u.count("sk-a3") != 1 || u.count("sk-b1") != 0 {
 		t.Fatalf("a request without a session should rotate on A: a2=%d a3=%d b1=%d", u.count("sk-a2"), u.count("sk-a3"), u.count("sk-b1"))
 	}
 }
 
-// A key bound to the session that starts answering 429, with no fallbacks: the retry policy runs on
-// the bound key, never its siblings, the turn returns the 429 and drops the key binding with a trail
-// line saying so, and the next turn picks a key normally and binds the one that serves (plan row
-// KS-04).
-func TestScenarioBoundKeyRateLimitedWithNoFallbacks(t *testing.T) {
+// A provider fallback is not required to rescue a portable turn from a rate-limited session key.
+// A successful sibling replaces the binding, so the next turn starts there without repeating the
+// rate-limited key or making the caller retry the turn.
+func TestScenarioBoundKeyRateLimitSpillsWithoutProviderFallback(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
 	client := scenarioClient(t, scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
@@ -7446,23 +7466,26 @@ func TestScenarioBoundKeyRateLimitedWithNoFallbacks(t *testing.T) {
 	bindSession(t, kv, "s", SessionStateKindKey, provA, "m", "a1")
 	u.answer("sk-a1", http.StatusTooManyRequests)
 
-	ctx := sessionCtx("s")
-	_, err := scenarioChat(client, ctx, provA, "m")
-	requireStatus(t, err, http.StatusTooManyRequests, "")
-	requireHits(t, u, map[string]int{"sk-a1": 3, "sk-a2": 0, "sk-a3": 0})
-	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
-	if !strings.Contains(routingLogs(ctx), "The key this session followed for prov-a/m failed") {
-		t.Fatalf("the turn should report dropping the key binding it followed:\n%s", routingLogs(ctx))
+	info, err := scenarioChatInfo(client, sessionCtx("s"), provA, "m")
+	requireServed(t, info.Provider, err, provA)
+	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
+		t.Fatalf("an eligible sibling should rescue the turn: %+v", info)
 	}
+	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1})
+	if u.count("sk-a2")+u.count("sk-a3") != 1 {
+		t.Fatal("the portable turn should be served by one sibling")
+	}
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", info.Key)
 
-	// a1 still answers 429; the normal pick rotates off it when it lands there, and binds what serves.
+	// a1 still answers 429; the next turn uses the successful sibling immediately.
 	u.clearHits()
-	served, err := scenarioChat(client, sessionCtx("s"), provA, "m")
-	requireServed(t, served, err, provA)
-	bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
-	if bound == "" || bound == "a1" || u.count("sk-"+bound) != 1 {
-		t.Fatalf("the session should bind the key that served, holds %q (a1=%d a2=%d a3=%d)", bound, u.count("sk-a1"), u.count("sk-a2"), u.count("sk-a3"))
+	next, err := scenarioChatInfo(client, sessionCtx("s"), provA, "m")
+	requireServed(t, next.Provider, err, provA)
+	if next.Key != info.Key || next.IsFallback {
+		t.Fatalf("the next turn should retain the successful sibling %q: %+v", info.Key, next)
 	}
+	requireHits(t, u, map[string]int{"sk-a1": 0, "sk-" + info.Key: 1})
+	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", info.Key)
 }
 
 // Before a session has a key, a transient error is retried on the same key and never rotates: a key

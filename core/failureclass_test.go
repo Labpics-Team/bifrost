@@ -347,7 +347,11 @@ func TestScenarioFailureClassLadder(t *testing.T) {
 				provB: {scenarioKey("b1", 1)},
 			})
 			if tc.deadURL {
-				account.configs[provA].NetworkConfig.BaseURL = "http://127.0.0.1:1"
+				// Close a port allocated by this test: an arbitrary fixed port may
+				// drop connections and exercise a timeout instead of refusal.
+				refused := newScenarioUpstream(t)
+				refused.Close()
+				account.configs[provA].NetworkConfig.BaseURL = refused.URL
 			}
 			if tc.timeout {
 				account.configs[provA].NetworkConfig.DefaultRequestTimeoutInSeconds = 1
@@ -372,7 +376,7 @@ func TestScenarioFailureClassLadder(t *testing.T) {
 			attempts := router.awaitAttempts(t, 1)
 			trail := attempts[0].trail
 			if len(trail) != tc.want.trail {
-				t.Fatalf("A's attempt trail has %d calls %v, want %d", len(trail), trailKeys(trail), tc.want.trail)
+				t.Fatalf("A's attempt trail has %d calls, want %d: %+v", len(trail), tc.want.trail, trail)
 			}
 			if attempts[0].retries != tc.want.trail-1 {
 				t.Fatalf("A reported number_of_retries %d for %d upstream calls", attempts[0].retries, len(trail))

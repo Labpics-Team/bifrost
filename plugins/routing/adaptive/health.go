@@ -124,8 +124,8 @@ func (c *Controller) recoveryDueLocked(r *route, now time.Time) bool {
 	if r == nil || r.failed(now) || r.ProbeUntil.After(now) || c.holdLocked(r.routeID, now) != nil {
 		return false
 	}
-	// Load affects the score, but a stalled physical request must not prevent
-	// future observations after the current admission lease expires.
-	return now.Sub(r.LastSeen) >= recoveryInterval &&
+	// Activity and caller cancellations do not refresh health evidence. An old
+	// checkpoint without an observation time has unknown age and may be checked.
+	return (r.LastObserved.IsZero() || now.Sub(r.LastObserved) >= recoveryInterval) &&
 		(r.recovering() || r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -537,7 +538,7 @@ func (p *LoggerPlugin) updateEndpointLogIndividually(ctx context.Context, update
 // batch failed with a row-level error. It reports false when ctx ended before
 // the row was written or dropped.
 func (p *LoggerPlugin) updateLogIndividually(ctx context.Context, log *logstore.Log) bool {
-	err := p.store.BatchUpdate(ctx, []*logstore.Log{log})
+	err := p.updateLogs(ctx, []*logstore.Log{log})
 	if err == nil {
 		return true
 	}
@@ -547,6 +548,38 @@ func (p *LoggerPlugin) updateLogIndividually(ctx context.Context, log *logstore.
 	p.logger.Warn("individual update failed for log %s: %v", log.ID, err)
 	p.droppedRequests.Add(1)
 	return true
+}
+
+// Reconcile only the new provider observation into the persisted metadata. The
+// queued patch stays unchanged, so retries read the current row after inserts.
+func (p *LoggerPlugin) updateLogs(ctx context.Context, entries []*logstore.Log) error {
+	updates := make([]*logstore.Log, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil || entry.ID == "" {
+			continue
+		}
+		transformations, observed := entry.MetadataParsed[inputTransformationsMetadataKey]
+		if !observed {
+			updates = append(updates, entry)
+			continue
+		}
+		stored, err := p.store.FindByID(ctx, entry.ID)
+		if errors.Is(err, logstore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		update := *entry
+		update.MetadataParsed = maps.Clone(stored.MetadataParsed)
+		if update.MetadataParsed == nil {
+			update.MetadataParsed = make(map[string]interface{}, 1)
+		}
+		update.MetadataParsed[inputTransformationsMetadataKey] = transformations
+		update.Metadata = nil
+		updates = append(updates, &update)
+	}
+	return p.store.BatchUpdate(ctx, updates)
 }
 
 // processBatch writes a batch of log entries, chunked by the store, and
@@ -602,9 +635,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	// update landing in the same batch resolve correctly: the row exists by the
 	// time the update runs. The queue is FIFO and the insert is always enqueued
 	// first (at eviction), so it is never in a later batch than its update.
-	unwrittenUpdates := writeWithRecovery(p, ctx, "log update", logUpdates, func(ctx context.Context, chunk []*logstore.Log) error {
-		return p.store.BatchUpdate(ctx, chunk)
-	}, p.updateLogIndividually)
+	unwrittenUpdates := writeWithRecovery(p, ctx, "log update", logUpdates, p.updateLogs, p.updateLogIndividually)
 	// Relay reconciles run after the relay inserts for the same reason. A row the processing-row
 	// flush already reaped is skipped, not retried.
 	unwrittenEndpointUpdates := writeWithRecovery(p, ctx, "relay log update", endpointLogUpdates, func(ctx context.Context, chunk []*relayLogUpdate) error {

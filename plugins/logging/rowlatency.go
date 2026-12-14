@@ -88,7 +88,7 @@ func splitTraceLatency(trace *schemas.Trace, windows []schemas.AttemptWindow, ro
 			}
 			buckets, measuredMs, isStreaming := overhead.Compute(sub, row.overheadMs, true, row.upstreamMs, true)
 			if isStreaming {
-				// Same rule as a single-row stream: overhead is the measured Bifrost CPU and
+				// Same rule as a single-row stream: overhead is the measured gateway phases and
 				// the off-CPU relay wait between chunks is folded into upstream.
 				measured := min(max(measuredMs, 0), row.overheadMs)
 				row.upstreamMs = row.latencyMs - measured

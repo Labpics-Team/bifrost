@@ -2135,6 +2135,7 @@
 			"workerSetup": "Configurazione worker",
 			"workerHandoff": "Passaggio al worker",
 			"queueWait": "Attesa in coda",
+			"retryWait": "Attesa prima del nuovo tentativo",
 			"attributePopulation": "Compilazione attributi",
 			"miscellaneous": "Codice di raccordo non acquisito",
 			"providerInternal": "Elaborazione provider",

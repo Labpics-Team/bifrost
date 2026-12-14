@@ -51,6 +51,12 @@ checks, recovery, confirmed resolution and configuration changes. Each event
 can link to the native request log that supplied the observation. The existing LLM request logs
 retain provider decisions through Bifrost's normal logging policy.
 
+Status separates `last_seen`, the latest route activity, from `last_observed`,
+the last accepted completed health sample. Starting an attempt or cancelling it
+does not make old health evidence fresh. A current degraded score does not
+describe the whole preceding time window; use incident intervals and request
+logs to inspect that history.
+
 `POST /api/adaptive-routing/conditions/clear` releases holds. Supply `provider`
 and `key_id` to release the whole key, add `model` for one model, or send `{}` to
 release all. A credential or billing refusal holds the whole key and therefore
@@ -77,20 +83,28 @@ providers remain supported.
 If the key catalog cannot be read, health is unknown: that lookup failure alone
 does not prune an explicit fallback or redirect a named provider.
 Explicit caller/rule key pins and direct credentials retain their native
-precedence. Adaptive routing does not change core's retry loop. The native SessionAffinity
-policy retains its binding, TTL and outcome handling. Its adaptive decorator
+precedence. Core owns the retry budget and native SessionAffinity owns binding
+updates. Its adaptive decorator
 rejects a binding only for a confirmed credential or model refusal, or an
 ineligible grant. Temporary failures from other traffic do not displace a
 session before its own attempt. Generated fallback chains retain its eligible
-route so native affinity can select it. An unsuccessful session attempt still
-lets native affinity forget that binding; it is not pinned indefinitely.
+route so native affinity can select it. A known portable typed request can retry
+its bound key once after a temporary rate limit when the wait fits, then release
+the preference if the limit persists. Decoded continuity-sensitive state and
+unknown passthrough bodies retain their existing retry contract; see
+[session affinity](/providers/session-affinity#key-level). A failed outcome can
+retire only the binding version its request observed. A temporary limit on the
+followed primary key preserves that binding when the unchanged request has decoded
+continuity-sensitive state and no route serves, without refreshing its TTL.
+Adaptive routing adds no second retry loop.
 An unused recovery reservation is released for other traffic. Explicit pins
 remain a separate native choice.
 
 With adaptive key selection on, errors have the strongest influence, then
 first-response latency relative to eligible peers and current load. Static key
-weights apply when adaptive key selection is off, including normal native
-session-key affinity; transient health alone does not override that mode. Both
+weights apply when adaptive key selection is off; transient health alone does
+not override that mode. An eligible native session binding can be followed in
+either mode, ahead of ordinary key selection. Both
 modes normally skip held managed keys. A due hold can reserve a real checking
 request. Rate limits do not create holds: native retries own backpressure for
 the current request, including the selected key's explicit Retry-After.
@@ -126,9 +140,12 @@ until a real check or an explicit release resolves the hold.
 A due hold gets a single real checking request when native session affinity
 has not chosen a healthy route and key. A healthy binding is not sacrificed
 for an optional check; recovery can wait for suitable traffic.
-A degraded or recovering route that has not received an attempt for 30 seconds
-can use the same lease for one fresh observation. This priority lease does not
-exclude ordinary traffic from a recovering key. The next attempt resets that interval.
+A degraded or recovering route with no accepted health sample for 30 seconds
+can use the same lease for one fresh observation. A missing `last_observed` is
+unknown age and also permits that check. This priority lease does not exclude
+ordinary traffic from a recovering key. The next accepted health sample resets
+the interval; starting requests and cancellations do not. Elapsed time alone
+does not improve the score or certify recovery.
 
 Recovery uses the route's observed latency and clean-response progress instead
 of multiplying that progress by the preceding failure episode's error penalty.
@@ -189,7 +206,7 @@ check, an operator action or a configuration change resolves them. Reading
 `/api/adaptive-routing/status` does not mutate any routing state. Non-held
 transient cooldowns become usable immediately at their deadline. Existing
 maintenance records the corresponding `state_changed` incident transition and its cooldown reason
-without adding a request, a success, a sample, or a new last-observed time.
+without adding a request, a success, a sample, or a new `last_observed` time.
 A timer can return an incident to Recovering, but cannot mark it resolved.
 
 Each attempt captures the actual selected key's configuration fingerprint, the
@@ -229,7 +246,9 @@ observed**, without claiming recovery or applying the old endpoint's hold.
 The routing telemetry cache retains at most 8,192 key/model records. Maintenance
 removes idle telemetry after 24 hours; it never deletes unresolved conditions.
 The configured snapshot interval saves the most recent telemetry, at most 2,048
-records and 1 MiB. The snapshot carries the lifecycle revision and cannot cross
+records and 1 MiB, including `last_observed`. Older snapshots without that field
+have unknown observation age, not fresh or healthy evidence. Idle cleanup uses
+`last_seen` activity independently. The snapshot carries the lifecycle revision and cannot cross
 a later key rotation or state transition. In-flight attempts and probe leases
 are not restored: after restart a due condition can receive a fresh real check.
 Probe admission only reserves an in-memory lease; it never writes SQLite.

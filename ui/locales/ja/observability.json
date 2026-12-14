@@ -2128,6 +2128,7 @@
 			"workerSetup": "ワーカーのセットアップ",
 			"workerHandoff": "ワーカーへの引き渡し",
 			"queueWait": "キュー待機",
+			"retryWait": "再試行待機",
 			"attributePopulation": "属性の設定",
 			"miscellaneous": "未計測の接続処理",
 			"providerInternal": "プロバイダー処理",

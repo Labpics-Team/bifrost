@@ -59,9 +59,10 @@ type SessionAffinity interface {
 	// ResolveKey is asked once the eligible key pool for a provider attempt has been built. It
 	// answers with the key the session's state settles on, or with ok=false to leave the choice
 	// to ordinary key selection. A pool of one key is offered too, so a binding to a key that
-	// left the pool can be dropped; its answer is ignored, since that one key is used. A returned key is used for
-	// every attempt of the request until the provider rejects it outright (a credential, quota
-	// or model-access failure); the request then continues on another eligible key.
+	// left the pool can be dropped; its answer is ignored, since that one key is used.
+	// A returned key is tried first. Native affinity may yield a portable request after
+	// one short rate-limit retry. Opaque replay and custom policies keep the key until
+	// an outright credential, quota or model-access refusal.
 	ResolveKey(ctx *BifrostContext, provider ModelProvider, model string, eligible []Key) (key Key, ok bool)
 	// Observe is told how the request ended, once: for a unary request when its response is
 	// in, for a stream once the upstream has accepted it and started streaming.
