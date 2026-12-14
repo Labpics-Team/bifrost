@@ -22,7 +22,10 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	const cipher = "local-synthetic-history-for-credential-a"
 	const normal = `{"id":"resp_a","object":"response","created_at":1,"status":"completed","model":"gpt-5.6-sol","output":[{"id":"msg_a","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"history intact","annotations":[],"logprobs":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	const healed = `{"id":"resp_b","object":"response","created_at":1,"status":"completed","model":"gpt-5.6-sol","output":[{"id":"msg_b","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"history missing","annotations":[],"logprobs":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
-	type attempt struct{ credential, history string }
+	type attempt struct {
+		credential string
+		hasHistory bool
+	}
 	var mu sync.Mutex
 	var hits []attempt
 	var throttle, preferB atomic.Bool
@@ -38,8 +41,11 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 		}
 		credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer synthetic-")
 		history := gjson.GetBytes(body, "input.1.encrypted_content").String()
+		if history != "" && history != cipher {
+			t.Error("the original encrypted item changed in transit")
+		}
 		mu.Lock()
-		hits = append(hits, attempt{credential, history})
+		hits = append(hits, attempt{credential, history != ""})
 		mu.Unlock()
 		var out, completion string
 		switch credential {
@@ -139,8 +145,8 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	mu.Lock()
 	attempts := slices.Clone(hits)
 	mu.Unlock()
-	t.Logf("binding after 429=%q; next output=%q; native wire=%+v", keyAfterRefusal, out, attempts)
-	want := []attempt{{"a", ""}, {"a", cipher}, {"b", ""}, {"a", cipher}}
+	t.Logf("binding after 429=%q; native wire=%+v", keyAfterRefusal, attempts)
+	want := []attempt{{"a", false}, {"a", true}, {"b", false}, {"a", true}}
 	if got != nil || out != "history intact" || !slices.Equal(attempts, want) {
 		t.Fatalf("unchanged session retry did not resume with its original history (error %v)", got)
 	}
@@ -149,7 +155,7 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 	refusal := scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": "1"}}
 
-	t.Run("failed fallback does not erase the primary binding", func(t *testing.T) {
+	t.Run("fallback 401 does not erase the rate-limited primary binding", func(t *testing.T) {
 		for _, keys := range [][]schemas.Key{{scenarioKey("a1", 1)}, threeProviders()[provA]} {
 			t.Run(fmt.Sprintf("%d keys", len(keys)), func(t *testing.T) {
 				u := newScenarioUpstream(t)
@@ -163,11 +169,11 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 					t.Fatal("fixture did not bind the primary's key")
 				}
 				u.reply("sk-"+bound, refusal)
-				u.answer("sk-b1", http.StatusServiceUnavailable)
+				u.answer("sk-b1", http.StatusUnauthorized)
 				u.clearHits()
 				_, err = scenarioChat(client, sessionCtx("s"), "", "m")
 				requireStatus(t, err, http.StatusTooManyRequests, "")
-				requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 3})
+				requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 1})
 				requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
 				requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
 				u.heal("sk-" + bound)
@@ -181,27 +187,25 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		}
 	})
 
-	t.Run("the sibling's rate limit cannot preserve an invalid credential", func(t *testing.T) {
-		u := newScenarioUpstream(t)
-		kv := newMockKVStore()
-		account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: threeProviders()[provA]})
-		client := scenarioClient(t, account, &scenarioRouter{route: chainOf(provA)}, kv)
-		served, err := scenarioChat(client, sessionCtx("s"), "", "m")
-		requireServed(t, served, err, provA)
-		bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
-		if bound == "" {
-			t.Fatal("fixture did not bind the primary's key")
-		}
-		other := "a1"
-		if bound == other {
-			other = "a2"
-		}
-		u.answer("sk-"+bound, http.StatusUnauthorized)
-		u.reply("sk-"+other, refusal)
-		u.clearHits()
-		_, err = scenarioChat(client, sessionCtx("s"), "", "m")
-		requireStatus(t, err, http.StatusTooManyRequests, "")
-		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-" + other: 1})
-		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "")
-	})
+	for _, tc := range []struct {
+		name      string
+		primary   []int
+		wantFirst []string
+	}{
+		{"a sibling 429 cannot preserve an invalid credential", []int{http.StatusUnauthorized}, []string{"a", "b"}},
+		{"the bound key's later 401 supersedes its 429", []int{http.StatusTooManyRequests, http.StatusUnauthorized}, []string{"a", "a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, hits := threeKeySessionClient(t, map[string][]int{
+				"a": tc.primary, "b": {http.StatusTooManyRequests}, "c": {http.StatusTooManyRequests},
+			}, nil)
+			_, err := scenarioChat(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
+			requireStatus(t, err, http.StatusTooManyRequests, "")
+			if len(*hits) < len(tc.wantFirst) || !slices.Equal((*hits)[:len(tc.wantFirst)], tc.wantFirst) ||
+				slices.Contains((*hits)[len(tc.wantFirst):], "a") {
+				t.Fatalf("unexpected retry sequence %v, want prefix %v and no reuse of a after 401", *hits, tc.wantFirst)
+			}
+			requireSessionState(t, client.kvStore, "s", SessionStateKindKey, schemas.OpenAI, "gpt-4", "")
+		})
+	}
 }
