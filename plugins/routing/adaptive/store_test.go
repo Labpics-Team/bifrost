@@ -137,26 +137,36 @@ func TestAdaptiveRestoreRetiresLegacyRateHolds(t *testing.T) {
 	c, now := providerController()
 	attachStore(t, c, store)
 	observe(c, "p1", "legacy", "a", modelRefusal())
+	observe(c, "p1", "released", "a", modelRefusal())
 	observe(c, "p1", "m", "b", responseError(401))
 	id := routeID{"p1", "legacy", "a"}
+	released := routeID{"p1", "released", "a"}
 	incidentID := c.conditions[id].IncidentID
 	// Seed the exact persisted shape written by the previous version.
 	if err := c.transition(ctx, func() transition {
 		t := transition{}
-		h := *c.conditions[id]
-		h.HoldClass = schemas.FailureClassRateLimit
-		h.HoldUntil = now.Add(time.Hour)
-		t.upsert = append(t.upsert, &h)
-		i := t.incidentLocked(c, id)
-		i.FailureClass = string(schemas.FailureClassRateLimit)
+		for _, id := range []routeID{id, released} {
+			h := *c.conditions[id]
+			h.HoldClass = schemas.FailureClassRateLimit
+			h.HoldUntil = now.Add(time.Hour)
+			t.upsert = append(t.upsert, &h)
+			i := t.incidentLocked(c, id)
+			i.FailureClass = string(schemas.FailureClassRateLimit)
+		}
 		t.publish = func() {
-			r := c.routes[id]
-			r.FailureClass = schemas.FailureClassRateLimit
-			r.Recovering = true
+			for _, id := range []routeID{id, released} {
+				r := c.routes[id]
+				r.FailureClass = schemas.FailureClassRateLimit
+				r.Recovering = true
+			}
 		}
 		return t
 	}); err != nil {
 		t.Fatal(err)
+	}
+	observe(c, "p1", "released", "a", nil)
+	if c.holdLocked(released, *now) != nil || !c.routes[released].Recovering {
+		t.Fatal("fixture did not retain recovery after releasing the old rate hold")
 	}
 	if err := c.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
@@ -170,8 +180,14 @@ func TestAdaptiveRestoreRetiresLegacyRateHolds(t *testing.T) {
 	if loaded.holdLocked(id, *now) != nil || len(loaded.conditions) != 1 || loaded.holdLocked(routeID{"p1", "m", "b"}, *now) == nil {
 		t.Fatal("restart revived an invented rate hold or removed a credential refusal")
 	}
-	if r := loaded.routes[id]; r == nil || r.Recovering || !r.FailedUntil.IsZero() {
-		t.Fatalf("restart retained the legacy rate-hold recovery penalty: %+v", r)
+	for _, id := range []routeID{id, released} {
+		r := loaded.routes[id]
+		if r == nil || r.Recovering || !r.FailedUntil.IsZero() {
+			t.Fatalf("restart retained the legacy rate-hold recovery penalty: %+v", r)
+		}
+		if r.Samples != c.routes[id].Samples || r.ErrorRate != c.routes[id].ErrorRate || r.LatencyMS != c.routes[id].LatencyMS {
+			t.Fatal("migration replaced observed health with invented recovery")
+		}
 	}
 	detail, err := loaded.GetIncident(ctx, incidentID, "", 100)
 	if err != nil {

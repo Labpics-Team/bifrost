@@ -206,6 +206,13 @@ func (c *Controller) Restore(ctx context.Context) error {
 			if !valid {
 				continue
 			}
+			// Rate holds may already have been released while their old recovery
+			// penalty remains in the checkpoint. Preserve observations, not that policy.
+			if r.KeyID != "" && r.FailureClass == schemas.FailureClassRateLimit {
+				r.FailedUntil = time.Time{}
+				r.Recovering = false
+				r.Recoveries = 0
+			}
 			r.Inflight = 0
 			r.ProbeID = 0
 			r.ProbeUntil = time.Time{}
@@ -232,15 +239,6 @@ func (c *Controller) Restore(ctx context.Context) error {
 				i.Summary = "Rate limits are handled by native retries, not credential holds."
 				i.Action = ""
 				t.events = append(t.events, incidentEvent(i, "configuration_changed", "", i.Summary, now))
-			}
-		}
-		t.publish = func() {
-			for _, h := range t.remove {
-				if r := c.routes[h.routeID]; r != nil && r.FailureClass == schemas.FailureClassRateLimit {
-					r.FailedUntil = time.Time{}
-					r.Recovering = false
-					r.Recoveries = 0
-				}
 			}
 		}
 		return t
