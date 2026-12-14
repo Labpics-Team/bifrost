@@ -37,9 +37,10 @@ const (
 
 // sessionResolution is what sessionAffinity settled for a request before it was dispatched.
 type sessionResolution struct {
-	route    string        // the route binding the request followed, as routeString spells it
-	keyRoute schemas.Route // the route ResolveKey answered for
-	keyID    string        // the key binding the request followed on keyRoute
+	route                      string        // the route binding the request followed, as routeString spells it
+	keyRoute                   schemas.Route // the route ResolveKey answered for
+	keyID                      string        // the key binding the request followed on keyRoute
+	encryptedReplayRateLimited bool          // the followed key temporarily declined a decoded encrypted replay
 }
 
 // sessionAffinity is the session affinity Bifrost ships, installed when the configuration
@@ -47,8 +48,8 @@ type sessionResolution struct {
 // provider that last served it, when routing still offers that provider, and on the key that
 // last served it within a provider, while that key stays eligible. Bindings are written when
 // a request is served, so a fallback that served becomes the session's new home and a key that
-// only ever failed is never bound. A binding the request followed into a failure is dropped:
-// a session is never held on a provider or key that just failed it for the rest of the TTL.
+// only ever failed is never bound. A binding the request followed into a failure is dropped
+// unless its primary was temporarily rate-limited or the caller cancelled.
 type sessionAffinity struct {
 	kv     schemas.KVStore
 	logger schemas.Logger
@@ -169,16 +170,48 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 	return schemas.Key{}, false
 }
 
+// rememberEncryptedReplayRateLimit runs before fallback overwrites the primary's attempt trail.
+// A rate limit from a sibling, or after the original replay was stripped, is not evidence
+// that the bound key merely declined the encrypted replay temporarily.
+func rememberEncryptedReplayRateLimit(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, req *schemas.BifrostRequest, err *schemas.BifrostError) {
+	resolved, ok := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	route := schemas.Route{Provider: provider, Model: model}
+	if !ok || resolved.keyID == "" || resolved.keyRoute != route ||
+		req == nil || req.ResponsesRequest == nil || ClassifyFailure(err) != schemas.FailureClassRateLimit {
+		return
+	}
+	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 {
+		return
+	}
+	trail, _ := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
+	last := len(trail) - 1
+	for last >= 0 && trail[last].KeyID != resolved.keyID {
+		last--
+	}
+	if last < 0 || trail[last].FailureClass != schemas.FailureClassRateLimit {
+		return
+	}
+	// Use only the known, decoded Responses carrier. Do not interpret an absent
+	// encrypted item as evidence that any other kind of request is portable.
+	for i := range req.ResponsesRequest.Input {
+		if reasoning := req.ResponsesRequest.Input[i].ResponsesReasoning; reasoning != nil && reasoning.EncryptedContent != nil && *reasoning.EncryptedContent != "" {
+			resolved.encryptedReplayRateLimited = true
+			ctx.SetValue(sessionAffinityResolvedKey, resolved)
+			return
+		}
+	}
+}
+
 // Observe implements schemas.SessionAffinity: a served request binds the session to the route
 // and key that served it. A binding the request followed is refreshed when it served and
 // replaced when something else did; a session with no binding takes the first that lands. A
 // fallback that served replaces the key binding on its provider, since it picked that key
 // without the session. A binding the request followed and did not serve on is dropped, whether
-// the request failed outright or a fallback rescued it: the provider or key it named just
-// failed this session, and keeping it would send every request for the rest of the TTL back
-// there first. A failure writes nothing else, a binding the request did not follow says
-// nothing about the failure and is left alone, and a request the caller cancelled keeps
-// everything, since that failure is not the provider's. A request that carried a direct key
+// the request failed outright or a fallback rescued it. A failure writes nothing else, and a
+// binding the request did not follow says nothing about the failure and is left alone.
+// When no route serves, cancellation or a temporary limit on the bound key during an encrypted
+// Responses replay leaves the binding unchanged.
+// A request that carried a direct key
 // and was served by a fallback binds no route: only the first route is tried with the caller's
 // key, so the fallback served on the gateway's keys and says nothing about where the caller's
 // key works.
@@ -189,10 +222,14 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	ttl := sessionTTLFromContext(ctx)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 
-	// A caller that gave up on the request says nothing about the provider or key it followed,
-	// so a cancellation keeps both bindings. A deadline is the provider's failure to answer in
-	// time, and is treated like any other failure below.
-	if outcome.Served == nil && cancelledByCaller(outcome.Err) {
+	limited := resolved.encryptedReplayRateLimited
+	if limited {
+		// Do not carry this observation into another request on the same context.
+		resolved.encryptedReplayRateLimited = false
+		ctx.SetValue(sessionAffinityResolvedKey, resolved)
+	}
+	// A served fallback still becomes the binding, and ordinary failures follow the usual policy.
+	if outcome.Served == nil && (limited || cancelledByCaller(outcome.Err)) {
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {

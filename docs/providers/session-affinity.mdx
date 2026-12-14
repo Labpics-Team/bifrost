@@ -67,7 +67,8 @@ Bindings are written only when a request is served. A failed request writes noth
 | Bound key rejected outright (credential, quota, model access, retired model, region), a sibling key on the same provider served | TTL refreshed | Moved to the sibling key that served |
 | Served by the first provider on the caller's direct key | Written or refreshed (bare model only) | Not written |
 | Served on a pinned key (`x-bf-api-key-id`, `x-bf-api-key`, or a routing-rule pin) | Written only if none exists (bare model only) | Written only if none exists; an existing binding is neither replaced nor refreshed |
-| Failed after following the binding                     | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
+| The bound key rate-limited an unchanged Responses replay with decoded encrypted reasoning; no fallback served | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
+| Other failure after following the binding              | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
 | Cancelled by the caller after following the binding    | Unchanged, the failure is not the provider's                           | Unchanged                                                            |
 | Request failed on every attempt without following a binding | Untouched                                                              | Untouched                                                            |
 | Request refused by governance before routing           | Untouched                                                              | Untouched                                                            |
@@ -167,7 +168,7 @@ Every decision affinity makes is written to the request's routing trail under th
 | `Session was last served by azure for gpt-4o, which is failing on this node, so the routing decision stands`                         | Enterprise only: the load balancer marks the provider as failed here, so the binding was dropped.    |
 | `The key this session last used for azure/gpt-4o is held back by the circuit breaker on this node, so one is being picked`           | Enterprise only: the circuit breaker removed the bound key from the pool, so the binding was dropped. |
 
-The last two entries are emitted only by Bifrost Enterprise; an open-source deployment never writes them, because it follows a binding until the request itself fails, and only then forgets it, which the two entries before them record.
+The last two entries are emitted only by Bifrost Enterprise. In the open-source deployment, the two entries before them record when the request's own outcome deletes a binding.
 
 Both levels record every binding they follow, whether or not it changed the outcome, so a session that agrees with routing is distinguishable in the trail from one that was never consulted.
 
