@@ -154,7 +154,19 @@
       "TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
-      "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal"
+      "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal",
+      "TestSessionRetryRentsOnceThenUsesAvailableKey",
+      "TestSessionAffinityLateKeyOutcomeKeepsNewBinding",
+      "TestSessionAffinityLateRouteOutcomeKeepsNewBinding",
+      "TestSessionAffinityDoesNotMistakeReboundKeyForOldBinding",
+      "TestSessionAffinityLateSuccessDoesNotReviveRetiredBinding",
+      "TestSessionAffinityLateFallbackKeepsNewKeyBinding",
+      "TestSessionAffinitySameRouteFallbackUsesItsOwnSnapshot",
+      "TestSessionAffinityPinnedFallbackSnapshotsBeforeDispatch",
+      "TestSessionAffinityStaleEligibilityReadKeepsNewBinding",
+      "TestSessionRetryPreservesPortableResponsesWire",
+      "TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback",
+      "TestScenarioBoundKeyRateLimitSpillsWithoutProviderFallback"
     ],
     "github.com/maximhq/bifrost/core/providers/utils": [
       "TestStreamDiagnosticsCommitReason",
@@ -331,7 +343,9 @@
       "TestAdaptiveNativeAffinityDoesNotPromoteARoutingRestrictedFallback",
       "TestAdaptiveNativeAffinitySkipsAnEmptyKeyGrant",
       "TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures",
-      "TestAdaptiveRestoreRetiresLegacyRateHolds"
+      "TestAdaptiveRestoreRetiresLegacyRateHolds",
+      "TestAdaptiveIgnoredAttemptsDoNotPostponeRecovery",
+      "TestAdaptiveCheckpointPreservesObservationAge"
     ],
     "github.com/maximhq/bifrost/core/mcp": [
       "TestStreamingMCPDeclarationOwnership",
@@ -339,6 +353,16 @@
       "TestConvertMCPToolToBifrostSchema_RetainsRootKeywords",
       "TestMCPDiscoveryKeepsExactSchemaConstraints",
       "TestMCPDiscoverySkipsAmbiguousListEntries"
+    ],
+    "github.com/maximhq/bifrost/framework/kvstore": [
+      "TestStoreCompareAndSwapVersionSurvivesABA",
+      "TestStoreCompareAndSwapHonoursExpiryAndRemoteWrites",
+      "TestStoreCompareAndSwapHasOneWinner",
+      "TestStoreCompareAndSwapReplicatesOnlyAcceptedChanges",
+      "TestStoreSetGetDelete",
+      "TestStoreTTLExpiration",
+      "TestStoreGetAndDelete",
+      "TestStoreClose"
     ]
   }
 }

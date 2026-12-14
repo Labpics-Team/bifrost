@@ -131,6 +131,74 @@ func TestAdaptiveHoldsSurviveRestartButNotCredentialRotation(t *testing.T) {
 	}
 }
 
+func TestAdaptiveCheckpointPreservesObservationAge(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			ctx := context.Background()
+			store := newSettingsStore(t)
+			c, now := providerController()
+			attachStore(t, c, store)
+			observe(c, "p1", "m", "a", responseError(429))
+			observe(c, "p2", "m", "a", nil)
+			*now = now.Add(20 * time.Second)
+			c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"}).End()
+			if err := c.Checkpoint(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if legacy {
+				state, err := c.stateStore.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rows []map[string]json.RawMessage
+				if err := json.Unmarshal(state.Checkpoint, &rows); err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					delete(row, "last_observed")
+				}
+				data, err := json.Marshal(rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.stateStore.Checkpoint(ctx, state.Revision, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			loaded, loadedNow := providerController()
+			*loadedNow = *now
+			attachStore(t, loaded, store)
+			if err := loaded.Restore(ctx); err != nil {
+				t.Fatal(err)
+			}
+			id := routeID{"p1", "m", "a"}
+			r := loaded.routes[id]
+			if r == nil || r.Samples != 1 || r.ErrorRate != 1 || loaded.stateLocked(r, *loadedNow) != "degraded" {
+				t.Fatalf("restart invented a health observation: %+v", r)
+			}
+			if !legacy {
+				fresh := routeRequest("")
+				if err := loaded.Route(testContext(), fresh); err != nil {
+					t.Fatal(err)
+				}
+				if provider, _, _ := fresh.GetRequestFields(); provider != "p2" {
+					t.Fatalf("restart lost a known observation time: %s", provider)
+				}
+				// The last sample was at t=0, activity at t=20. At t=31 the
+				// persisted observation is due even though activity is recent.
+				*loadedNow = loadedNow.Add(11 * time.Second)
+			}
+			req := routeRequest("")
+			if err := loaded.Route(testContext(), req); err != nil {
+				t.Fatal(err)
+			}
+			if provider, _, _ := req.GetRequestFields(); provider != "p1" {
+				t.Fatalf("checkpoint activity masked an old or undated sample: %s", provider)
+			}
+		})
+	}
+}
+
 func TestAdaptiveRestoreRetiresLegacyRateHolds(t *testing.T) {
 	ctx := context.Background()
 	store := newSettingsStore(t)

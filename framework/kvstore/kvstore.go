@@ -34,14 +34,16 @@ type Config struct {
 
 type entry struct {
 	value     any
+	version   uint64
 	writtenAt int64 // unix nanos, 0 means not written yet
 	expiresAt int64 // unix nanos, 0 means no expiration
 }
 
 // Store is an in-memory KV store with optional TTL support.
 type Store struct {
-	mu   sync.RWMutex
-	data map[string]entry
+	mu      sync.RWMutex
+	data    map[string]entry
+	version uint64 // mutation sequence under mu, including accepted remote writes
 
 	defaultTTL      time.Duration
 	cleanupInterval time.Duration
@@ -137,8 +139,10 @@ func (s *Store) SetWithTTL(key string, value any, ttl time.Duration) error {
 	}
 
 	s.mu.Lock()
+	s.version++
 	s.data[key] = entry{
 		value:     value,
+		version:   s.version,
 		writtenAt: now,
 		expiresAt: expiresAt,
 	}
@@ -176,7 +180,7 @@ func (s *Store) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, er
 	}
 
 	s.mu.Lock()
-	
+
 	// Check if key exists and is not expired
 	if existing, ok := s.data[key]; ok {
 		if !isExpired(existing, now) {
@@ -185,10 +189,12 @@ func (s *Store) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, er
 		}
 		// Key exists but is expired, allow overwrite
 	}
-	
+
 	// Key doesn't exist or is expired, set it
+	s.version++
 	s.data[key] = entry{
 		value:     value,
+		version:   s.version,
 		writtenAt: now,
 		expiresAt: expiresAt,
 	}
@@ -220,18 +226,26 @@ func (s *Store) SetRemote(key string, valueJSON []byte, writtenAt int64, expires
 		s.mu.Unlock()
 		return nil // stale gossip — local entry is newer
 	}
-	s.data[key] = entry{value: value, writtenAt: writtenAt, expiresAt: expiresAt}
+	s.version++
+	s.data[key] = entry{value: value, version: s.version, writtenAt: writtenAt, expiresAt: expiresAt}
 	s.mu.Unlock()
 	return nil
 }
 
 // Get retrieves a value by key.
 func (s *Store) Get(key string) (any, error) {
+	value, _, err := s.GetWithVersion(key)
+	return value, err
+}
+
+// GetWithVersion reads a value and its mutation version together. Versions are
+// local to this store; gossip replication does not make them cluster-wide locks.
+func (s *Store) GetWithVersion(key string) (any, uint64, error) {
 	if key == "" {
-		return nil, ErrEmptyKey
+		return nil, 0, ErrEmptyKey
 	}
 	if s.closed.Load() {
-		return nil, ErrClosed
+		return nil, 0, ErrClosed
 	}
 
 	now := time.Now().UnixNano()
@@ -241,7 +255,7 @@ func (s *Store) Get(key string) (any, error) {
 	s.mu.RUnlock()
 
 	if !ok {
-		return nil, ErrNotFound
+		return nil, 0, ErrNotFound
 	}
 	if isExpired(e, now) {
 		s.mu.Lock()
@@ -249,10 +263,55 @@ func (s *Store) Get(key string) (any, error) {
 			delete(s.data, key)
 		}
 		s.mu.Unlock()
-		return nil, ErrNotFound
+		return nil, 0, ErrNotFound
 	}
 
-	return e.value, nil
+	return e.value, e.version, nil
+}
+
+// CompareAndSwap updates a still-current snapshot and its TTL atomically. A nil
+// value deletes the snapshot; version zero permits an initial write only.
+func (s *Store) CompareAndSwap(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	if err := s.validateMutable(key, ttl); err != nil {
+		return false, err
+	}
+	var valueJSON []byte
+	if s.delegate != nil && value != nil {
+		var err error
+		valueJSON, err = sonic.Marshal(value)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	s.mu.Lock()
+	now := time.Now().UnixNano()
+	previous, exists := s.data[key]
+	live := exists && !isExpired(previous, now)
+	if (version == 0 && (live || value == nil)) || (version != 0 && (!live || previous.version != version)) {
+		s.mu.Unlock()
+		return false, nil
+	}
+	var expiresAt int64
+	if value == nil {
+		delete(s.data, key)
+	} else {
+		if ttl > 0 {
+			expiresAt = now + int64(ttl)
+		}
+		s.version++
+		s.data[key] = entry{value: value, version: s.version, writtenAt: now, expiresAt: expiresAt}
+	}
+	s.mu.Unlock()
+
+	if s.delegate != nil {
+		if value == nil {
+			s.delegate.OnDelete(key, now)
+		} else {
+			s.delegate.OnSet(key, valueJSON, now, expiresAt)
+		}
+	}
+	return true, nil
 }
 
 // GetAndDelete retrieves and deletes a key atomically.

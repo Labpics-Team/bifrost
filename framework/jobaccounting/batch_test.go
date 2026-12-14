@@ -932,6 +932,14 @@ func (s *fakeKVStore) Get(key string) (any, error) {
 	return nil, nil
 }
 
+func (s *fakeKVStore) GetWithVersion(key string) (any, uint64, error) {
+	return nil, 0, nil
+}
+
+func (s *fakeKVStore) CompareAndSwap(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	return false, nil
+}
+
 func (s *fakeKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
 	return nil
 }

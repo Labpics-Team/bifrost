@@ -217,7 +217,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 				latency += r.LatencyMS
 				measured++
 			}
-			if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastSeen.Before(d.recover.LastSeen)) {
+			if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastObserved.Before(d.recover.LastObserved)) {
 				d.recover = r
 			}
 		}

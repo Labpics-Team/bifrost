@@ -2070,15 +2070,17 @@ func TestSessionAffinitySingleKeyBindingIsRefreshedOnlyByAFallback(t *testing.T)
 // clockKVStore is a session store whose entries expire on a clock the test moves, so a TTL can be
 // crossed without waiting for it.
 type clockKVStore struct {
-	mu   sync.Mutex
-	now  time.Time
-	data map[string]clockKVEntry
+	mu      sync.Mutex
+	now     time.Time
+	data    map[string]clockKVEntry
+	version uint64
 }
 
 // clockKVEntry is one stored value and the moment it expires.
 type clockKVEntry struct {
 	value   any
 	expires time.Time
+	version uint64
 }
 
 // newClockKVStore returns an empty store whose clock starts now.
@@ -2101,19 +2103,41 @@ func (s *clockKVStore) live(key string) (clockKVEntry, bool) {
 
 // Get implements schemas.KVStore.
 func (s *clockKVStore) Get(key string) (any, error) {
+	value, _, err := s.GetWithVersion(key)
+	return value, err
+}
+
+func (s *clockKVStore) GetWithVersion(key string) (any, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if entry, ok := s.live(key); ok {
-		return entry.value, nil
+		return entry.value, entry.version, nil
 	}
-	return nil, errors.New("key not found")
+	return nil, 0, errors.New("key not found")
+}
+
+func (s *clockKVStore) CompareAndSwap(key string, version uint64, value any, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous, live := s.live(key)
+	if (version == 0 && (live || value == nil)) || (version != 0 && (!live || previous.version != version)) {
+		return false, nil
+	}
+	if value == nil {
+		delete(s.data, key)
+	} else {
+		s.version++
+		s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
+	}
+	return true, nil
 }
 
 // SetWithTTL implements schemas.KVStore.
 func (s *clockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl)}
+	s.version++
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
 	return nil
 }
 
@@ -2124,7 +2148,8 @@ func (s *clockKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (b
 	if _, ok := s.live(key); ok {
 		return false, nil
 	}
-	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl)}
+	s.version++
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl), version: s.version}
 	return true, nil
 }
 

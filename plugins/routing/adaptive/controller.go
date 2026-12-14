@@ -42,6 +42,7 @@ type route struct {
 	Consecutive       int                  `json:"consecutive_failures"`
 	Recoveries        int                  `json:"recoveries"`
 	LastSeen          time.Time            `json:"last_seen"`
+	LastObserved      time.Time            `json:"last_observed,omitempty"` // Completed health sample; activity alone cannot refresh it.
 	ProbeUntil        time.Time            `json:"-"`
 	ProbeID           uint64               `json:"-"`
 	Recovering        bool                 `json:"recovering"`
@@ -61,6 +62,7 @@ type RouteStatus struct {
 	LatencyMS       float64               `json:"latency_ms"`
 	Inflight        int                   `json:"inflight"`
 	LastSeen        time.Time             `json:"last_seen"`
+	LastObserved    time.Time             `json:"last_observed,omitempty"`
 	HoldUntil       *time.Time            `json:"hold_until,omitempty"`
 	FailureClass    schemas.FailureClass  `json:"failure_class,omitempty"`
 	CheckInProgress bool                  `json:"check_in_progress,omitempty"`
@@ -563,6 +565,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	before := c.stateLocked(r, now)
 	wasRecovering := r.recovering()
 	cooldownElapsed := !r.FailedUntil.IsZero() && !r.failed(now)
+	r.LastObserved = now
 	r.Samples++
 	sample := 0.0
 	if failure != "" {
@@ -646,7 +649,7 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 }
 
 func (c *Controller) statusLocked(r *route, now time.Time, baseline float64) RouteStatus {
-	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now, baseline), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
+	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now, baseline), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, LastObserved: r.LastObserved, FailureClass: r.FailureClass}
 	if h := c.holdLocked(r.routeID, now); h != nil {
 		status.applyHold(h, now)
 	} else {

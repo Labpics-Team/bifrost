@@ -37,10 +37,14 @@ const (
 
 // sessionResolution is what sessionAffinity settled for a request before it was dispatched.
 type sessionResolution struct {
-	route                      string        // the route binding the request followed, as routeString spells it
+	route                      string // the route binding the request followed, as routeString spells it
+	routeVersion               uint64
 	keyRoute                   schemas.Route // the route ResolveKey answered for
 	keyID                      string        // the key binding the request followed on keyRoute
-	encryptedReplayRateLimited bool          // the followed key temporarily declined a decoded encrypted replay
+	keyVersion                 uint64
+	fallbackKeyRoute           schemas.Route // the last fallback's binding was observed, not followed
+	fallbackKeyVersion         uint64
+	encryptedReplayRateLimited bool // the followed key temporarily declined decoded opaque session state
 }
 
 // sessionAffinity is the session affinity Bifrost ships, installed when the configuration
@@ -48,8 +52,8 @@ type sessionResolution struct {
 // provider that last served it, when routing still offers that provider, and on the key that
 // last served it within a provider, while that key stays eligible. Bindings are written when
 // a request is served, so a fallback that served becomes the session's new home and a key that
-// only ever failed is never bound. A binding the request followed into a failure is dropped
-// unless its primary was temporarily rate-limited or the caller cancelled.
+// only ever failed is never bound. Outcomes update the version the request observed;
+// a late result cannot undo a concurrent session move or successful refresh.
 type sessionAffinity struct {
 	kv     schemas.KVStore
 	logger schemas.Logger
@@ -81,17 +85,15 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		return chain
 	}
 	key := SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
-	bound, found := SessionStateString(a.kv, key)
-	if !found {
+	bound, version := a.binding(key)
+	if bound == "" {
 		return chain
 	}
 	boundRoute, ok := ParseRouteState(bound)
 	if !ok {
 		// Nothing can follow a binding that names no route, and keeping it would refuse the
 		// next served request's first-writer bind until it expired.
-		if _, err := a.kv.Delete(key); err != nil {
-			a.logger.Warn("error dropping unreadable session route binding: %s", err.Error())
-		}
+		a.forget(key, version, "unreadable route binding")
 		return chain
 	}
 	// A binding names a route, provider and model together, and only that route counts as the
@@ -105,9 +107,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		// The chain is what this request may use, so a binding outside it is stale. Dropping it
 		// lets the next served request bind afresh and the session converge there, instead of
 		// scattering across routing's picks until the binding expires.
-		if _, err := a.kv.Delete(key); err != nil {
-			a.logger.Warn("error dropping session route binding to %s: %s", bound, err.Error())
-		}
+		a.forget(key, version, fmt.Sprintf("route binding to %s", bound))
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session was last served by %s for %s, which this request cannot use, so the routing decision stands and the session rebinds on its next served request", bound, requested.Model))
 		// Refusing a stale binding, and dropping it, is as much a decision as following one: the
 		// engine is listed so a trail entry is never attributed to an engine the request does not
@@ -116,7 +116,10 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return chain
 	}
-	a.remember(ctx, func(r *sessionResolution) { r.route = RouteStateValue(chain[at]) })
+	a.remember(ctx, func(r *sessionResolution) {
+		r.route = RouteStateValue(chain[at])
+		r.routeVersion = version
+	})
 	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 	if at == 0 {
 		// The session and routing agree, so the chain is left as it is. Say so anyway: a trail that
@@ -143,12 +146,18 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 	if a == nil || a.kv == nil || ctx == nil || len(eligible) == 0 {
 		return schemas.Key{}, false
 	}
+	key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)
+	boundID, version := a.binding(key)
 	if fallbackIndex, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); fallbackIndex > 0 {
+		// Fallbacks choose freely, but may replace only the binding that preceded
+		// their attempt. A concurrent success may already have moved it elsewhere.
+		a.remember(ctx, func(r *sessionResolution) {
+			r.fallbackKeyRoute = schemas.Route{Provider: provider, Model: model}
+			r.fallbackKeyVersion = version
+		})
 		return schemas.Key{}, false
 	}
-	key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)
-	boundID, found := SessionStateString(a.kv, key)
-	if !found || (len(eligible) == 1 && eligible[0].ID == boundID) {
+	if boundID == "" || (len(eligible) == 1 && eligible[0].ID == boundID) {
 		return schemas.Key{}, false
 	}
 	for _, candidate := range eligible {
@@ -158,26 +167,25 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		a.remember(ctx, func(r *sessionResolution) {
 			r.keyRoute = schemas.Route{Provider: provider, Model: model}
 			r.keyID = candidate.ID
+			r.keyVersion = version
 		})
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session reused key %s for %s/%s", candidate.Name, provider, model))
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return candidate, true
 	}
-	if _, err := a.kv.Delete(key); err != nil {
-		a.logger.Warn("error deleting stale session key binding for provider=%s: %s", provider, err.Error())
-	}
+	a.forget(key, version, fmt.Sprintf("ineligible key binding on %s/%s", provider, model))
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session last used for %s/%s is no longer eligible, so one is being picked", provider, model))
 	return schemas.Key{}, false
 }
 
 // rememberEncryptedReplayRateLimit runs before fallback overwrites the primary's attempt trail.
 // A rate limit from a sibling, or after the original replay was stripped, is not evidence
-// that the bound key merely declined the encrypted replay temporarily.
+// that the bound key merely declined the opaque replay temporarily.
 func rememberEncryptedReplayRateLimit(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, req *schemas.BifrostRequest, err *schemas.BifrostError) {
 	resolved, ok := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	route := schemas.Route{Provider: provider, Model: model}
 	if !ok || resolved.keyID == "" || resolved.keyRoute != route ||
-		req == nil || req.ResponsesRequest == nil || ClassifyFailure(err) != schemas.FailureClassRateLimit {
+		!hasOpaqueSessionState(req) || ClassifyFailure(err) != schemas.FailureClassRateLimit {
 		return
 	}
 	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 {
@@ -191,26 +199,19 @@ func rememberEncryptedReplayRateLimit(ctx *schemas.BifrostContext, provider sche
 	if last < 0 || trail[last].FailureClass != schemas.FailureClassRateLimit {
 		return
 	}
-	// Use only the known, decoded Responses carrier. Do not interpret an absent
-	// encrypted item as evidence that any other kind of request is portable.
-	for i := range req.ResponsesRequest.Input {
-		if reasoning := req.ResponsesRequest.Input[i].ResponsesReasoning; reasoning != nil && reasoning.EncryptedContent != nil && *reasoning.EncryptedContent != "" {
-			resolved.encryptedReplayRateLimited = true
-			ctx.SetValue(sessionAffinityResolvedKey, resolved)
-			return
-		}
-	}
+	resolved.encryptedReplayRateLimited = true
+	ctx.SetValue(sessionAffinityResolvedKey, resolved)
 }
 
 // Observe implements schemas.SessionAffinity: a served request binds the session to the route
 // and key that served it. A binding the request followed is refreshed when it served and
 // replaced when something else did; a session with no binding takes the first that lands. A
-// fallback that served replaces the key binding on its provider, since it picked that key
-// without the session. A binding the request followed and did not serve on is dropped, whether
+// fallback that served replaces the key binding it observed on its provider. Each change
+// requires that the observed version is still current. A binding the request followed and did not serve on is dropped, whether
 // the request failed outright or a fallback rescued it. A failure writes nothing else, and a
 // binding the request did not follow says nothing about the failure and is left alone.
-// When no route serves, cancellation or a temporary limit on the bound key during an encrypted
-// Responses replay leaves the binding unchanged.
+// When no route serves, cancellation or a temporary limit on the bound key during an opaque
+// replay leaves the binding unchanged.
 // A request that carried a direct key
 // and was served by a fallback binds no route: only the first route is tried with the caller's
 // key, so the fallback served on the gateway's keys and says nothing about where the caller's
@@ -233,13 +234,15 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
-		a.forget(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model), fmt.Sprintf("key binding to %s on %s/%s", resolved.keyID, resolved.keyRoute.Provider, resolved.keyRoute.Model))
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session followed for %s/%s failed, so the session forgets it and a key is picked normally next time", resolved.keyRoute.Provider, resolved.keyRoute.Model))
+		if a.forget(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model), resolved.keyVersion, fmt.Sprintf("key binding to %s on %s/%s", resolved.keyID, resolved.keyRoute.Provider, resolved.keyRoute.Model)) {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session followed for %s/%s failed, so the session forgets it and a key is picked normally next time", resolved.keyRoute.Provider, resolved.keyRoute.Model))
+		}
 	}
 	if outcome.Served == nil {
 		if resolved.route != "" && requested.Provider == "" {
-			a.forget(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model), fmt.Sprintf("route binding to %s", resolved.route))
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the session forgets it and the next request follows the routing decision", requested.Model))
+			if a.forget(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model), resolved.routeVersion, fmt.Sprintf("route binding to %s", resolved.route)) {
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the session forgets it and the next request follows the routing decision", requested.Model))
+			}
 		}
 		return
 	}
@@ -254,45 +257,40 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 			// key to a provider it may not be for. A binding the request followed did not serve,
 			// so it is dropped as for a failure, and the next request follows the routing decision.
 			if resolved.route != "" {
-				a.forget(routeKey, fmt.Sprintf("route binding to %s", resolved.route))
+				a.forget(routeKey, resolved.routeVersion, fmt.Sprintf("route binding to %s", resolved.route))
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Fallback %s served %s without the caller's own key, so the session does not bind to it and the next request follows the routing decision", RouteStateValue(served), requested.Model))
 			schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		} else {
-			a.settle(routeKey, RouteStateValue(served), resolved.route, ttl)
+			a.settle(routeKey, RouteStateValue(served), resolved.route, resolved.routeVersion, ttl)
 		}
 	}
 	if outcome.KeyID != "" {
 		key := SessionStateKey(ctx, SessionStateKindKey, string(served.Provider), served.Model)
 		followed := ""
-		if resolved.keyRoute == served {
+		var version uint64
+		if outcome.Fallback && resolved.fallbackKeyRoute == served {
+			version = resolved.fallbackKeyVersion
+		} else if resolved.keyRoute == served {
 			followed = resolved.keyID
+			version = resolved.keyVersion
 		}
-		if followed == "" && outcome.Fallback {
-			// A fallback attempt gets no key from the session, so a key its provider already held
-			// for the session is older than the one that just served there, and gives way to it.
-			a.replace(key, outcome.KeyID, ttl)
-		} else {
-			a.settle(key, outcome.KeyID, followed, ttl)
-		}
+		a.settle(key, outcome.KeyID, followed, version, ttl)
 	}
 }
 
-// settle writes what served under key. A request that followed no binding binds only if
-// nothing has landed first, so parallel first requests of one session converge on whichever
-// finished first. A request that followed a binding refreshes it when it served and moves it
-// to what served instead.
-func (a *sessionAffinity) settle(key, value, followed string, ttl time.Duration) {
-	if followed == "" {
-		if _, err := a.kv.SetNXWithTTL(key, value, ttl); err != nil {
-			a.logger.Warn("error binding session to %s: %s", value, err.Error())
-		}
+// settle updates only the version this request saw. The first outcome wins
+// among overlapping requests; a late outcome cannot move, delete or revive it.
+// A successful refresh also advances the version, protecting it from an older failure.
+func (a *sessionAffinity) settle(key, value, followed string, version uint64, ttl time.Duration) {
+	changed, err := a.kv.CompareAndSwap(key, version, value, ttl)
+	if err != nil {
+		a.logger.Warn("error binding session to %s: %s", value, err.Error())
 		return
 	}
-	if followed != value {
+	if changed && followed != "" && followed != value {
 		a.logger.Debug("session moved from %s to %s", followed, value)
 	}
-	a.replace(key, value, ttl)
 }
 
 // cancelledByCaller reports whether the request ended because the caller abandoned it, which
@@ -301,18 +299,22 @@ func cancelledByCaller(err *schemas.BifrostError) bool {
 	return err != nil && err.Error != nil && err.Error.Type != nil && *err.Error.Type == schemas.RequestCancelled
 }
 
-// forget drops the binding under key, and says so if the store refuses.
-func (a *sessionAffinity) forget(key, what string) {
-	if _, err := a.kv.Delete(key); err != nil {
+// forget retires only the binding this request observed.
+func (a *sessionAffinity) forget(key string, version uint64, what string) bool {
+	changed, err := a.kv.CompareAndSwap(key, version, nil, 0)
+	if err != nil {
 		a.logger.Warn("error dropping failed session %s: %s", what, err.Error())
 	}
+	return changed
 }
 
-// replace binds the session to value under key over whatever was there.
-func (a *sessionAffinity) replace(key, value string, ttl time.Duration) {
-	if err := a.kv.SetWithTTL(key, value, ttl); err != nil {
-		a.logger.Warn("error rebinding session to %s: %s", value, err.Error())
+func (a *sessionAffinity) binding(key string) (string, uint64) {
+	raw, version, err := a.kv.GetWithVersion(key)
+	if err != nil {
+		return "", 0
 	}
+	value, _ := sessionStateValue(raw)
+	return value, version
 }
 
 // remember records part of what this request resolved, for Observe.
@@ -545,6 +547,10 @@ func SessionStateString(kv schemas.KVStore, key string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	return sessionStateValue(raw)
+}
+
+func sessionStateValue(raw any) (string, bool) {
 	var value string
 	switch v := raw.(type) {
 	case string:

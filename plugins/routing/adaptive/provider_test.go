@@ -801,6 +801,69 @@ func TestAdaptiveRecoveryObservationUsesOneLiveLease(t *testing.T) {
 	pick(testContext(), "p1")
 }
 
+func TestAdaptiveIgnoredAttemptsDoNotPostponeRecovery(t *testing.T) {
+	for _, ignored := range []string{"caller cancellation", "caller fault", "no observation"} {
+		t.Run(ignored, func(t *testing.T) {
+			c, now := providerController()
+			observe(c, "p1", "m", "a", responseError(429))
+			observe(c, "p2", "m", "a", nil)
+			before := *c.routes[routeID{"p1", "m", "a"}]
+			for range 3 {
+				*now = now.Add(20 * time.Second)
+				parent, cancel := context.WithCancel(context.Background())
+				ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+				a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a", KeyName: "A"})
+				if a == nil {
+					cancel()
+					t.Fatal("attempt was not tracked")
+				}
+				switch ignored {
+				case "caller cancellation":
+					a.Observe(nil, responseError(429))
+					cancel()
+				case "caller fault":
+					a.Observe(nil, responseError(400))
+				}
+				a.End()
+				cancel()
+			}
+			after := c.routes[before.routeID]
+			if after.Samples != before.Samples || after.ErrorRate != before.ErrorRate || !after.LastSeen.Equal(*now) {
+				t.Fatalf("ignored traffic must update activity without changing health: %+v", after)
+			}
+			ctx := testContext()
+			req := routeRequest("")
+			if err := c.Route(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			provider, _, fallbacks := req.GetRequestFields()
+			if provider != "p1" || len(fallbacks) != 1 || fallbacks[0].Provider != "p2" {
+				t.Fatalf("activity postponed a stale observation's recheck: %s %+v", provider, fallbacks)
+			}
+			key, err := c.SelectKey(ctx, testKeys, provider, "m")
+			if err != nil || key.ID != "a" {
+				t.Fatalf("recheck did not select the stale key: %s %v", key.ID, err)
+			}
+			parallel := routeRequest("")
+			if err := c.Route(testContext(), parallel); err != nil {
+				t.Fatal(err)
+			}
+			if provider, _, _ := parallel.GetRequestFields(); provider != "p2" {
+				t.Fatalf("stale observation admitted a second recovery check: %s", provider)
+			}
+			observeWithContext(c, ctx, "p1", "m", key.ID, nil)
+			*now = now.Add(20 * time.Second)
+			fresh := routeRequest("")
+			if err := c.Route(testContext(), fresh); err != nil {
+				t.Fatal(err)
+			}
+			if provider, _, _ := fresh.GetRequestFields(); provider != "p2" {
+				t.Fatalf("completed observation did not restart the recovery interval: %s", provider)
+			}
+		})
+	}
+}
+
 func TestAdaptiveChoosesHealthiestProviderAndWeightsKeys(t *testing.T) {
 	c, _ := providerController()
 	for _, key := range testKeys {
