@@ -8030,8 +8030,8 @@ func requireBackoff(t *testing.T, arrivals []time.Time, initial time.Duration) {
 }
 
 // A pinned key, whether a rule's target pinned it or the caller sent x-bf-api-key-id, has nothing
-// behind it: a transient error and a rate limit are retried on the pin and returned, and a rejected
-// key is tried once. Within the retry budget that rejection becomes 502 upstream_credentials_exhausted;
+// behind it: a transient error and a rate limit are retried on the pin within the retry budget.
+// A rate hint beyond the wait budget and a rejected key are tried once. Within the retry budget that rejection becomes 502 upstream_credentials_exhausted;
 // with no retries it is the provider's own 401. The transient retries wait out the backoff between
 // attempts (plan rows RR-08, RR-09, RR-10 for the rule's pin and KH-02, KH-05, KH-04 for the
 // caller's; one subtest per row and case, named after the row).
@@ -8044,8 +8044,8 @@ func TestScenarioPinnedKeyFailuresStayOnThePin(t *testing.T) {
 		rows  []string // the plan row of each case below, in order
 	}
 	sources := []pinSource{
-		{name: "rule pin", route: fixedRoute(schemas.Fallback{Provider: provA, Model: "m", KeyID: "a2"}), ctx: func() *schemas.BifrostContext { return sessionCtx("") }, rows: []string{"RR-08", "RR-09", "RR-10", "RR-10"}},
-		{name: "caller pin", ctx: func() *schemas.BifrostContext { return pinCtx("", "a2") }, named: provA, rows: []string{"KH-02", "KH-05", "KH-04", "KH-04"}},
+		{name: "rule pin", route: fixedRoute(schemas.Fallback{Provider: provA, Model: "m", KeyID: "a2"}), ctx: func() *schemas.BifrostContext { return sessionCtx("") }, rows: []string{"RR-08", "RR-09", "RR-09", "RR-10", "RR-10"}},
+		{name: "caller pin", ctx: func() *schemas.BifrostContext { return pinCtx("", "a2") }, named: provA, rows: []string{"KH-02", "KH-05", "KH-05", "KH-04", "KH-04"}},
 	}
 	for _, source := range sources {
 		for i, tc := range []struct {
@@ -8058,7 +8058,8 @@ func TestScenarioPinnedKeyFailuresStayOnThePin(t *testing.T) {
 			class      schemas.FailureClass
 		}{
 			{name: "transient 500", reply: scenarioReply{status: http.StatusInternalServerError, body: `{"error":{"message":"The server had an error","type":"server_error"}}`}, maxRetries: 2, hits: 3, status: 500, class: schemas.FailureClassTransient},
-			{name: "rate limit 429", reply: scenarioReply{status: http.StatusTooManyRequests, body: `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`, header: map[string]string{"Retry-After": "7"}}, maxRetries: 2, hits: 3, status: 429, class: schemas.FailureClassRateLimit},
+			{name: "rate limit 429 within the retry budget", reply: scenarioReply{status: http.StatusTooManyRequests, body: `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`}, maxRetries: 2, hits: 3, status: 429, class: schemas.FailureClassRateLimit},
+			{name: "rate limit 429 beyond the wait budget", reply: scenarioReply{status: http.StatusTooManyRequests, body: `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`, header: map[string]string{"Retry-After": "7"}}, maxRetries: 2, hits: 1, status: 429, class: schemas.FailureClassRateLimit},
 			{name: "rejected 401 within the budget", reply: scenarioReply{status: http.StatusUnauthorized, body: `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`}, maxRetries: 2, hits: 1, status: 502, errType: "upstream_credentials_exhausted", class: schemas.FailureClassCredential},
 			{name: "rejected 401 with no retries", reply: scenarioReply{status: http.StatusUnauthorized, body: `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`}, maxRetries: 0, hits: 1, status: 401, class: schemas.FailureClassCredential},
 		} {
