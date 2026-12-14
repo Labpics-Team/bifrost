@@ -149,6 +149,7 @@
       "TestAdmittedMCPInterruptedStream",
       "TestAdmittedMCPStreamShellOwnership",
       "TestReasoningRecoveryKeepsFallbackHistory",
+      "TestReasoningRecoveryDoesNotChangeNextCredentialsHistory",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
       "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal"

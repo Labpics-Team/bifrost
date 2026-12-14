@@ -7528,9 +7528,13 @@ func executeRequestWithRetries[T any](
 	// that never will. The walk is bounded by the pool: the keyProvider reports
 	// errAllKeysDead once no key is left.
 	extraAttempts := 0
-	// True once encrypted_content has been stripped from the request, so the fail-soft
-	// fires at most once per request and an upstream that keeps rejecting cannot loop.
-	strippedEncryptedContent := false
+	// Recovery is local to the credential that rejected the original history.
+	// Keep both forms only if that one recovery was needed.
+	type reasoningRecovery struct {
+		keyID              string
+		original, stripped schemas.BifrostRequest
+	}
+	var recovery *reasoningRecovery
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false
@@ -7772,6 +7776,14 @@ func executeRequestWithRetries[T any](
 				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
 				bifrostError = newBifrostCtxDoneError(ctx, stage)
 				break
+			}
+		}
+
+		if recovery != nil && currentKey.ID != previousKeyID {
+			if currentKey.ID == recovery.keyID {
+				*req = recovery.stripped
+			} else {
+				*req = recovery.original
 			}
 		}
 
@@ -8116,22 +8128,24 @@ func executeRequestWithRetries[T any](
 		// providers word the verdict differently and reword it without notice, and a
 		// missed phrasing handed a healable 400 to the client. stripUnverifiableReasoning
 		// returns false when there is nothing to strip, so the extra attempt is spent
-		// only on requests that carry a token. Runs once per request.
+		// only on requests that carry a token. Runs once per retry loop.
 		lastWasEncryptedContentStrip = false
 		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
 		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
-		if !shouldRetry && !strippedEncryptedContent && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) &&
-			stripUnverifiableReasoning(ctx, req) {
-			strippedEncryptedContent = true
-			lastWasEncryptedContentStrip = true
-			extraAttempts++
-			shouldRetry = true
-			if isEncryptedReasoningRejection(bifrostError) {
-				logger.Warn("upstream rejected replayed encrypted reasoning content for %s/%s; retrying once without it: %s", providerKey, model, errMessage)
-			} else {
-				logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
+		if !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
+			original := *req
+			if stripUnverifiableReasoning(ctx, req) {
+				recovery = &reasoningRecovery{keyID: currentKey.ID, original: original, stripped: *req}
+				lastWasEncryptedContentStrip = true
+				extraAttempts++
+				shouldRetry = true
+				if isEncryptedReasoningRejection(bifrostError) {
+					logger.Warn("upstream rejected replayed encrypted reasoning content for %s/%s; retrying once without it: %s", providerKey, model, errMessage)
+				} else {
+					logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
+				}
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
 			}
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
 		}
 
 		// A thinking block "bound to a different conversation" is resent once with
