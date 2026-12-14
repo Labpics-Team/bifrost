@@ -46,7 +46,7 @@ func TestAdaptiveAdmissionCannotAdoptReplacementCredential(t *testing.T) {
 func TestAdaptiveWholeKeyCheckReplacesExistingModelHold(t *testing.T) {
 	c, now := providerController()
 	attachStore(t, c, newSettingsStore(t))
-	observe(c, "p1", "model-a", "a", responseError(429))
+	observe(c, "p1", "model-a", "a", modelRefusal())
 	modelHold := *c.conditions[routeID{"p1", "model-a", "a"}]
 	observe(c, "p1", "model-b", "a", responseError(401))
 	*now = now.Add(time.Minute)
@@ -55,7 +55,7 @@ func TestAdaptiveWholeKeyCheckReplacesExistingModelHold(t *testing.T) {
 	if err != nil || key.ID != "a" {
 		t.Fatalf("whole-key check not selected: %s %v", key.ID, err)
 	}
-	observeWithContext(c, ctx, "p1", "model-a", "a", responseError(429))
+	observeWithContext(c, ctx, "p1", "model-a", "a", modelRefusal())
 	state, err := c.stateStore.Load(context.Background())
 	if err != nil || len(state.Conditions) != 1 || !c.PersistenceStatus().Healthy {
 		t.Fatalf("masked model hold was not atomically replaced: %+v %v %+v", state.Conditions, err, c.PersistenceStatus())
@@ -192,7 +192,7 @@ func TestAdaptiveUnchangedMaintenancePreservesCheckpoint(t *testing.T) {
 }
 
 func TestAdaptiveRecoveryIdentitySurvivesWithoutCheckpoint(t *testing.T) {
-	for _, status := range []int{401, 429} {
+	for _, status := range []int{401, 404} {
 		for _, rotated := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d/rotated=%t", status, rotated), func(t *testing.T) {
 				c, _ := testController()
@@ -201,9 +201,13 @@ func TestAdaptiveRecoveryIdentitySurvivesWithoutCheckpoint(t *testing.T) {
 				live := schemas.Key{ID: "a", Value: *schemas.NewSecretVar("old")}
 				catalog := func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return []schemas.Key{live}, nil }
 				c.SetCatalog(nil, catalog, nil)
-				observe(c, "p", "m", "a", responseError(status))
+				refusal := responseError(status)
+				if status == 404 {
+					refusal = modelRefusal()
+				}
+				observe(c, "p", "m", "a", refusal)
 				scope := routeID{Provider: "p", KeyID: "a"}
-				if status == 429 {
+				if status == 404 {
 					scope.Model = "m"
 				}
 				id := c.incidents[scope].ID
@@ -474,11 +478,15 @@ func TestAdaptiveSupersededTransientProbeCannotChangeHealth(t *testing.T) {
 }
 
 func TestAdaptiveSupersededHeldProbeCannotChangeHealth(t *testing.T) {
-	for _, refusal := range []int{401, 429} {
+	for _, refusal := range []int{401, 404} {
 		for _, cancelled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("refusal=%d/current-cancelled=%t", refusal, cancelled), func(t *testing.T) {
 				c, now := providerController()
-				observe(c, "p1", "m", "a", responseError(refusal))
+				failure := responseError(refusal)
+				if refusal == 404 {
+					failure = modelRefusal()
+				}
+				observe(c, "p1", "m", "a", failure)
 				id := routeID{"p1", "m", "a"}
 				beginCheck := func(request string) schemas.ProviderAttempt {
 					t.Helper()

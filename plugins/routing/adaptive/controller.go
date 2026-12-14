@@ -291,26 +291,6 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			c.mu.Unlock()
 			return keys[selected], nil
 		}
-		// The native all-held exception must still send the request. When
-		// the remaining capacity is uncertain (temporary rate limits), do
-		// not concentrate every call on one credential just because its
-		// hold deadline happens to be the earliest. Prefer those routes to
-		// confirmed credential/model/quota refusals. This changes neither
-		// hold membership nor the normal mixed-pool/due-check rules.
-		if c.config.load().RouteSelectionEnabled {
-			soft := weightedIndex(keys, func(key schemas.Key) float64 {
-				id := routeID{provider, model, key.ID}
-				score := c.lastResortScoreLocked(id, now)
-				if r := c.routes[id]; r != nil {
-					return score * r.loadFactor()
-				}
-				return score
-			})
-			if soft >= 0 {
-				selected = soft
-				earliest = c.holdLocked(routeID{provider, model, keys[selected].ID}, now)
-			}
-		}
 		// Hold membership and early admission use the same snapshot. Never
 		// wait for the lifecycle writer while selecting a key.
 		id := routeID{provider, model, keys[selected].ID}
@@ -542,10 +522,8 @@ func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) ti
 		cap = 5 * time.Minute
 	case schemas.FailureClassModelGone:
 		cap = 30 * time.Minute
-	case schemas.FailureClassRateLimit:
-		cap = 2 * time.Minute
 	default:
-		return 30 * time.Second
+		return 0
 	}
 	if retryAfter > 0 {
 		return max(10*time.Second, time.Duration(min(retryAfter, int64((24*time.Hour)/time.Millisecond)))*time.Millisecond)
@@ -637,7 +615,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	}
 	keyName := r.KeyName
 	c.mu.Unlock()
-	if r.KeyID != "" && (failure.IsPerKey() || a.holdID != "") {
+	if r.KeyID != "" && (failure.IsPermanentPerKey() || a.holdID != "") {
 		c.completeConditions(a, failure, retryAfter, now)
 	}
 	if before != after || incidentNeedsUpdate {

@@ -473,7 +473,9 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 				return followAttemptTransition(t, a)
 			}
 		}
-		if failure.IsPerKey() {
+		// A rate limit is backpressure on this attempt, not a durable refusal
+		// of the credential. Core owns its retry delay and retry budget.
+		if failure.IsPermanentPerKey() {
 			id := r.routeID
 			if failure.CoversAllModels() {
 				id.Model = ""

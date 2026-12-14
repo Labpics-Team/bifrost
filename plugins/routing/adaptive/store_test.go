@@ -131,6 +131,77 @@ func TestAdaptiveHoldsSurviveRestartButNotCredentialRotation(t *testing.T) {
 	}
 }
 
+func TestAdaptiveRestoreRetiresLegacyRateHolds(t *testing.T) {
+	ctx := context.Background()
+	store := newSettingsStore(t)
+	c, now := providerController()
+	attachStore(t, c, store)
+	observe(c, "p1", "legacy", "a", modelRefusal())
+	observe(c, "p1", "released", "a", modelRefusal())
+	observe(c, "p1", "m", "b", responseError(401))
+	id := routeID{"p1", "legacy", "a"}
+	released := routeID{"p1", "released", "a"}
+	incidentID := c.conditions[id].IncidentID
+	// Seed the exact persisted shape written by the previous version.
+	if err := c.transition(ctx, func() transition {
+		t := transition{}
+		for _, id := range []routeID{id, released} {
+			h := *c.conditions[id]
+			h.HoldClass = schemas.FailureClassRateLimit
+			h.HoldUntil = now.Add(time.Hour)
+			t.upsert = append(t.upsert, &h)
+			i := t.incidentLocked(c, id)
+			i.FailureClass = string(schemas.FailureClassRateLimit)
+		}
+		t.publish = func() {
+			for _, id := range []routeID{id, released} {
+				r := c.routes[id]
+				r.FailureClass = schemas.FailureClassRateLimit
+				r.Recovering = true
+			}
+		}
+		return t
+	}); err != nil {
+		t.Fatal(err)
+	}
+	observe(c, "p1", "released", "a", nil)
+	if c.holdLocked(released, *now) != nil || !c.routes[released].Recovering {
+		t.Fatal("fixture did not retain recovery after releasing the old rate hold")
+	}
+	if err := c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	loaded, loadedNow := providerController()
+	*loadedNow = *now
+	attachStore(t, loaded, store)
+	if err := loaded.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.holdLocked(id, *now) != nil || len(loaded.conditions) != 1 || loaded.holdLocked(routeID{"p1", "m", "b"}, *now) == nil {
+		t.Fatal("restart revived an invented rate hold or removed a credential refusal")
+	}
+	for _, id := range []routeID{id, released} {
+		r := loaded.routes[id]
+		if r == nil || r.Recovering || !r.FailedUntil.IsZero() {
+			t.Fatalf("restart retained the legacy rate-hold recovery penalty: %+v", r)
+		}
+		if r.Samples != c.routes[id].Samples || r.ErrorRate != c.routes[id].ErrorRate || r.LatencyMS != c.routes[id].LatencyMS {
+			t.Fatal("migration replaced observed health with invented recovery")
+		}
+	}
+	detail, err := loaded.GetIncident(ctx, incidentID, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Incident.Status != "no_longer_observed" || detail.Incident.ResolvedAt != nil {
+		t.Fatalf("policy migration claimed provider recovery: %+v", detail.Incident)
+	}
+	revision := loaded.revision
+	if err := loaded.Restore(ctx); err != nil || loaded.revision != revision {
+		t.Fatalf("repeated restart rewrote the migration: %v revision=%d want=%d", err, loaded.revision, revision)
+	}
+}
+
 func cooldownStoreFixture(t *testing.T) (*Controller, *time.Time, *settingsStore) {
 	t.Helper()
 	c, now := providerController()
@@ -246,7 +317,7 @@ func TestAdaptiveCooldownMaintenanceKeepsHoldsAndDisabledHistory(t *testing.T) {
 			ctx := context.Background()
 			c, now, _ := cooldownStoreFixture(t)
 			if held {
-				observe(c, "p1", "m", "a", responseError(429))
+				observe(c, "p1", "m", "a", modelRefusal())
 				observe(c, "p1", "m", "b", responseError(401))
 			} else {
 				config := c.Config()

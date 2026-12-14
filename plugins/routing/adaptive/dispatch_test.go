@@ -39,7 +39,7 @@ func (a *distributionAccount) GetConfigForProvider(_ schemas.ModelProvider) (*sc
 // has two independently usable quotas, even though both refused earlier.
 // This exercises the real worker, key selection, transport and attempt
 // observer; no synthetic probe or second execution of a logical request.
-func TestAdaptiveAllHeldUsesBothAvailableQuotasThroughCore(t *testing.T) {
+func TestAdaptiveRateLimitsPreserveCapacityThroughCore(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		for _, shared := range []bool{false, true} {
 			t.Run(fmt.Sprintf("responses_stream=%t/shared_quota=%t", streaming, shared), func(t *testing.T) {
@@ -169,20 +169,11 @@ func exerciseHeldQuotas(t *testing.T, streaming, shared bool) {
 			t.Fatalf("fixture key %s did not report refusal", id)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		c.mu.Lock()
-		a := c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, c.now())
-		b := c.holdLocked(routeID{schemas.OpenAI, "m", "b"}, c.now())
-		held := a != nil && b != nil && a.HoldClass == schemas.FailureClassRateLimit && b.HoldClass == schemas.FailureClassRateLimit
-		c.mu.Unlock()
-		if held {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("keys did not enter native rate-limit holds")
-		}
-		time.Sleep(time.Millisecond)
+	c.mu.Lock()
+	held := len(c.conditions)
+	c.mu.Unlock()
+	if held != 0 {
+		t.Fatal("temporary refusals became durable credential holds")
 	}
 	seeded.Store(true)
 	var wg sync.WaitGroup
@@ -241,9 +232,11 @@ func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testi
 	for _, scenario := range []struct {
 		name                  string
 		burst, quota, minimum int
+		firstUnavailable      bool
 	}{
-		{"saturated", 64, 16, 30},
-		{"restored", 32, 32, 32},
+		{"saturated", 64, 16, 30, false},
+		{"restored", 32, 32, 32, false},
+		{"fallback restored", 32, 32, 32, true},
 	} {
 		for _, adaptiveKeys := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/adaptive_keys=%t", scenario.name, adaptiveKeys), func(t *testing.T) {
@@ -289,7 +282,7 @@ func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testi
 							refuse(401)
 							return
 						}
-						if position > int32(quota) {
+						if position > int32(quota) || i == 0 && scenario.firstUnavailable {
 							refuse(429)
 							return
 						}
@@ -327,16 +320,15 @@ func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testi
 					if e == nil {
 						t.Fatal("fixture did not refuse initial request")
 					}
-					want := schemas.FailureClassRateLimit
-					if i == 2 {
-						want = schemas.FailureClassCredential
-					}
 					c.mu.Lock()
 					h := c.holdLocked(routeID{p, "m", string(p)}, c.now())
-					valid := h != nil && h.HoldClass == want
+					valid := h == nil
+					if i == 2 {
+						valid = h != nil && h.HoldClass == schemas.FailureClassCredential
+					}
 					c.mu.Unlock()
 					if !valid {
-						t.Fatalf("missing initial %s hold on %s", want, p)
+						t.Fatalf("temporary and credential refusals have the wrong admission state on %s", p)
 					}
 				}
 				seeded.Store(true)
@@ -354,7 +346,10 @@ func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testi
 				}
 				wg.Wait()
 				t.Logf("upstream calls=%d distribution=%d/%d/%d successful work=%d unexpected=%d", sent.Load(), hits[0].Load(), hits[1].Load(), hits[2].Load(), successes.Load(), unexpected.Load())
-				if sent.Load() != int32(burst) || hits[2].Load() != 0 || successes.Load() < int32(scenario.minimum) || unexpected.Load() != 0 {
+				// With zero retries, each logical request may try each usable
+				// provider once. A previous 429 cannot remove a fallback which
+				// may already have capacity again when the primary fails.
+				if sent.Load() < int32(burst) || sent.Load() > int32(2*burst) || hits[0].Load() > int32(burst) || hits[1].Load() > int32(burst) || hits[2].Load() != 0 || successes.Load() < int32(scenario.minimum) || unexpected.Load() != 0 {
 					t.Fatal("all-failed direction selection lost available capacity or changed the native outcome")
 				}
 			})

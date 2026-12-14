@@ -7489,6 +7489,13 @@ func executeRequestWithRetries[T any](
 	var currentKey schemas.Key
 	var usedKeyIDs map[string]bool
 	var deadKeyIDs map[string]bool
+	// Keep each key's refusal with its deadline, including across pool cycles. If
+	// its wait cannot fit the request, return that refusal without losing its hint.
+	type retryHint struct {
+		until   time.Time
+		refusal *schemas.BifrostError
+	}
+	var retryHints map[string]retryHint
 	// The class each dead key died of, so exhaustion can tell an account problem (every
 	// credential rejected) from a model or location problem (no key serves it) when
 	// choosing what to return, and the last error that was about the model or the
@@ -7732,8 +7739,28 @@ func executeRequestWithRetries[T any](
 			// credential swap or a stripped replay.
 			ctxEnded := false
 			stage := "before retry dispatch"
+			backoff := time.Duration(0)
 			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasThinkingDropBlockRetry) {
-				backoff := calculateBackoff(attempts-1, config)
+				backoff = calculateBackoff(attempts-1, config)
+			}
+			// Skipping exponential backoff does not waive an earlier refusal from
+			// this selected key (for example A429 -> B401 -> A).
+			if hint, ok := retryHints[currentKey.ID]; ok {
+				remaining := time.Until(hint.until)
+				waitBudget := config.NetworkConfig.RetryBackoffMax
+				if deadline, ok := ctx.Deadline(); ok {
+					waitBudget = min(waitBudget, time.Until(deadline))
+				}
+				// The maximum pause bounds willingness to wait, not the provider's
+				// hint. Return its refusal so normal fallback can continue immediately.
+				if remaining > 0 && remaining > waitBudget && ctx.Err() == nil {
+					ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+					bifrostError = hint.refusal
+					break
+				}
+				backoff = max(backoff, remaining)
+			}
+			if backoff > 0 {
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
 				stage = "during retry backoff"
@@ -8036,6 +8063,15 @@ func executeRequestWithRetries[T any](
 		errMessage := bifrostError.GetErrorString()
 		if shouldRetry {
 			logger.Debug("attempt failed with a %s error, will retry: %s", class, errMessage)
+			if hint := bifrostError.ExtraFields.RetryAfter; hint > 0 {
+				if retryHints == nil {
+					retryHints = make(map[string]retryHint)
+				}
+				retryHints[currentKey.ID] = retryHint{
+					until:   time.Now().Add(time.Duration(hint) * time.Millisecond),
+					refusal: bifrostError,
+				}
+			}
 		}
 
 		// Stamp the attempt trail (retryable or terminal). FailReason answers "why was this

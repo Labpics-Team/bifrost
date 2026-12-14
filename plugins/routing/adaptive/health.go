@@ -3,8 +3,6 @@ package adaptive
 import (
 	"math"
 	"time"
-
-	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // The public EE contract defines the signals and their precedence, not its
@@ -104,7 +102,7 @@ func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline flo
 // the same absence of capacity as a rejected credential or model. No hold
 // is released and no ordinary eligibility is granted by this calculation.
 func (c *Controller) lastResortScoreLocked(id routeID, now time.Time) float64 {
-	if h := c.holdLocked(id, now); h != nil && h.HoldClass != schemas.FailureClassRateLimit {
+	if c.holdLocked(id, now) != nil {
 		return 0
 	}
 	if r := c.routes[id]; r != nil {

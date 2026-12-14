@@ -7,7 +7,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-func TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts(t *testing.T) {
+func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 	c, now := testController()
 	keys := []schemas.Key{{ID: "a", Weight: 1}, {ID: "b", Weight: 1}, {ID: "revoked", Weight: 1}}
 	for _, k := range keys[:2] {
@@ -17,10 +17,7 @@ func TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts(t *testing.T) {
 	observe(c, "p", "m", "revoked", responseError(401))
 	counts := map[string]int{}
 	probes := map[string]int{}
-	holds := map[string]string{}
-	for _, k := range keys {
-		holds[k.ID] = c.holdLocked(routeID{"p", "m", k.ID}, *now).ID
-	}
+	hold := c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID
 	var pending []schemas.ProviderAttempt
 	for range 200 {
 		ctx := testContext()
@@ -34,7 +31,7 @@ func TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts(t *testing.T) {
 		}
 		a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", Key: key, KeyID: key.ID})
 		if a == nil {
-			t.Fatal("native fail-open lost actual attempt")
+			t.Fatal("native dispatch lost actual attempt")
 		}
 		pending = append(pending, a)
 	}
@@ -44,12 +41,10 @@ func TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts(t *testing.T) {
 		}
 	}()
 	if counts["a"] < 40 || counts["b"] < 40 || counts["revoked"] != 0 {
-		t.Fatalf("all-held dispatch suppressed useful alternatives or preferred known refusal: %v", counts)
+		t.Fatalf("dispatch suppressed possible capacity or preferred known refusal: %v", counts)
 	}
-	for _, k := range keys {
-		if probes[k.ID] > 1 || c.holdLocked(routeID{"p", "m", k.ID}, *now).ID != holds[k.ID] {
-			t.Fatalf("ordinary traffic rewrote the hold or multiplied priority checks: %v", probes)
-		}
+	if len(probes) != 0 || len(c.conditions) != 1 || c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID != hold {
+		t.Fatalf("rate limits created holds/checks or changed the credential refusal: %v", probes)
 	}
 	t.Logf("200 native attempts, no waits or gateway refusals: %v, priority checks: %v", counts, probes)
 }

@@ -11,13 +11,6 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// A provider's retry hint is clamped to this range, so a malformed or extreme value can
-// neither invite an immediate retry storm nor hold a key back for hours.
-const (
-	minRetryAfter = time.Second
-	maxRetryAfter = 5 * time.Minute
-)
-
 // ApplyRetryAfter stamps the retry hint from the response headers onto the error's
 // ExtraFields.RetryAfter, in milliseconds. It leaves the error alone when the headers carry
 // no hint, and when a provider's error parser already set one from the error body, which
@@ -55,37 +48,47 @@ func ApplyRetryAfterHTTP(bifrostErr *schemas.BifrostError, headers http.Header) 
 	}
 }
 
-// SetRetryAfter records a provider's retry hint on the error, in milliseconds, clamped to
-// between minRetryAfter and maxRetryAfter.
+// SetRetryAfter records a provider's non-negative retry hint in milliseconds.
 func SetRetryAfter(bifrostErr *schemas.BifrostError, hint time.Duration) {
-	if bifrostErr == nil {
+	if bifrostErr == nil || hint < 0 {
 		return
 	}
-	bifrostErr.ExtraFields.RetryAfter = min(max(hint, minRetryAfter), maxRetryAfter).Milliseconds()
+	bifrostErr.ExtraFields.RetryAfter = hint.Milliseconds()
 }
 
 // retryAfterHint reads a retry hint from the response headers. now anchors an HTTP-date
 // Retry-After.
 func retryAfterHint(header func(string) string, now time.Time) (time.Duration, bool) {
 	if v := header("retry-after-ms"); v != "" {
-		if ms, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(ms) {
-			return scaledDuration(ms, time.Millisecond), true
+		if ms, err := strconv.ParseFloat(v, 64); err == nil {
+			if hint, ok := scaledDuration(ms, time.Millisecond); ok {
+				return hint, true
+			}
 		}
 	}
 	if v := header("Retry-After"); v != "" {
-		if seconds, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(seconds) {
-			return scaledDuration(seconds, time.Second), true
+		if seconds, err := strconv.ParseFloat(v, 64); err == nil {
+			if hint, ok := scaledDuration(seconds, time.Second); ok {
+				return hint, true
+			}
 		}
 		if at, err := http.ParseTime(v); err == nil {
-			return at.Sub(now), true
+			hint := max(at.Sub(now), 0)
+			if at.After(now.Add(hint)) {
+				return 0, false // Sub saturated because the date exceeds time.Duration.
+			}
+			return hint, true
 		}
 	}
 	return 0, false
 }
 
-// scaledDuration converts a count of units to a duration, bounded to the clamp range first
-// so a huge or infinite header value cannot overflow time.Duration.
-func scaledDuration(count float64, unit time.Duration) time.Duration {
-	bound := float64(maxRetryAfter / unit)
-	return time.Duration(min(max(count, 0), bound) * float64(unit))
+// scaledDuration rejects invalid or unrepresentable hints before converting to an integer.
+func scaledDuration(count float64, unit time.Duration) (time.Duration, bool) {
+	nanoseconds := count * float64(unit)
+	// 2^63 is exclusive: float64(MaxInt64) rounds up to that same value.
+	if math.IsNaN(nanoseconds) || math.IsInf(nanoseconds, 0) || nanoseconds < 0 || nanoseconds >= 1<<63 {
+		return 0, false
+	}
+	return time.Duration(nanoseconds), true
 }

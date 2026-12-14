@@ -78,25 +78,25 @@ If the key catalog cannot be read, health is unknown: that lookup failure alone
 does not prune an explicit fallback or redirect a named provider.
 Explicit caller/rule key pins and direct credentials retain their native
 precedence. Adaptive routing does not change core's retry loop. The native SessionAffinity
-policy retains its binding, TTL and outcome handling; its adaptive decorator
-prevents a held or failed route from being promoted by a session. A healthy
-session stays on its native binding; an unused recovery reservation is released
-so an unbound request or a session without an eligible binding can check it.
-Explicit pins remain a separate native choice.
+policy retains its binding, TTL and outcome handling. Its adaptive decorator
+rejects a binding only for a confirmed credential or model refusal, or an
+ineligible grant. Temporary failures from other traffic do not displace a
+session before its own attempt. Generated fallback chains retain its eligible
+route so native affinity can select it. An unsuccessful session attempt still
+lets native affinity forget that binding; it is not pinned indefinitely.
+An unused recovery reservation is released for other traffic. Explicit pins
+remain a separate native choice.
 
 With adaptive key selection on, errors have the strongest influence, then
 first-response latency relative to eligible peers and current load. Static key
 weights apply when adaptive key selection is off, including normal native
 session-key affinity; transient health alone does not override that mode. Both
 modes normally skip held managed keys. A due hold can reserve a real checking
-request. When every eligible key is held, core's native last-resort attempt
-remains available: adaptive key selection distributes those attempts across
-rate-limited keys by their observed weight rather than concentrating all of
-them on the key with the earliest check time. If there are no rate-limited keys,
-or adaptive key selection is off, the existing earliest-check choice remains.
-This is the all-held exception, including when a hold time came from an upstream
-Retry-After; it does not change hold membership or admit a second checking lease
-for a key. In a mixed pool, temporarily unhealthy keys without a hold can receive
+request. Rate limits do not create holds: native retries own backpressure for
+the current request, including the selected key's explicit Retry-After.
+When every eligible key has a confirmed refusal, core's native last-resort
+attempt retains the earliest-check choice without admitting another checking
+lease. In a mixed pool, temporarily unhealthy keys without a hold can receive
 fallback traffic before any held key is checked early. Cancellation and caller
 faults do not reduce key health. Long successful streams measure the first
 response, not the duration of generation.
@@ -161,10 +161,11 @@ application does not register the upstream large-payload passthrough extension.
 If an external integration activates `LargePayloadMode`, that request retains
 upstream routing and key selection and does not enter adaptive observation.
 
-Holds use core's existing `FailureClass`, with the
-[documented scopes and wait ladder](https://docs.getbifrost.ai/enterprise/adaptive-routing/how-it-works#held-keys).
-Credential and quota refusals hold the whole key; model access, retired models,
-region refusals and rate limits hold one model. A due key receives a single real
+Holds use core's existing `FailureClass` and the refusal's scope.
+Credential and quota refusals hold the whole key; model access, retired models
+and region refusals hold one model. Rate limits are observations, not durable
+credential refusals; [native retries](/features/retries-and-fallbacks#provider-retry-hints)
+handle their explicit wait hints. A due key receives a single real
 checking request. Successful checks release it into recovery; no synthetic probe
 traffic is sent. Transient failures and timeouts affect health but do not create
 credential holds. For the same scope, refusal and credential revision, a hold
@@ -180,6 +181,8 @@ reported as an adaptive selection.
 ## State and maintenance
 
 The native `config.db` holds conditions, lifecycle incidents and their events.
+On startup, legacy rate-limit holds and their recovery penalties are retired.
+Their incidents close as no longer observed, without claiming provider recovery.
 A condition's next-check time is an admission time, never an expiry time. Due
 conditions survive restart, telemetry eviction and idle cleanup until a real
 check, an operator action or a configuration change resolves them. Reading

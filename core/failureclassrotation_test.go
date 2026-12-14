@@ -614,6 +614,171 @@ func TestExecuteRequestWithRetries_TrailKeepsThePerAttemptRetryHint(t *testing.T
 	}
 }
 
+func TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint(t *testing.T) {
+	const hint = 400 * time.Millisecond
+	for _, tc := range []struct {
+		name          string
+		keys          []schemas.Key
+		secondFailure *schemas.BifrostError
+	}{
+		{name: "same key", keys: []schemas.Key{rotationKeyA}},
+		{name: "keyless"},
+		{name: "return after another key is rate limited", keys: []schemas.Key{rotationKeyA, rotationKeyB}, secondFailure: providerError(429, "rate_limit_error", "rate_limit_exceeded", "Rate limit reached")},
+		{name: "return after another credential is refused", keys: []schemas.Key{rotationKeyA, rotationKeyB}, secondFailure: providerError(401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := rotationTestContext()
+			defer ctx.Cancel()
+			calls := 0
+			var limitedAt time.Time
+			handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				if calls == 1 {
+					limitedAt = time.Now()
+					limited := providerError(429, "rate_limit_error", "rate_limit_exceeded", "Rate limit reached")
+					headers := make(http.Header)
+					headers.Set("retry-after-ms", "400")
+					providerUtils.ApplyRetryAfterHTTP(limited, headers)
+					return "", limited
+				}
+				if tc.secondFailure != nil && calls == 2 {
+					return "", tc.secondFailure
+				}
+				if elapsed := time.Since(limitedAt); elapsed < hint {
+					t.Errorf("retried the limited key after %s, before its %s hint elapsed", elapsed, hint)
+				}
+				if tc.secondFailure != nil && k.ID != rotationKeyA.ID {
+					t.Errorf("expected the pool to return to %s, got %s", rotationKeyA.ID, k.ID)
+				}
+				return "ok", nil
+			}
+			var keys func(map[string]bool, map[string]bool) (schemas.Key, error)
+			if len(tc.keys) > 0 {
+				keys = poolKeyProvider(tc.keys)
+			}
+			result, err := executeRequestWithRetries(ctx, createTestConfig(2, time.Millisecond, time.Second), handler,
+				keys, schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+			if err != nil || result != "ok" {
+				t.Fatalf("expected the retry to serve, got %q %v", result, err)
+			}
+			wantCalls := 2
+			if tc.secondFailure != nil {
+				wantCalls++
+			}
+			if calls != wantCalls {
+				t.Errorf("attempts=%d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestWithRetries_CancelDuringRetryHint(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	calls := 0
+	var cancellation *time.Timer
+	defer func() {
+		if cancellation != nil {
+			cancellation.Stop()
+		}
+	}()
+	handler := func(schemas.Key) (string, *schemas.BifrostError) {
+		calls++
+		if calls == 1 {
+			cancellation = time.AfterFunc(30*time.Millisecond, cancel)
+			limited := providerError(429, "rate_limit_error", "rate_limit_exceeded", "Rate limit reached")
+			limited.ExtraFields.RetryAfter = 400
+			return "", limited
+		}
+		return "ok", nil
+	}
+	_, err := executeRequestWithRetries(ctx, createTestConfig(1, time.Millisecond, time.Second), handler,
+		poolKeyProvider([]schemas.Key{rotationKeyA}), schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+	if err == nil || err.Error == nil || err.Error.Type == nil || *err.Error.Type != schemas.RequestCancelled {
+		t.Fatalf("expected cancellation while waiting for the retry hint, got %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("attempts=%d, want only the refused attempt", calls)
+	}
+	if trail := attemptTrail(t, ctx, 1); trail[0].RetryAfter != 400 {
+		t.Errorf("the refused attempt lost its retry hint: %+v", trail[0])
+	}
+	if retries, _ := ctx.Value(schemas.BifrostContextKeyNumberOfRetries).(int); retries != 0 {
+		t.Errorf("reported %d retries even though the next attempt was cancelled", retries)
+	}
+}
+
+func TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hint          time.Duration
+		maxBackoff    time.Duration
+		deadline      time.Duration
+		secondFailure *schemas.BifrostError
+	}{
+		{name: "no deadline uses configured maximum", hint: 400 * time.Millisecond, maxBackoff: time.Millisecond},
+		{name: "deadline does not relax configured maximum", hint: 400 * time.Millisecond, maxBackoff: time.Millisecond, deadline: time.Minute},
+		{name: "earlier deadline reduces wait budget", hint: 400 * time.Millisecond, maxBackoff: time.Second, deadline: 100 * time.Millisecond},
+		{name: "hour hint remains intact without a deadline", hint: time.Hour, maxBackoff: 5 * time.Second},
+		{name: "returning key keeps its own refusal", hint: time.Hour, maxBackoff: time.Millisecond, secondFailure: providerError(401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// Bound a broken implementation without supplying a deadline to the
+			// cases that must exercise the NoDeadline path.
+			cancellation := time.AfterFunc(250*time.Millisecond, cancel)
+			defer cancellation.Stop()
+			deadline := schemas.NoDeadline
+			if tc.deadline > 0 {
+				deadline = time.Now().Add(tc.deadline)
+			}
+			ctx := schemas.NewBifrostContext(parent, deadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			refusal := providerError(429, "rate_limit_error", "rate_limit_exceeded", "Rate limit reached")
+			headers := make(http.Header)
+			headers.Set("retry-after-ms", fmt.Sprint(tc.hint.Milliseconds()))
+			providerUtils.ApplyRetryAfterHTTP(refusal, headers)
+			calls := 0
+			handler := func(schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				if calls == 1 {
+					return "", refusal
+				}
+				if tc.secondFailure != nil && calls == 2 {
+					return "", tc.secondFailure
+				}
+				return "ok", nil
+			}
+			keys := []schemas.Key{rotationKeyA}
+			wantCalls := 1
+			if tc.secondFailure != nil {
+				keys = append(keys, rotationKeyB)
+				wantCalls++
+			}
+			_, err := executeRequestWithRetries(ctx, createTestConfig(2, time.Millisecond, tc.maxBackoff), handler,
+				poolKeyProvider(keys), schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+			if err != refusal {
+				t.Fatalf("expected the selected key's original refusal, got %v", err)
+			}
+			if err.ExtraFields.RetryAfter != tc.hint.Milliseconds() {
+				t.Errorf("retry hint = %d, want the provider's %d", err.ExtraFields.RetryAfter, tc.hint.Milliseconds())
+			}
+			if calls != wantCalls {
+				t.Errorf("attempts=%d, want %d", calls, wantCalls)
+			}
+			attemptTrail(t, ctx, wantCalls)
+			if retries, _ := ctx.Value(schemas.BifrostContextKeyNumberOfRetries).(int); retries != wantCalls-1 {
+				t.Errorf("reported %d retries, want only the %d that ran", retries, wantCalls-1)
+			}
+		})
+	}
+}
+
 // A failure the provider gave no hint for leaves the field at zero rather than inventing one.
 func TestExecuteRequestWithRetries_TrailHasNoHintWhenTheProviderGaveNone(t *testing.T) {
 	ctx := rotationTestContext()

@@ -83,7 +83,7 @@ When a provider says how long to wait before retrying, Bifrost records it on the
 | `retry-after-ms` header | milliseconds | Azure OpenAI |
 | `Retry-After` header | seconds, or an HTTP date | OpenAI, Azure OpenAI, Anthropic, Groq, OpenRouter |
 
-The value is clamped to between 1 second and 5 minutes, and the field is absent when the provider gave no explicit hint. Rate-limit reset headers (`x-ratelimit-reset-*`, `anthropic-ratelimit-*-reset`) are not used: they say when each limit refills, not how long a given request must wait.
+The value preserves the provider's finite, nonnegative duration, including subsecond hints. Invalid or unrepresentable values are ignored; the field is absent when no valid explicit hint was given. Rate-limit reset headers (`x-ratelimit-reset-*`, `anthropic-ratelimit-*-reset`) are not used: they say when each limit refills, not how long a given request must wait.
 
 ```json
 {
@@ -95,18 +95,18 @@ The value is clamped to between 1 second and 5 minutes, and the field is absent 
 
 The same hint is recorded per attempt on the `attempt_trail` as `retry_after_ms`, so a key that was rotated away from still shows how long it asked for. The request's final error only carries the answer from the key it ended on.
 
-The hint is informational: Bifrost's own retries still wait according to the [backoff formula](#backoff-formula) below.
+Before another attempt, native core waits for the greater of its [backoff](#backoff-formula) and the remaining hint from the selected key. Rotating to another key does not transfer the wait; returning to the original key still respects it. Cancellation interrupts the pause.
 
-<Note>
-In Bifrost Enterprise, [Adaptive Routing](/enterprise/adaptive-routing/how-it-works#how-long-a-key-is-held) uses the hint as how long to hold the refused key out of rotation for later requests, never less than 10 seconds.
-</Note>
+The existing `retry_backoff_max` and any remaining request deadline bound each pause. If the selected key's full hint cannot fit, that direction returns its original refusal and hint so native fallback can continue. Core does not shorten the provider's hint and retry early. A long generation deadline does not increase the configured maximum retry pause.
+
+Adaptive routing records rate limits without creating another persistent hold or retry schedule.
 
 ### Backoff formula
 
 Backoff applies to **same-key retries** (transient server 5xx / network errors) and to **`429` rate-limit rotations** (since account-level quotas can be shared across keys). It is skipped only when rotating away from a **permanent per-key failure** (`credential`, `quota`, `model_access`, `model_gone`) to a genuinely different key: a dead key gains nothing from waiting.
 
 ```
-backoff = min(retry_backoff_initial × 2^attempt, retry_backoff_max) × jitter(0.8–1.2)
+backoff = min(min(retry_backoff_initial × 2^attempt, retry_backoff_max) × jitter(0.8–1.2), retry_backoff_max)
 ```
 
 With the defaults of `retry_backoff_initial = 500ms` and `retry_backoff_max = 5000ms`:
@@ -229,7 +229,7 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 |-------|------|---------|-------------|
 | `max_retries` | integer | `0` | Number of additional attempts after the first failure |
 | `retry_backoff_initial` | integer (ms) | `500` | Starting backoff duration in milliseconds |
-| `retry_backoff_max` | integer (ms) | `5000` | Maximum backoff cap in milliseconds |
+| `retry_backoff_max` | integer (ms) | `5000` | Maximum retry pause, including a selected key’s explicit hint |
 
 </Tab>
 </Tabs>

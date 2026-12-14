@@ -201,10 +201,8 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, measured, unheld := 0, 0, 0
-	total, latency, unheldScore, heldScore := 0.0, 0.0, 0.0, 0.0
-	var earliest *condition
-	var earliestScore float64
+	count, measured := 0, 0
+	total, latency, unheldScore := 0.0, 0.0, 0.0
 	for _, key := range keys {
 		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
 			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
@@ -223,20 +221,13 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 				d.recover = r
 			}
 		}
-		// Mirror core's key-pool last resort: an unheld candidate is
-		// tried before all-held fail-open. Static key mode keeps the
-		// earliest-hold choice; adaptive key mode may distribute its
-		// attempts across the temporary refusals.
+		// Health may rank a route last without establishing a credential
+		// refusal. Keep that distinction for native affinity and fail-open.
 		h := c.holdLocked(id, now)
 		fallbackScore := c.lastResortScoreLocked(id, now)
 		if h == nil {
-			unheld++
 			unheldScore += fallbackScore
 		} else {
-			heldScore += fallbackScore
-			if earliest == nil || h.HoldUntil.Before(earliest.HoldUntil) {
-				earliest, earliestScore = h, fallbackScore
-			}
 			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
 				d.due = h
 			}
@@ -245,14 +236,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	if count > 0 {
 		d.eligible = true
 		d.score = total / float64(count)
-		switch {
-		case unheld > 0:
-			d.lastResort = unheldScore / float64(count)
-		case c.config.load().RouteSelectionEnabled:
-			d.lastResort = heldScore / float64(count)
-		default:
-			d.lastResort = earliestScore
-		}
+		d.lastResort = unheldScore / float64(count)
 		// Comparing the inverse first-response latency is relative across the
 		// providers serving this same requested model, including aliases.
 		if measured > 0 {
@@ -435,7 +419,9 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	if !named || checking || cfg.AppendFallbacksToPinned {
 		for _, d := range directions {
-			if d.score > 0 {
+			// Native affinity must still see a temporarily degraded session
+			// route. A health preference does not invalidate its continuation.
+			if d.score > 0 || schemas.IsSessionAffinityActive(ctx) && d.lastResort > 0 {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
 			}
 		}

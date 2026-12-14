@@ -1950,6 +1950,110 @@ func TestResponsesFallbackHealsEncryptedContentRefusal(t *testing.T) {
 	}
 }
 
+// A rejected replay may be usable on the next route. Healing one route must not
+// replace the original history that a later fallback receives.
+func TestReasoningRecoveryKeepsFallbackHistory(t *testing.T) {
+	const encrypted = "compatible-ciphertext"
+	for _, mode := range []string{"unary", "stream"} {
+		for _, raw := range []bool{false, true} {
+			t.Run(mode+"/raw="+strconv.FormatBool(raw), func(t *testing.T) {
+				primary := newRecordingServer(func(attempt int, w http.ResponseWriter) {
+					if attempt == 1 {
+						writeJSON(w, http.StatusBadRequest, azureRefusalBody)
+						return
+					}
+					writeJSON(w, http.StatusServiceUnavailable, `{"error":{"type":"server_error","message":"upstream unavailable"}}`)
+				})
+				defer primary.Close()
+
+				fallbackBodies := &recordingServer{}
+				fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+					}
+					fallbackBodies.record(string(body))
+					if gjson.GetBytes(body, "input.1.encrypted_content").String() != encrypted ||
+						gjson.GetBytes(body, "input.1.id").String() != "rs_067d4968" {
+						writeJSON(w, http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"original history is missing"}}`)
+						return
+					}
+					if mode == "stream" {
+						sseHandler(
+							`{"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"item_id":"msg_1","delta":"tests pass"}`,
+							`{"type":"response.completed","sequence_number":1,"response":`+successBody+`}`,
+						)(w, r)
+					} else {
+						writeJSON(w, http.StatusOK, successBody)
+					}
+				}))
+				defer fallback.Close()
+
+				account := NewMockAccount()
+				configureUpstream(account, schemas.OpenAI, "primary", primary.URL, 0)
+				configureUpstream(account, schemas.Azure, "fallback", fallback.URL, 0)
+				client := newStreamTestClient(t, account)
+				req := newEncryptedReasoningRequest(encrypted).ResponsesRequest
+				req.Fallbacks = []schemas.Fallback{{Provider: schemas.Azure, Model: req.Model}}
+				if raw {
+					req.RawRequestBody = []byte(`{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":"run the tests"},{"id":"rs_067d4968","type":"reasoning","summary":[{"type":"summary_text","text":"planning the run"}],"encrypted_content":"compatible-ciphertext"}]}`)
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+				var requestErr *schemas.BifrostError
+				if mode == "stream" {
+					var stream chan *schemas.BifrostStreamChunk
+					stream, requestErr = client.ResponsesStreamRequest(ctx, req)
+					var output strings.Builder
+					completed := false
+					if stream != nil {
+						for chunk := range stream {
+							if chunk.BifrostError != nil {
+								requestErr = chunk.BifrostError
+							}
+							if response := chunk.BifrostResponsesStreamResponse; response != nil {
+								if response.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && response.Delta != nil {
+									output.WriteString(*response.Delta)
+								}
+								completed = completed || response.Type == schemas.ResponsesStreamResponseTypeCompleted
+							}
+						}
+					}
+					if output.String() != "tests pass" || !completed {
+						t.Errorf("expected completed fallback stream, got output=%q completed=%v", output.String(), completed)
+					}
+				} else {
+					var response *schemas.BifrostResponsesResponse
+					response, requestErr = client.ResponsesRequest(ctx, req)
+					if response == nil || response.ID == nil || *response.ID != "resp_healed_1" {
+						t.Errorf("expected successful fallback response, got %v", response)
+					}
+				}
+				if requestErr != nil {
+					t.Errorf("fallback could continue the original history, got %v", requestErr)
+				}
+				primaryBodies := primary.snapshot()
+				if len(primaryBodies) != 2 {
+					t.Fatalf("primary attempts=%d, want refusal and one healed retry", len(primaryBodies))
+				}
+				if gjson.Get(primaryBodies[0], "input.1.encrypted_content").String() != encrypted ||
+					gjson.Get(primaryBodies[1], "input.1.encrypted_content").Exists() {
+					t.Error("primary must replay the original payload, then retry without it")
+				}
+				bodies := fallbackBodies.snapshot()
+				if len(bodies) != 1 {
+					t.Fatalf("fallback attempts=%d, want one", len(bodies))
+				}
+				if gjson.Get(bodies[0], "input.1.encrypted_content").String() != encrypted ||
+					gjson.Get(bodies[0], "input.1.id").String() != "rs_067d4968" {
+					t.Errorf("failed primary recovery changed the fallback's history: %s", bodies[0])
+				}
+			})
+		}
+	}
+}
+
 // TestMantleEncryptedContentRefusalIsNotConfusedWithOtherValidationErrors guards the
 // classifier from the other direction. Mantle returns the same
 // invalid_request_error/validation_error/400 envelope for ordinary bad requests, and
