@@ -116,7 +116,7 @@
       "TestConcurrentNilContextRequestsHaveIsolatedState",
       "TestNilContextFiniteStreamCompletesBeforeRead",
       "TestProviderRetryBudgetAfterLostResponse",
-      "TestListAllModelsIncludesEveryPageOfASlowLargeProvider",
+      "TestListAllModelsIncludesEveryPageOfALargeProviderWithFreshDeadlines",
       "TestListAllModelsPageTimeoutPreservesDiscoveryOrigin",
       "TestListAllModelsTimeoutDoesNotHidePolicy",
       "TestListAllModelsDeadlineOriginScope",
