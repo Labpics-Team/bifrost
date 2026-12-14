@@ -4019,3 +4019,116 @@ func TestStripReasoningRetainsOpaqueCompaction(t *testing.T) {
 		})
 	}
 }
+
+func TestReasoningRecoveryDoesNotChangeNextCredentialsHistory(t *testing.T) {
+	const encrypted = "gAAAAABfixture+/ig=="
+	for _, mode := range []string{"unary", "sse"} {
+		for _, raw := range []bool{false, true} {
+			t.Run(mode+"/raw="+strconv.FormatBool(raw), func(t *testing.T) {
+				type attempt struct{ key, ciphertext, itemID string }
+				var mu sync.Mutex
+				var hits []attempt
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+						http.Error(w, "fixture read failed", 500)
+						return
+					}
+					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-")
+					ciphertext := gjson.GetBytes(body, "input.1.encrypted_content").String()
+					mu.Lock()
+					hits = append(hits, attempt{key, ciphertext, gjson.GetBytes(body, "input.1.id").String()})
+					mu.Unlock()
+					switch key {
+					case "b":
+						// This credential does not own the opaque history. Its one
+						// stripped retry is rate-limited, so native retries select a.
+						if ciphertext != "" {
+							writeJSON(w, http.StatusBadRequest, azureRefusalBody)
+						} else {
+							writeJSON(w, http.StatusTooManyRequests, azureRateLimitBody)
+						}
+					case "a":
+						if ciphertext != encrypted || gjson.GetBytes(body, "input.1.id").String() != "rs_067d4968" {
+							writeJSON(w, http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"fixture received incomplete original history"}}`)
+							return
+						}
+						if mode == "unary" {
+							writeJSON(w, http.StatusOK, successBody)
+							return
+						}
+						sseHandler(
+							`{"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"item_id":"msg_1","delta":"tests pass"}`,
+							`{"type":"response.completed","sequence_number":1,"response":`+successBody+`}`,
+						)(w, r)
+					default:
+						t.Errorf("unexpected credential on the local Responses endpoint: %q", key)
+						http.Error(w, "unknown fixture credential", 500)
+					}
+				}))
+				defer upstream.Close()
+
+				account := NewMockAccount()
+				configureUpstream(account, schemas.OpenAI, "b", upstream.URL, 1)
+				account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+					{ID: "b", Name: "b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+					{ID: "a", Name: "a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+				})
+				client, err := Init(context.Background(), schemas.BifrostConfig{
+					Account: account, Logger: NewDefaultLogger(schemas.LogLevelError),
+					KeySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+						return keys[0], nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(client.Shutdown)
+
+				req := newEncryptedReasoningRequest(encrypted).ResponsesRequest
+				req.Params = &schemas.ResponsesParameters{Store: schemas.Ptr(false)}
+				if raw {
+					req.RawRequestBody = []byte(`{"model":"gpt-5.6-sol","store":false,"input":[{"type":"message","role":"user","content":"run the tests"},{"id":"rs_067d4968","type":"reasoning","summary":[{"type":"summary_text","text":"planning the run"}],"encrypted_content":"` + encrypted + `"}]}`)
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+				var requestErr *schemas.BifrostError
+				success := false
+				if mode == "unary" {
+					var response *schemas.BifrostResponsesResponse
+					response, requestErr = client.ResponsesRequest(ctx, req)
+					success = response != nil && response.ID != nil && *response.ID == "resp_healed_1"
+				} else {
+					var out strings.Builder
+					var stream chan *schemas.BifrostStreamChunk
+					stream, requestErr = client.ResponsesStreamRequest(ctx, req)
+					if stream != nil {
+						for chunk := range stream {
+							if chunk.BifrostError != nil {
+								requestErr = chunk.BifrostError
+							}
+							if response := chunk.BifrostResponsesStreamResponse; response != nil && response.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && response.Delta != nil {
+								out.WriteString(*response.Delta)
+							}
+						}
+					}
+					success = out.String() == "tests pass"
+				}
+				mu.Lock()
+				observed := slices.Clone(hits)
+				mu.Unlock()
+				if len(observed) != 3 || observed[0].key != "b" || observed[0].ciphertext != encrypted ||
+					observed[1].key != "b" || observed[1].ciphertext != "" ||
+					observed[2] != (attempt{"a", encrypted, "rs_067d4968"}) ||
+					requestErr != nil || !success {
+					t.Fatalf("need B/original -> B/recovered -> A/original; got %+v, completed=%v, error=%v", observed, success, requestErr)
+				}
+				if original := req.Input[1].ResponsesReasoning.EncryptedContent; original == nil || *original != encrypted {
+					t.Fatal("native retry changed the caller's history")
+				}
+			})
+		}
+	}
+}
