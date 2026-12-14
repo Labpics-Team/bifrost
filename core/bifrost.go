@@ -7465,6 +7465,9 @@ func executeRequestWithRetries[T any](
 		if thinkingBindingErr != nil {
 			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
 		}
+		if bifrostError != nil {
+			rememberSessionPrimaryRateLimit(ctx, providerKey, model, bifrostError)
+		}
 		if attempts <= 0 {
 			return
 		}

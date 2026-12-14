@@ -150,6 +150,8 @@
       "TestAdmittedMCPStreamShellOwnership",
       "TestReasoningRecoveryKeepsFallbackHistory",
       "TestReasoningRecoveryDoesNotChangeNextCredentialsHistory",
+      "TestTemporaryRateLimitPreservesResponsesSession",
+      "TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
       "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal"
