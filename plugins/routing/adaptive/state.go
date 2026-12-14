@@ -340,7 +340,7 @@ func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID) b
 	defer c.mu.Unlock()
 	now := c.now()
 	h := c.holdLocked(id, now)
-	if h == nil || h.ProbeUntil.After(now) || h.HoldUntil.After(now) {
+	if h == nil || h.HoldClass == schemas.FailureClassRateLimit || h.ProbeUntil.After(now) || h.HoldUntil.After(now) {
 		return false
 	}
 	c.admitConditionLocked(ctx, id, h, now)
@@ -443,10 +443,15 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 			}
 			i.Checks++
 			t.events = append(t.events, incidentEvent(i, "check_started", request, "A real request checked the held key; its outcome is recorded in this transition.", a.start))
-			if failure == "" || failure.IsPerKey() && failure != h.HoldClass {
+			if failure == "" || holdableFailure(failure, retryAfter) && failure != h.HoldClass ||
+				h.HoldClass == schemas.FailureClassRateLimit && !h.HoldUntil.After(now) && !holdableFailure(failure, retryAfter) {
 				t.remove = append(t.remove, h)
 				setIncidentState(i, "recovering", now, request)
-				t.events = append(t.events, incidentEvent(i, "hold_released", request, "The check showed the previous refusal no longer applies.", now))
+				message := "The check showed the previous refusal no longer applies."
+				if failure != "" && h.HoldClass == schemas.FailureClassRateLimit && !holdableFailure(failure, retryAfter) {
+					message = "The provider pause ended; the new failure did not supply another pause."
+				}
+				t.events = append(t.events, incidentEvent(i, "hold_released", request, message, now))
 				t.publish = func() {
 					c.rememberReleasedLocked(h, now)
 					r.Recovering = true
@@ -473,7 +478,7 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 				return followAttemptTransition(t, a)
 			}
 		}
-		if failure.IsPerKey() {
+		if holdableFailure(failure, retryAfter) {
 			id := r.routeID
 			if failure.CoversAllModels() {
 				id.Model = ""

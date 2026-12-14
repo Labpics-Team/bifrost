@@ -44,13 +44,8 @@ func (r *route) latencyRatio(peerBaseline float64) float64 {
 	return ratio
 }
 
-func latencyFactor(ratio float64) float64 {
-	return 0.5 + 0.5/math.Sqrt(max(1, ratio))
-}
-
-// A transient cooldown excludes traffic only until its deadline. Expiry is not
-// a successful observation: the key stays recovering until real outcomes earn
-// back its share, even when restored from an older checkpoint.
+// A transient cooldown describes observed health, not eligibility. Expiry
+// is not a successful observation, including after checkpoint restoration.
 func (r *route) failed(now time.Time) bool {
 	return r.FailedUntil.After(now)
 }
@@ -59,40 +54,33 @@ func (r *route) recovering() bool {
 	return !r.FailedUntil.IsZero() || r.Recovering && r.Recoveries < 5
 }
 
-// healthScore is shared by direction and key selection. The documented EE
-// direction score uses errors and latency, not key utilization. Once a route
-// enters recovery, clean real outcomes must earn its share back without also
-// paying the penalty from the failure episode that triggered recovery.
-func (r *route) healthScore(peerBaseline float64) float64 {
-	latency := latencyFactor(r.latencyRatio(peerBaseline))
-	if r.recovering() {
-		return latency * (0.1 + 0.18*float64(min(r.Recoveries, 5)))
-	}
-	return latency * math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
+// Observed failure and outstanding work are preferences, not capacity limits.
+// A slow, expensive request is not evidence that a different request cannot run.
+func (r *route) healthScore() float64 {
+	return math.Max(0.05, 1-r.ErrorRate)
 }
 
-// A minor key-level fair-share nudge; long streams cannot eliminate
-// an otherwise usable key from rotation.
 func (r *route) loadFactor() float64 {
-	return 1 - 0.2*float64(r.Inflight)/(1+float64(r.Inflight))
+	return 1 / (1 + float64(r.Inflight))
 }
 
-func (c *Controller) healthScoreLocked(id routeID, now time.Time, peerBaseline float64) float64 {
-	if c.holdLocked(id, now) != nil {
+func (c *Controller) healthScoreLocked(id routeID, now time.Time) float64 {
+	if c.blockedLocked(id, now) {
 		return 0
 	}
 	r := c.routes[id]
 	if r == nil {
 		return 1
 	}
-	if r.failed(now) {
+	// A keyless provider can have an explicit credential/model refusal too.
+	if id.KeyID == "" && r.failed(now) && r.FailureClass.IsPermanentPerKey() {
 		return 0
 	}
-	return r.healthScore(peerBaseline)
+	return r.healthScore()
 }
 
-func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline float64) float64 {
-	score := c.healthScoreLocked(id, now, peerBaseline)
+func (c *Controller) keyWeightLocked(id routeID, now time.Time) float64 {
+	score := c.healthScoreLocked(id, now)
 	if r := c.routes[id]; r != nil {
 		return score * r.loadFactor()
 	}
@@ -114,7 +102,7 @@ func (c *Controller) lastResortScoreLocked(id routeID, now time.Time) float64 {
 		if id.KeyID == "" && r.failed(now) && r.FailureClass.IsPermanentPerKey() {
 			return 0
 		}
-		return r.healthScore(0)
+		return r.healthScore()
 	}
 	return 1
 }

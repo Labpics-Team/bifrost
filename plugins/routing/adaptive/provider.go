@@ -11,16 +11,16 @@ import (
 )
 
 type direction struct {
-	provider   schemas.ModelProvider
-	model      string
-	score      float64
-	lastResort float64 // Used only when no direction has ordinary weight.
-	latency    float64
-	due        *condition
-	recover    *route
-	eligible   bool
-	known      bool
-	denied     bool
+	provider       schemas.ModelProvider
+	model          string
+	score          float64
+	lastResort     float64 // Used only when no direction has ordinary weight.
+	due            *condition
+	recover        *route
+	eligible       bool
+	recentlyUsable bool
+	known          bool
+	denied         bool
 }
 type probeContextKey struct{}
 
@@ -176,10 +176,11 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		defer c.mu.Unlock()
 		d.known, d.eligible = true, true
 		id := routeID{Provider: provider, Model: model}
-		d.score = c.healthScoreLocked(id, now, 0)
+		d.score = c.keyWeightLocked(id, now)
 		d.lastResort = c.lastResortScoreLocked(id, now)
-		if r := c.routes[id]; r != nil {
-			d.latency = r.LatencyMS
+		r := c.routes[id]
+		d.recentlyUsable = d.score > 0 && (r == nil || r.Consecutive == 0)
+		if r != nil {
 			if c.recoveryDueLocked(r, now) {
 				d.recover = r
 			}
@@ -201,8 +202,8 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, measured, unheld := 0, 0, 0
-	total, latency, unheldScore, heldScore := 0.0, 0.0, 0.0, 0.0
+	count, unheld := 0, 0
+	total, unheldScore, heldScore := 0.0, 0.0, 0.0
 	var earliest *condition
 	var earliestScore float64
 	for _, key := range keys {
@@ -212,13 +213,11 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		}
 		count++
 		id := routeID{provider, model, key.ID}
-		weight := c.healthScoreLocked(id, now, 0)
+		weight := c.keyWeightLocked(id, now)
 		total += weight
-		if r := c.routes[id]; r != nil {
-			if weight > 0 && r.LatencyMS > 0 {
-				latency += r.LatencyMS
-				measured++
-			}
+		r := c.routes[id]
+		d.recentlyUsable = d.recentlyUsable || weight > 0 && (r == nil || r.Consecutive == 0)
+		if r != nil {
 			if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastSeen.Before(d.recover.LastSeen)) {
 				d.recover = r
 			}
@@ -229,7 +228,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		// attempts across the temporary refusals.
 		h := c.holdLocked(id, now)
 		fallbackScore := c.lastResortScoreLocked(id, now)
-		if h == nil {
+		if !c.blockedLocked(id, now) {
 			unheld++
 			unheldScore += fallbackScore
 		} else {
@@ -237,7 +236,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 			if earliest == nil || h.HoldUntil.Before(earliest.HoldUntil) {
 				earliest, earliestScore = h, fallbackScore
 			}
-			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+			if h.HoldClass != schemas.FailureClassRateLimit && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
 				d.due = h
 			}
 		}
@@ -252,11 +251,6 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 			d.lastResort = heldScore / float64(count)
 		default:
 			d.lastResort = earliestScore
-		}
-		// Comparing the inverse first-response latency is relative across the
-		// providers serving this same requested model, including aliases.
-		if measured > 0 {
-			d.latency = latency / float64(measured)
 		}
 	}
 	return d
@@ -324,17 +318,6 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			directions = append(directions, d)
 		}
 	}
-	baseline := 0.0
-	for _, d := range directions {
-		if d.latency > 0 && d.score > 0 && (baseline == 0 || d.latency < baseline) {
-			baseline = d.latency
-		}
-	}
-	if baseline > 0 {
-		for i := range directions {
-			directions[i].score *= latencyFactor(directions[i].latency / baseline)
-		}
-	}
 	// Shuffle only equal scores so a new key/provider starts with a fair share.
 	rand.Shuffle(len(directions), func(i, j int) { directions[i], directions[j] = directions[j], directions[i] })
 	slices.SortStableFunc(directions, func(a, b direction) int {
@@ -356,7 +339,9 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			return nil
 		}
 		selected.Provider, selected.Model = directions[0].provider, directions[0].model
-		if directions[0].score == 0 {
+		if at := weightedIndex(directions, func(d direction) float64 { return d.score }); at >= 0 {
+			selected.Provider, selected.Model = directions[at].provider, directions[at].model
+		} else {
 			// All directions are currently failed. Native fail-open
 			// still dispatches one primary. Prefer possible capacity
 			// over a confirmed hard refusal, without adding fallbacks
@@ -365,8 +350,8 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 				selected.Provider, selected.Model = directions[at].provider, directions[at].model
 			}
 		}
-		// Bifrost ranks providers, but distributes traffic across keys.
-		// Due checks below are the exception to the healthiest-provider pick.
+		// Sample usable directions instead of sending all new work to one winner.
+		// Real held-key checks still have priority on unbound requests.
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
 		// with healthy directions behind it. Only adaptive key selection or
 		// a held-key check may reserve a particular credential.
@@ -433,7 +418,11 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		}
 		appendUnique(fb)
 	}
-	if !named || checking || cfg.AppendFallbacksToPinned {
+	// When every direction just refused work, an inferred second attempt is
+	// not evidence of more capacity. Keep explicitly configured alternatives
+	// and the full affinity chain for sessions; do not amplify unbound traffic.
+	infer := named || checking || schemas.IsSessionAffinityActive(ctx) || slices.ContainsFunc(directions, func(d direction) bool { return d.recentlyUsable })
+	if infer && (!named || checking || cfg.AppendFallbacksToPinned) {
 		for _, d := range directions {
 			if d.score > 0 {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})

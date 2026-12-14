@@ -109,7 +109,7 @@ func (c *Controller) providerHealthStateLocked(provider schemas.ModelProvider, m
 		if r := c.routes[id]; r != nil {
 			state = c.stateLocked(r, now)
 		}
-		health.add(state, c.weightLocked(id, now) == 0)
+		health.add(state, state == "failed" || state == "held" || c.blockedLocked(id, now))
 	}
 	return health.state()
 }
@@ -124,7 +124,8 @@ func (c *Controller) keyHealthStatesLocked(scopes map[routeID]bool, now time.Tim
 			continue
 		}
 		health := states[id]
-		health.add(c.stateLocked(r, now), c.weightLocked(rid, now) == 0)
+		state := c.stateLocked(r, now)
+		health.add(state, state == "failed" || state == "held")
 		states[id] = health
 	}
 	return states

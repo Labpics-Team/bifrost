@@ -196,7 +196,7 @@ func TestAdaptiveReleaseConditionKeepsOtherHolds(t *testing.T) {
 	c, _ := providerController()
 	store := newSettingsStore(t)
 	attachStore(t, c, store)
-	observe(c, "p1", "scoped", "a", responseError(429))
+	observe(c, "p1", "scoped", "a", timedRateLimit())
 	observe(c, "p1", "other", "a", responseError(401))
 	scoped, whole := routeID{"p1", "scoped", "a"}, routeID{"p1", "", "a"}
 	modelHold, wideHold := c.conditions[scoped], c.conditions[whole]
@@ -443,14 +443,14 @@ func adaptiveHealthyTrafficDuringSQLiteWait(t *testing.T, due, routeProvider boo
 }
 
 func TestAdaptiveScopeChangeResolvesAllRecoveredIncidents(t *testing.T) {
-	for _, codes := range [][2]int{{429, 401}, {401, 429}} {
+	for _, codes := range [][2]int{{404, 401}, {401, 404}} {
 		t.Run(fmt.Sprint(codes), func(t *testing.T) {
 			c, now := providerController()
 			s := newSettingsStore(t)
 			attachStore(t, c, s)
-			observe(c, "p1", "m", "a", responseError(codes[0]))
+			observe(c, "p1", "m", "a", permanentModelRefusal(codes[0]))
 			*now = now.Add(time.Minute)
-			observe(c, "p1", "m", "a", responseError(codes[1]))
+			observe(c, "p1", "m", "a", permanentModelRefusal(codes[1]))
 			if err := c.Release(context.Background(), "p1", "a", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -467,7 +467,7 @@ func TestAdaptiveScopeChangeResolvesAllRecoveredIncidents(t *testing.T) {
 					continue
 				}
 				seen[incident.Scope] = true
-				cause := string(schemas.FailureClassRateLimit)
+				cause := string(schemas.FailureClassModelAccess)
 				if incident.Scope == "key" {
 					cause = string(schemas.FailureClassCredential)
 				}
@@ -529,7 +529,7 @@ func TestAdaptiveResolvedIncidentKeepsFailureCauseAfterRestart(t *testing.T) {
 	c, _ := providerController()
 	s := newSettingsStore(t)
 	attachStore(t, c, s)
-	observe(c, "p1", "m", "a", responseError(429))
+	observe(c, "p1", "m", "a", timedRateLimit())
 	if err := c.Release(context.Background(), "p1", "a", "m"); err != nil {
 		t.Fatal(err)
 	}
@@ -843,7 +843,7 @@ func TestAdaptiveNativeKeyRoundTripPreservesHold(t *testing.T) {
 	c, _ := testController()
 	attachStore(t, c, s)
 	c.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return []schemas.Key{key}, nil }, nil)
-	observe(c, "p1", "test-model", key.ID, responseError(429))
+	observe(c, "p1", "test-model", key.ID, timedRateLimit())
 	loaded, _ := testController()
 	attachStore(t, loaded, s)
 	loaded.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return stored.Keys, nil }, nil)
@@ -894,12 +894,12 @@ func TestAdaptiveReholdResumesAndResetsLadder(t *testing.T) {
 		nextModel string
 	}{
 		{"whole-key", 401, "other"},
-		{"model", 429, "m"},
+		{"model", 404, "m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := testController()
 			id := routeID{Provider: "p1", Model: "m", KeyID: "a"}
-			refuse := func(model string) { observe(c, "p1", model, "a", responseError(tc.status)) }
+			refuse := func(model string) { observe(c, "p1", model, "a", permanentModelRefusal(tc.status)) }
 			refuse("m")
 			h := c.holdLocked(id, *now)
 			*now = h.HoldUntil.Add(time.Second)

@@ -372,11 +372,12 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			pick := func(want schemas.ModelProvider) {
 				t.Helper()
 				req := routeRequest("")
-				if err := c.Route(testContext(), req); err != nil {
+				other := testContext()
+				if err := c.Route(other, req); err != nil {
 					t.Fatal(err)
 				}
-				if got, _, _ := req.GetRequestFields(); got != want {
-					t.Fatalf("selected provider %s, want %s", got, want)
+				if got, _, _ := req.GetRequestFields(); want == "p1" && (got != want || other.Value(probeContextKey{}) == nil) || want == "p2" && other.Value(probeContextKey{}) != nil {
+					t.Fatalf("unexpected priority check on %s, want check=%t", got, want == "p1")
 				}
 			}
 			for range 10 {
@@ -486,12 +487,56 @@ func TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling(t *testing.T) {
 		if err := kv.SetWithTTL(binding, "b", time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		observe(c, "p1", "m", "a", responseError(429))
+		observe(c, "p1", "m", "a", timedRateLimit())
 		for _, delay := range []time.Duration{0, time.Minute} {
 			*now = now.Add(delay)
 			if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "b" {
 				t.Fatalf("adaptive keys=%v delay=%s: warm key displaced by held sibling: %s %v", enabled, delay, key.ID, ok)
 			}
 		}
+	}
+}
+
+func TestAdaptiveSoftFailuresKeepSessionPlacement(t *testing.T) {
+	c, _ := providerController()
+	kv, err := kvstore.New(kvstore.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kv.Close()
+	affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+	ctx := testContext()
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "conversation")
+	requested := schemas.Route{Model: "m"}
+	p1 := schemas.Route{Provider: "p1", Model: "m"}
+	p2 := schemas.Route{Provider: "p2", Model: "m"}
+	rb := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m")
+	kb := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m")
+	if err := kv.SetWithTTL(rb, bifrost.RouteStateValue(p1), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.SetWithTTL(kb, "a", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{429, 503, 503, 503} {
+		observe(c, "p1", "m", "a", responseError(code))
+		observe(c, "p1", "m", "b", responseError(code))
+	}
+	if got := affinity.ResolveRoute(ctx, requested, []schemas.Route{p2, p1}); got[0] != p1 {
+		t.Fatal("soft failures displaced provider binding")
+	}
+	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
+		t.Fatal("soft failures displaced key binding")
+	}
+	affinity.Observe(ctx, requested, schemas.RouteOutcome{Err: responseError(429)})
+	if route, _ := bifrost.SessionStateString(kv, rb); route != bifrost.RouteStateValue(p1) {
+		t.Fatal("failed turn erased provider binding")
+	}
+	if key, _ := bifrost.SessionStateString(kv, kb); key != "a" {
+		t.Fatal("failed turn erased key binding")
+	}
+	affinity.Observe(ctx, requested, schemas.RouteOutcome{Served: &p1, KeyID: "b"})
+	if key, _ := bifrost.SessionStateString(kv, kb); key != "b" {
+		t.Fatal("successful replacement did not rebind session")
 	}
 }

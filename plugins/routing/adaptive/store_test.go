@@ -246,7 +246,7 @@ func TestAdaptiveCooldownMaintenanceKeepsHoldsAndDisabledHistory(t *testing.T) {
 			ctx := context.Background()
 			c, now, _ := cooldownStoreFixture(t)
 			if held {
-				observe(c, "p1", "m", "a", responseError(429))
+				observe(c, "p1", "m", "a", permanentModelRefusal(404))
 				observe(c, "p1", "m", "b", responseError(401))
 			} else {
 				config := c.Config()

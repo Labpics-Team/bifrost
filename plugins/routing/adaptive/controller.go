@@ -179,8 +179,15 @@ func (c *Controller) holdLocked(id routeID, now time.Time) *condition {
 	return c.conditions[id]
 }
 
+// A timed rate limit ends at the provider's deadline. Retain the condition
+// for incident history until an outcome arrives, not as an admission gate.
+func (c *Controller) blockedLocked(id routeID, now time.Time) bool {
+	h := c.holdLocked(id, now)
+	return h != nil && (h.HoldClass != schemas.FailureClassRateLimit || h.HoldUntil.After(now))
+}
+
 func (c *Controller) weightLocked(id routeID, now time.Time) float64 {
-	return c.keyWeightLocked(id, now, 0)
+	return c.keyWeightLocked(id, now)
 }
 
 // SelectKey receives core's already filtered pool. Caller/rule pins keep
@@ -215,7 +222,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	var recovering []*route
 	for _, key := range keys {
 		id := routeID{provider, model, key.ID}
-		if h := c.holdLocked(id, now); h != nil && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+		if h := c.holdLocked(id, now); h != nil && h.HoldClass != schemas.FailureClassRateLimit && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
 			due = append(due, id)
 		} else if h == nil && c.config.load().RouteSelectionEnabled {
 			if r := c.routes[id]; c.recoveryDueLocked(r, now) {
@@ -244,17 +251,9 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	}
 	c.mu.Lock()
 	adaptive := c.config.load().RouteSelectionEnabled
-	baseline := 0.0
-	if adaptive {
-		for _, key := range keys {
-			if r := c.routes[routeID{provider, model, key.ID}]; r != nil && r.LatencyMS > 0 && c.weightLocked(r.routeID, now) > 0 && (baseline == 0 || r.LatencyMS < baseline) {
-				baseline = r.LatencyMS
-			}
-		}
-	}
 	weight := func(key schemas.Key) float64 {
 		id := routeID{provider, model, key.ID}
-		if c.holdLocked(id, now) != nil {
+		if c.blockedLocked(id, now) {
 			return 0
 		}
 		if !adaptive {
@@ -263,7 +262,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 			}
 			return 0
 		}
-		return c.keyWeightLocked(id, now, baseline)
+		return c.keyWeightLocked(id, now)
 	}
 	selected := weightedIndex(keys, weight)
 	if selected < 0 && adaptive {
@@ -277,7 +276,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		unheld := 0
 		for i, key := range keys {
 			h := c.holdLocked(routeID{provider, model, key.ID}, now)
-			if h == nil {
+			if !c.blockedLocked(routeID{provider, model, key.ID}, now) {
 				unheld++
 				if rand.IntN(unheld) == 0 {
 					selected = i
@@ -324,7 +323,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	}
 	key := keys[selected]
 	c.mu.Unlock()
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Selected key %s for %s/%s by %s; held keys were skipped.", key.Name, provider, model, map[bool]string{true: "observed health, relative latency and load", false: "configured weight"}[adaptive]))
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Selected key %s for %s/%s by %s; held keys were skipped.", key.Name, provider, model, map[bool]string{true: "observed reliability and outstanding work", false: "configured weight"}[adaptive]))
 	return key, nil
 }
 
@@ -533,6 +532,11 @@ func (a *attempt) End() {
 	a.controller.complete(a, failure, a.retryAfter, latency, now)
 }
 
+// Only a confirmed refusal or an explicit provider pause can exclude traffic.
+func holdableFailure(class schemas.FailureClass, retryAfter int64) bool {
+	return class.IsPermanentPerKey() || class == schemas.FailureClassRateLimit && retryAfter > 0
+}
+
 func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) time.Duration {
 	var cap time.Duration
 	switch class {
@@ -543,7 +547,10 @@ func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) ti
 	case schemas.FailureClassModelGone:
 		cap = 30 * time.Minute
 	case schemas.FailureClassRateLimit:
-		cap = 2 * time.Minute
+		if retryAfter <= 0 {
+			return 0
+		}
+		return time.Duration(min(retryAfter, int64((24*time.Hour)/time.Millisecond))) * time.Millisecond
 	default:
 		return 30 * time.Second
 	}
@@ -590,11 +597,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	if failure != "" {
 		sample = 1
 	}
-	if r.Samples == 1 {
-		r.ErrorRate = sample
-	} else {
-		r.ErrorRate += decay * (sample - r.ErrorRate)
-	}
+	r.ErrorRate += decay * (sample - r.ErrorRate)
 	if failure == "" {
 		measured := float64(latency) / float64(time.Millisecond)
 		r.observeLatency(measured)
@@ -637,7 +640,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	}
 	keyName := r.KeyName
 	c.mu.Unlock()
-	if r.KeyID != "" && (failure.IsPerKey() || a.holdID != "") {
+	if r.KeyID != "" && (holdableFailure(failure, retryAfter) || a.holdID != "") {
 		c.completeConditions(a, failure, retryAfter, now)
 	}
 	if before != after || incidentNeedsUpdate {
@@ -653,7 +656,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 
 func (c *Controller) stateLocked(r *route, now time.Time) string {
 	switch {
-	case c.holdLocked(r.routeID, now) != nil:
+	case c.blockedLocked(r.routeID, now):
 		return "held"
 	case r.failed(now):
 		return "failed"
@@ -667,8 +670,8 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 	return "healthy"
 }
 
-func (c *Controller) statusLocked(r *route, now time.Time, baseline float64) RouteStatus {
-	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now, baseline), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
+func (c *Controller) statusLocked(r *route, now time.Time) RouteStatus {
+	status := RouteStatus{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID, KeyName: r.KeyName, State: c.stateLocked(r, now), Score: 100 * c.keyWeightLocked(r.routeID, now), Samples: r.Samples, ErrorRate: r.ErrorRate, LatencyMS: r.LatencyMS, Inflight: r.Inflight, LastSeen: r.LastSeen, FailureClass: r.FailureClass}
 	if h := c.holdLocked(r.routeID, now); h != nil {
 		status.applyHold(h, now)
 	} else {
@@ -699,18 +702,8 @@ func (c *Controller) Status() []RouteStatus {
 	defer c.mu.Unlock()
 	result := make([]RouteStatus, 0, len(c.routes)+len(c.conditions))
 	seen := make(map[routeID]bool)
-	// The dashboard and selection use the same key score. The dashboard's
-	// peers are the observed, usable keys of the provider/model; a request
-	// can narrow that set further through governance or explicit key pins.
-	baselines := make(map[routeID]float64)
 	for id, r := range c.routes {
-		scope := routeID{Provider: id.Provider, Model: id.Model}
-		if r.LatencyMS > 0 && c.weightLocked(id, now) > 0 && (baselines[scope] == 0 || r.LatencyMS < baselines[scope]) {
-			baselines[scope] = r.LatencyMS
-		}
-	}
-	for id, r := range c.routes {
-		result = append(result, c.statusLocked(r, now, baselines[routeID{Provider: id.Provider, Model: id.Model}]))
+		result = append(result, c.statusLocked(r, now))
 		seen[id] = true
 		if c.wholeKeyHoldLocked(id, now) != nil {
 			seen[routeID{Provider: id.Provider, KeyID: id.KeyID}] = true
@@ -719,6 +712,10 @@ func (c *Controller) Status() []RouteStatus {
 	for id, h := range c.conditions {
 		if !seen[id] {
 			status := RouteStatus{Provider: id.Provider, Model: id.Model, KeyID: id.KeyID, KeyName: h.KeyName, State: "held", LastSeen: h.HeldAt}
+			if !c.blockedLocked(id, now) {
+				status.State = "recovering"
+				status.Score = 100
+			}
 			status.applyHold(h, now)
 			result = append(result, status)
 		}

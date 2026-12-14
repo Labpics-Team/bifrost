@@ -101,11 +101,9 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 	id := routeID{provider, model, key.ID}
 	now := a.now()
 	a.mu.Lock()
-	held := a.holdLocked(id, now) != nil
-	r := a.routes[id]
-	failed := a.Config().RouteSelectionEnabled && r != nil && r.failed(now)
+	held := a.blockedLocked(id, now)
 	a.mu.Unlock()
-	if held || failed {
+	if held {
 		// Native Observe will settle the binding from the actual outcome.
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Session preference for %s on %s/%s is unavailable; selecting an eligible key", key.Name, provider, model))
 		return schemas.Key{}, false
@@ -114,4 +112,14 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 		a.releaseUnusedProbe(ctx, lease)
 	}
 	return key, true
+}
+
+// A failed turn is not proof that the session's opaque provider state is lost.
+// Native resolution filters actual refusals and configuration changes. Only
+// a served replacement may settle a different binding from an outcome.
+func (a *adaptiveAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
+	if ctx != nil && a.Enabled() && supportsRequest(ctx) && outcome.Served == nil {
+		return
+	}
+	a.SessionAffinity.Observe(ctx, requested, outcome)
 }

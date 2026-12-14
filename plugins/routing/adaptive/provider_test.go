@@ -416,8 +416,8 @@ func TestAdaptiveProviderRecoveryPreservesNativeRouting(t *testing.T) {
 				t.Fatal(err)
 			}
 			p, _, fallbacks = other.GetRequestFields()
-			if provider == "" && (p != "p2" || len(fallbacks) != 1 || fallbacks[0].Provider != "p1") {
-				t.Fatalf("ordinary traffic lost the healthiest provider or usable recovery fallback: %s %+v", p, fallbacks)
+			if provider == "" && (len(fallbacks) != 1 || fallbacks[0].Provider == p) {
+				t.Fatalf("ordinary traffic lost a compatible fallback: %s %+v", p, fallbacks)
 			}
 			if provider != "" && (p != "p1" || len(fallbacks) != 0) {
 				t.Fatalf("recovering named provider was redirected or given unrequested fallbacks: %s %+v", p, fallbacks)
@@ -780,8 +780,8 @@ func TestAdaptiveRecoveryObservationUsesOneLiveLease(t *testing.T) {
 		if err := c.Route(ctx, req); err != nil {
 			t.Fatal(err)
 		}
-		if got, _, _ := req.GetRequestFields(); got != want {
-			t.Fatalf("selected %s, want %s", got, want)
+		if got, _, _ := req.GetRequestFields(); want == "p1" && (got != want || ctx.Value(probeContextKey{}) == nil) || want == "p2" && ctx.Value(probeContextKey{}) != nil {
+			t.Fatalf("unexpected priority check on %s, want check=%t", got, want == "p1")
 		}
 	}
 	check := testContext()
@@ -801,21 +801,26 @@ func TestAdaptiveRecoveryObservationUsesOneLiveLease(t *testing.T) {
 	pick(testContext(), "p1")
 }
 
-func TestAdaptiveChoosesHealthiestProviderAndWeightsKeys(t *testing.T) {
+func TestAdaptiveSharesNewWorkAcrossUsableDirections(t *testing.T) {
 	c, _ := providerController()
 	for _, key := range testKeys {
 		observe(c, "p1", "m", key.ID, responseError(503))
 		observe(c, "p2", "m", key.ID, nil)
 	}
-	for range 100 {
+	counts := map[schemas.ModelProvider]int{}
+	for range 500 {
 		req := routeRequest("")
 		if err := c.Route(testContext(), req); err != nil {
 			t.Fatal(err)
 		}
 		p, _, f := req.GetRequestFields()
-		if p != "p2" || len(f) != 1 || f[0].Provider != "p1" {
-			t.Fatalf("healthiest provider not selected: %s %+v", p, f)
+		if len(f) != 1 || f[0].Provider == p {
+			t.Fatalf("lost compatible fallback: %s %+v", p, f)
 		}
+		counts[p]++
+	}
+	if counts["p1"] == 0 || counts["p2"] == 0 {
+		t.Fatalf("a usable direction starved: %v", counts)
 	}
 	// Unlike provider ranking, usable keys keep a share of traffic.
 	chosen := map[string]int{}
@@ -859,8 +864,8 @@ func requireRecoveryProvider(t *testing.T, c *Controller, ctx *schemas.BifrostCo
 	if err := c.Route(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := req.GetRequestFields(); got != want {
-		t.Fatalf("selected %s, want %s", got, want)
+	if got, _, _ := req.GetRequestFields(); want == "p1" && (got != want || ctx.Value(probeContextKey{}) == nil) || want == "p2" && ctx.Value(probeContextKey{}) != nil {
+		t.Fatalf("unexpected priority check on %s, want check=%t", got, want == "p1")
 	}
 }
 
@@ -889,9 +894,10 @@ func TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission(t *testing.T) {
 	for range cap(results) {
 		go func() {
 			req := routeRequest("")
-			err := c.Route(testContext(), req)
-			if got, _, _ := req.GetRequestFields(); err == nil && got != "p2" {
-				err = fmt.Errorf("active provider check admitted another request to %s", got)
+			other := testContext()
+			err := c.Route(other, req)
+			if err == nil && other.Value(probeContextKey{}) != nil {
+				err = fmt.Errorf("active provider check admitted another priority check")
 			}
 			results <- err
 		}()
@@ -910,7 +916,7 @@ func TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission(t *testing.T) {
 			status[row.KeyID] = row
 		}
 	}
-	if got := status["a"]; got.Samples != 3 || got.ErrorRate != 1 || got.State != "recovering" {
+	if got := status["a"]; got.Samples != 3 || got.ErrorRate <= 0 || got.State != "recovering" {
 		t.Fatalf("unattempted key received recovery: %+v", got)
 	}
 	if got := status["b"]; got.Samples != 4 || got.ErrorRate >= 1 || got.State != "recovering" || got.Inflight != 0 {
@@ -994,7 +1000,7 @@ func TestAdaptiveProviderRecoveryAbandonedAttemptReleasesAdmission(t *testing.T)
 					continue
 				}
 				observed++
-				if row.Samples != 3 || row.ErrorRate != 1 || row.State != "recovering" || row.Inflight != 0 {
+				if row.Samples != 3 || row.ErrorRate <= 0 || row.State != "recovering" || row.Inflight != 0 {
 					t.Fatalf("abandoned or different attempt changed original key health: %+v", row)
 				}
 			}

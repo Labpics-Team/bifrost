@@ -39,7 +39,7 @@ func (a *distributionAccount) GetConfigForProvider(_ schemas.ModelProvider) (*sc
 // has two independently usable quotas, even though both refused earlier.
 // This exercises the real worker, key selection, transport and attempt
 // observer; no synthetic probe or second execution of a logical request.
-func TestAdaptiveAllHeldUsesBothAvailableQuotasThroughCore(t *testing.T) {
+func TestAdaptiveUsesAvailableQuotasAfterUntimedRateLimitsThroughCore(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		for _, shared := range []bool{false, true} {
 			t.Run(fmt.Sprintf("responses_stream=%t/shared_quota=%t", streaming, shared), func(t *testing.T) {
@@ -174,13 +174,13 @@ func exerciseHeldQuotas(t *testing.T, streaming, shared bool) {
 		c.mu.Lock()
 		a := c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, c.now())
 		b := c.holdLocked(routeID{schemas.OpenAI, "m", "b"}, c.now())
-		held := a != nil && b != nil && a.HoldClass == schemas.FailureClassRateLimit && b.HoldClass == schemas.FailureClassRateLimit
+		observed := c.routes[routeID{schemas.OpenAI, "m", "a"}] != nil && c.routes[routeID{schemas.OpenAI, "m", "b"}] != nil && a == nil && b == nil
 		c.mu.Unlock()
-		if held {
+		if observed {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("keys did not enter native rate-limit holds")
+			t.Fatal("ordinary rate-limit feedback was not observed without a synthetic hold")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -333,7 +333,7 @@ func TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore(t *testi
 					}
 					c.mu.Lock()
 					h := c.holdLocked(routeID{p, "m", string(p)}, c.now())
-					valid := h != nil && h.HoldClass == want
+					valid := (want == schemas.FailureClassCredential && h != nil && h.HoldClass == want) || (want == schemas.FailureClassRateLimit && h == nil && c.routes[routeID{p, "m", string(p)}] != nil)
 					c.mu.Unlock()
 					if !valid {
 						t.Fatalf("missing initial %s hold on %s", want, p)
