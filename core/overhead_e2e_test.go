@@ -790,8 +790,8 @@ func (*cacheHitPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.Bifr
 	return resp, bifrostErr, nil
 }
 
-// A stream's provider time keeps growing until it drains, so the window read at the final chunk
-// covers the generation, and the queue wait it carries is the wait before the stream started.
+// The final-chunk window covers the streamed response and records the final upstream total.
+// Chunks can accumulate between reads, so socket wait need not cover the generation interval.
 func TestStreamAttemptWindowCoversGenerationAndQueueWait(t *testing.T) {
 	const ttfb, perChunk, chunks = 50 * time.Millisecond, 40 * time.Millisecond, 4
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -834,10 +834,22 @@ func TestStreamAttemptWindowCoversGenerationAndQueueWait(t *testing.T) {
 		t.Fatalf("recorded %d final-chunk windows, want 1", len(windows))
 	}
 	w := windows[0]
-	if w.Upstream() < ttfb+chunks*perChunk/2 {
-		t.Errorf("stream upstream = %v, want >= %v: the generation window must be counted", w.Upstream(), ttfb+chunks*perChunk/2)
+	elapsed := w.End.Sub(w.Start)
+	minResponseTime := ttfb + chunks*perChunk
+	if elapsed < minResponseTime {
+		t.Errorf("stream window = %v, want >= %v: the final window must cover the response", elapsed, minResponseTime)
 	}
-	if w.QueueWait <= 0 || w.QueueWait >= ttfb {
-		t.Errorf("stream queue wait = %v, want a small positive wait that excludes the generation", w.QueueWait)
+	finalUpstream, ok := schemas.GetUpstreamLatency(ctx)
+	if !ok {
+		t.Fatal("upstream accumulator missing after stream drain")
+	}
+	if w.UpstreamEnd != finalUpstream {
+		t.Errorf("final window upstream total = %v, want drained accumulator %v", w.UpstreamEnd, finalUpstream)
+	}
+	if upstream := w.Upstream(); upstream <= 0 || upstream > elapsed {
+		t.Errorf("stream upstream = %v, want a positive value within the window %v", upstream, elapsed)
+	}
+	if w.QueueWait <= 0 || elapsed-w.QueueWait < minResponseTime {
+		t.Errorf("stream queue wait = %v leaves %v for the response, want a positive wait and >= %v for the response", w.QueueWait, elapsed-w.QueueWait, minResponseTime)
 	}
 }

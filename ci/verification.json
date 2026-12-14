@@ -118,6 +118,7 @@
     ],
     "github.com/maximhq/bifrost/core": [
       "TestStreamStartupDiagnostics",
+      "TestStreamAttemptWindowCoversGenerationAndQueueWait",
       "TestExecuteRequestWithRetries_FailedStreamAttemptLeavesRetrySpanAlone",
       "TestExecuteRequestWithRetries_EmptyStreamSpanEndsOk",
       "TestExecuteRequestWithRetries_StreamSetupDiagnostics",
