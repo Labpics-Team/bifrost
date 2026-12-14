@@ -1240,6 +1240,7 @@ func (t *Tracer) ProcessStreamingChunk(ctx *schemas.BifrostContext, traceID stri
 		// accumulator resolved across chunks is lost and the row reprices at standard
 		// rates.
 		accResult.ServiceTier = processedResp.Data.ServiceTier
+		accResult.InputTransformations = processedResp.Data.InputTransformations
 		accResult.Cost = processedResp.Data.Cost
 		accResult.CacheDebug = processedResp.Data.CacheDebug
 		accResult.GuardrailDebug = processedResp.Data.GuardrailDebug

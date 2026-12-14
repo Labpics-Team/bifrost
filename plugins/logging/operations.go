@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -439,6 +441,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 	// exactly this reason). ServiceTier is accumulated separately from the streamed
 	// response envelope above.
 	applyServedTierToEntry(entry, nil, streamResponse.Data.TokenUsage)
+	applyInputTransformationsToEntry(entry, streamResponse.Data.InputTransformations)
 
 	// Cost
 	if streamResponse.Data.Cost != nil {
@@ -710,6 +713,9 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 		entry.TotalTokens = usage.TotalTokens
 	}
 	applyServedTierToEntry(entry, result, usage)
+	if result.ResponsesResponse != nil {
+		applyInputTransformationsToEntry(entry, result.ResponsesResponse.InputTransformations)
+	}
 
 	// Extract raw request/response and output content
 	extraFields := result.GetExtraFields()
@@ -748,6 +754,19 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 
 	// Tool calls - names are always persisted, the full payload follows content policy
 	applyToolCallsToEntry(entry, nonStreamingToolCalls(result), contentLoggingEnabled)
+}
+
+// Provider diagnostics survive content suppression and own their queued snapshot.
+func applyInputTransformationsToEntry(entry *logstore.Log, transformations *[]schemas.InputTransformation) {
+	if transformations == nil {
+		return
+	}
+	metadata := maps.Clone(entry.MetadataParsed)
+	if metadata == nil {
+		metadata = make(map[string]interface{}, 1)
+	}
+	metadata[inputTransformationsMetadataKey] = slices.Clone(*transformations)
+	entry.MetadataParsed = metadata
 }
 
 // nonStreamingToolCalls pulls the tool calls out of whichever response shape a

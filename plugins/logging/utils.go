@@ -1100,6 +1100,7 @@ func convertToProcessedStreamResponse(result *schemas.StreamAccumulatorResult, r
 		ErrorDetails:          result.ErrorDetails,
 		TokenUsage:            result.TokenUsage,
 		ServiceTier:           result.ServiceTier,
+		InputTransformations:  result.InputTransformations,
 		CacheDebug:            result.CacheDebug,
 		GuardrailDebug:        result.GuardrailDebug,
 		Cost:                  result.Cost,
@@ -1194,12 +1195,14 @@ func mergeLoadBalancerMetadata(metadata map[string]interface{}, ctx *schemas.Bif
 // published core; the string must stay identical to governance's.
 const virtualKeyMetadataContextKey schemas.BifrostContextKey = "bifrost-governance-virtual-key-metadata"
 
+const inputTransformationsMetadataKey = "input_transformations"
+
 // mergeVirtualKeyMetadata snapshots the resolved virtual key's metadata onto a log row's metadata,
 // so spend stays filterable by it (cost center, owner, ...) even after the key's metadata changes.
 // It is applied after every request-supplied source (logging headers, x-bf-lh-* and x-bf-dim-*), so
 // on a key collision the virtual key's value wins: attribution an operator set on the key cannot be
-// spoofed by a caller sending a header of the same name. Keys under schemas.LoadBalancerMetadataPrefix
-// are skipped, as for headers; config validation already refuses them.
+// spoofed by a caller sending a header of the same name. Provider and routing
+// diagnostics are reserved, as for headers.
 func mergeVirtualKeyMetadata(metadata map[string]interface{}, ctx *schemas.BifrostContext) map[string]interface{} {
 	if ctx == nil {
 		return metadata
@@ -1209,7 +1212,7 @@ func mergeVirtualKeyMetadata(metadata map[string]interface{}, ctx *schemas.Bifro
 		return metadata
 	}
 	for key, value := range vkMetadata {
-		if strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
+		if key == inputTransformationsMetadataKey || strings.HasPrefix(key, schemas.LoadBalancerMetadataPrefix) {
 			continue
 		}
 		if metadata == nil {

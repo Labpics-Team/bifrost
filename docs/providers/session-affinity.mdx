@@ -173,6 +173,10 @@ Affinity records placement decisions in the request's routing trail under the `s
 
 Both levels record every binding they follow, whether or not it changed the outcome, so a session that agrees with routing is distinguishable in the trail from one that was never consulted.
 
+The native retry trail records whether it retained the session key for one bounded rate-limit retry or released the preference to eligible keys.
+
+When a provider reports `input_transformations`, the normal log's metadata preserves that report even with raw and content logging disabled. It is also visible in the existing request details. A successful HTTP response can still report removed reasoning; inspect the reported action and reason alongside cache usage and placement. An explicit `[]` is an empty report; an absent field means no report was received. The provider owns this metadata key, so request labels cannot supply it. The JSON and SSE adapters preserve each API's native report shape.
+
 In OpenTelemetry, the trace's root span carries the session ID as the `session.id` attribute, and the `group_traces_by_session` setting puts a whole session into one trace. See [OpenTelemetry](/features/observability/otel#grouping-traces-by-session).
 
 ## Walk-throughs

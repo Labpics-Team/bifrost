@@ -22,20 +22,21 @@ const (
 
 // AccumulatedData contains the accumulated data for a stream
 type AccumulatedData struct {
-	RequestID        string
-	Model            string
-	Status           string
-	Stream           bool
-	Latency          int64 // in milliseconds
-	TimeToFirstToken int64 // Time to first token in milliseconds (streaming only)
-	StartTimestamp   time.Time
-	EndTimestamp     time.Time
-	OutputMessage    *schemas.ChatMessage
-	OutputMessages   []schemas.ResponsesMessage // For responses API
-	ToolCalls        []schemas.ChatAssistantMessageToolCall
-	ErrorDetails     *schemas.BifrostError
-	TokenUsage       *schemas.BifrostLLMUsage
-	ServiceTier      *schemas.BifrostServiceTier
+	RequestID            string
+	Model                string
+	Status               string
+	Stream               bool
+	Latency              int64 // in milliseconds
+	TimeToFirstToken     int64 // Time to first token in milliseconds (streaming only)
+	StartTimestamp       time.Time
+	EndTimestamp         time.Time
+	OutputMessage        *schemas.ChatMessage
+	OutputMessages       []schemas.ResponsesMessage // For responses API
+	ToolCalls            []schemas.ChatAssistantMessageToolCall
+	ErrorDetails         *schemas.BifrostError
+	TokenUsage           *schemas.BifrostLLMUsage
+	ServiceTier          *schemas.BifrostServiceTier
+	InputTransformations *[]schemas.InputTransformation
 	// Debug spelling is retained for the established Go contract.
 	CacheDebug            *schemas.BifrostCacheMetadata
 	GuardrailDebug        *schemas.BifrostGuardrailMetadata
@@ -435,6 +436,7 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 		}
 	case StreamTypeResponses:
 		responsesResp := &schemas.BifrostResponsesResponse{}
+		responsesResp.InputTransformations = cloneInputTransformations(p.Data.InputTransformations)
 
 		if p.Data.OutputMessages != nil {
 			responsesResp.Output = p.Data.OutputMessages
