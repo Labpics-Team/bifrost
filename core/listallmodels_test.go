@@ -155,24 +155,14 @@ func TestListAllModelsUnreachableProviderDoesNotBlockAggregate(t *testing.T) {
 	}
 }
 
-// A provider whose catalog spans several internal pages must contribute every
-// page to the aggregate even when the pages together take longer than the
-// per-provider poll deadline (issue #8759: the deadline covered the whole page
-// walk, so a later page timed out and the aggregate silently kept only the
-// first 1,000 models while the provider-scoped listing returned all of them).
-func TestListAllModelsIncludesEveryPageOfASlowLargeProvider(t *testing.T) {
+// A fresh deadline for each page prevents a healthy large catalog from losing its tail.
+func TestListAllModelsIncludesEveryPageOfALargeProviderWithFreshDeadlines(t *testing.T) {
 	const totalModels = 2*schemas.DefaultPageSize + 500
 	ids := make([]string, totalModels)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("model-%05d", i)
 	}
-	listing := openAIStyleModelsHandler(ids...)
-	// Each page re-fetches the upstream catalog; every fetch alone fits the
-	// deadline below, but two of them back to back do not.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
-		listing(w, r)
-	}))
+	srv := httptest.NewServer(openAIStyleModelsHandler(ids...))
 	t.Cleanup(srv.Close)
 
 	account := NewMockAccount()
@@ -180,11 +170,11 @@ func TestListAllModelsIncludesEveryPageOfASlowLargeProvider(t *testing.T) {
 	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
 	tuneProviderForTest(t, account, schemas.OpenAI)
 
-	oldTimeout := listAllModelsProviderTimeout
-	listAllModelsProviderTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
-
 	client := newListModelsTestClient(t, account, nil)
+	observer := &modelPageDeadlineObserver{fakeRoutingPlugin: fakeRoutingPlugin{name: "model-page-deadline"}}
+	if err := client.ReloadPlugin(observer, []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer ctx.Cancel()
@@ -202,6 +192,25 @@ func TestListAllModelsIncludesEveryPageOfASlowLargeProvider(t *testing.T) {
 	if last := "openai/" + ids[totalModels-1]; !containsModelID(resp, last) {
 		t.Fatalf("aggregate is missing the provider's last page (no %s)", last)
 	}
+	if len(observer.deadlines) != 3 {
+		t.Fatalf("observed %d page deadlines, want 3", len(observer.deadlines))
+	}
+	for i, deadline := range observer.deadlines {
+		if deadline.IsZero() || (i > 0 && !deadline.After(observer.deadlines[i-1])) {
+			t.Fatalf("page %d did not receive a fresh deadline: %v", i+1, observer.deadlines)
+		}
+	}
+}
+
+type modelPageDeadlineObserver struct {
+	fakeRoutingPlugin
+	deadlines []time.Time
+}
+
+func (p *modelPageDeadlineObserver) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	deadline, _ := ctx.Deadline()
+	p.deadlines = append(p.deadlines, deadline)
+	return req, nil, nil
 }
 
 // The default per-page deadline must fit a slow but healthy page. A live HuggingFace page takes
