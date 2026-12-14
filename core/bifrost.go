@@ -7461,12 +7461,21 @@ func executeRequestWithRetries[T any](
 	// returns this 400 rather than its own; the flag the retry set is cleared on the way out so
 	// a fallback or a reused context starts from the caller's own request.
 	var thinkingBindingErr *schemas.BifrostError
+	// Recovery is local to the credential that rejected the original history.
+	// Keep both forms only if that one recovery was needed.
+	type reasoningRecovery struct {
+		keyID              string
+		original, stripped schemas.BifrostRequest
+	}
+	var recovery *reasoningRecovery
 	defer func() {
 		if thinkingBindingErr != nil {
 			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
 		}
-		if bifrostError != nil {
-			rememberSessionPrimaryRateLimit(ctx, providerKey, model, bifrostError)
+		// A 429 on the rewritten recovery says nothing about the replay's availability.
+		// In raw mode the rewrite changes the wire, not the decoded Input.
+		if bifrostError != nil && recovery == nil {
+			rememberEncryptedReplayRateLimit(ctx, providerKey, model, req, bifrostError)
 		}
 		if attempts <= 0 {
 			return
@@ -7531,13 +7540,6 @@ func executeRequestWithRetries[T any](
 	// that never will. The walk is bounded by the pool: the keyProvider reports
 	// errAllKeysDead once no key is left.
 	extraAttempts := 0
-	// Recovery is local to the credential that rejected the original history.
-	// Keep both forms only if that one recovery was needed.
-	type reasoningRecovery struct {
-		keyID              string
-		original, stripped schemas.BifrostRequest
-	}
-	var recovery *reasoningRecovery
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false

@@ -2,7 +2,6 @@ package bifrost
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +27,7 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var hits []attempt
-	var throttle, preferB atomic.Bool
+	var throttle, preferB, rejectReplay atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/responses") {
 			t.Errorf("not the Responses wire: %s", r.URL.Path)
@@ -50,6 +49,10 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 		var out, completion string
 		switch credential {
 		case "a":
+			if rejectReplay.Load() && history != "" {
+				writeJSON(w, 400, azureRefusalBody)
+				return
+			}
 			if throttle.Load() {
 				w.Header().Set("Retry-After", "1")
 				writeJSON(w, 429, `{"error":{"message":"Temporary quota window","type":"requests","code":"rate_limit_exceeded"}}`)
@@ -102,13 +105,17 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Shutdown)
-	submit := func(session string, withHistory bool) (string, *schemas.BifrostError) {
+	submit := func(session string, withHistory, raw bool) (string, *schemas.BifrostError) {
 		ctx := sessionCtx(session)
 		defer ctx.Cancel()
 		req := newEncryptedReasoningRequest(cipher).ResponsesRequest
 		req.Params = &schemas.ResponsesParameters{Store: schemas.Ptr(false)}
 		if !withHistory {
 			req.Input = req.Input[:1]
+		}
+		if raw {
+			req.RawRequestBody = []byte(`{"model":"gpt-5.6-sol","store":false,"stream":true,"input":[{"type":"message","role":"user","content":"run the tests"},{"id":"rs_067d4968","type":"reasoning","summary":[{"type":"summary_text","text":"planning the run"}],"encrypted_content":"` + cipher + `"}]}`)
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 		}
 		stream, requestErr := client.ResponsesStreamRequest(ctx, req)
 		var out strings.Builder
@@ -124,7 +131,7 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 		}
 		return out.String(), requestErr
 	}
-	if out, got := submit("codex-fixture", false); got != nil || out != "history intact" {
+	if out, got := submit("codex-fixture", false, false); got != nil || out != "history intact" {
 		t.Fatalf("first complete turn did not bind key A: output %q error %v", out, got)
 	}
 	binding := SessionStateKey(sessionCtx("codex-fixture"), SessionStateKindKey, string(schemas.OpenAI), "gpt-5.6-sol")
@@ -133,15 +140,15 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	}
 	preferB.Store(true)
 	throttle.Store(true)
-	if out, got := submit("codex-fixture", true); got == nil || got.StatusCode == nil || *got.StatusCode != 429 || got.ExtraFields.RetryAfter != 1000 || out != "" {
+	if out, got := submit("codex-fixture", true, false); got == nil || got.StatusCode == nil || *got.StatusCode != 429 || got.ExtraFields.RetryAfter != 1000 || out != "" {
 		t.Fatalf("provider's temporary refusal was not returned: output %q error %v", out, got)
 	}
 	keyAfterRefusal, _ := SessionStateString(kv, binding)
-	if out, got := submit("", false); got != nil || out != "history missing" {
+	if out, got := submit("", false, false); got != nil || out != "history missing" {
 		t.Fatalf("independent work did not use the available key: output %q error %v", out, got)
 	}
 	throttle.Store(false)
-	out, got := submit("codex-fixture", true)
+	out, got := submit("codex-fixture", true, false)
 	mu.Lock()
 	attempts := slices.Clone(hits)
 	mu.Unlock()
@@ -150,41 +157,61 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	if got != nil || out != "history intact" || !slices.Equal(attempts, want) {
 		t.Fatalf("unchanged session retry did not resume with its original history (error %v)", got)
 	}
+	// Raw recovery strips only the wire body. Its 429 cannot preserve a key that
+	// rejected the replay, even though the decoded request still shows the item.
+	rejectReplay.Store(true)
+	throttle.Store(true)
+	if _, got := submit("codex-fixture", true, true); got == nil || got.StatusCode == nil || *got.StatusCode != 429 {
+		t.Fatalf("stripped recovery did not reach the provider's 429: %v", got)
+	}
+	if key, _ := SessionStateString(kv, binding); key != "" {
+		t.Fatalf("a rate limit after stripping cannot retain the original binding, got %q", key)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(hits[len(attempts):], []attempt{{"a", true}, {"a", false}}) {
+		t.Fatalf("expected exactly the original replay and the stripped attempt, got %+v", hits[len(attempts):])
+	}
 }
 
 func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 	refusal := scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": "1"}}
+	submitReplay := func(client *Bifrost, ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *schemas.BifrostError {
+		req := newEncryptedReasoningRequest("synthetic-history").ResponsesRequest
+		req.Provider, req.Model = provider, model
+		_, err := client.ResponsesRequest(ctx, req)
+		return err
+	}
 
 	t.Run("fallback 401 does not erase the rate-limited primary binding", func(t *testing.T) {
-		for _, keys := range [][]schemas.Key{{scenarioKey("a1", 1)}, threeProviders()[provA]} {
-			t.Run(fmt.Sprintf("%d keys", len(keys)), func(t *testing.T) {
-				u := newScenarioUpstream(t)
-				kv := newMockKVStore()
-				router := &scenarioRouter{route: chainOf(provA, provB)}
-				client := scenarioClient(t, scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: keys, provB: {scenarioKey("b1", 1)}}), router, kv)
-				served, err := scenarioChat(client, sessionCtx("s"), "", "m")
-				requireServed(t, served, err, provA)
-				bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
-				if bound == "" {
-					t.Fatal("fixture did not bind the primary's key")
-				}
-				u.reply("sk-"+bound, refusal)
-				u.answer("sk-b1", http.StatusUnauthorized)
-				u.clearHits()
-				_, err = scenarioChat(client, sessionCtx("s"), "", "m")
-				requireStatus(t, err, http.StatusTooManyRequests, "")
-				requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 1})
-				requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
-				requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
-				u.heal("sk-" + bound)
-				u.heal("sk-b1")
-				router.setRoute(chainOf(provB, provA))
-				u.clearHits()
-				served, err = scenarioChat(client, sessionCtx("s"), "", "m")
-				requireServed(t, served, err, provA)
-				requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
-			})
+		u := newScenarioUpstream(t)
+		kv := newMockKVStore()
+		router := &scenarioRouter{route: chainOf(provA, provB)}
+		client := scenarioClient(t, scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+			provA: {scenarioKey("a1", 1), scenarioKey("a2", 1)},
+			provB: {scenarioKey("b1", 1)},
+		}), router, kv)
+		served, err := scenarioChat(client, sessionCtx("s"), "", "m")
+		requireServed(t, served, err, provA)
+		bound, _ := sessionState(kv, "s", SessionStateKindKey, provA, "m")
+		if bound == "" {
+			t.Fatal("fixture did not bind the primary's key")
 		}
+		u.reply("sk-"+bound, refusal)
+		u.answer("sk-b1", http.StatusUnauthorized)
+		u.clearHits()
+		err = submitReplay(client, sessionCtx("s"), "", "m")
+		requireStatus(t, err, http.StatusTooManyRequests, "")
+		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 1})
+		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
+		u.heal("sk-" + bound)
+		u.heal("sk-b1")
+		router.setRoute(chainOf(provB, provA))
+		u.clearHits()
+		served, err = scenarioChat(client, sessionCtx("s"), "", "m")
+		requireServed(t, served, err, provA)
+		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
 	})
 
 	for _, tc := range []struct {
@@ -199,7 +226,7 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 			client, hits := threeKeySessionClient(t, map[string][]int{
 				"a": tc.primary, "b": {http.StatusTooManyRequests}, "c": {http.StatusTooManyRequests},
 			}, nil)
-			_, err := scenarioChat(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
+			err := submitReplay(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
 			requireStatus(t, err, http.StatusTooManyRequests, "")
 			if len(*hits) < len(tc.wantFirst) || !slices.Equal((*hits)[:len(tc.wantFirst)], tc.wantFirst) ||
 				slices.Contains((*hits)[len(tc.wantFirst):], "a") {

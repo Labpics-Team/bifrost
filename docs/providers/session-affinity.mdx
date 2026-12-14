@@ -67,7 +67,7 @@ Bindings are written only when a request is served. A failed request writes noth
 | Bound key rejected outright (credential, quota, model access, retired model, region), a sibling key on the same provider served | TTL refreshed | Moved to the sibling key that served |
 | Served by the first provider on the caller's direct key | Written or refreshed (bare model only) | Not written |
 | Served on a pinned key (`x-bf-api-key-id`, `x-bf-api-key`, or a routing-rule pin) | Written only if none exists (bare model only) | Written only if none exists; an existing binding is neither replaced nor refreshed |
-| Temporarily rate-limited on the bound primary, no fallback served | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
+| The bound key rate-limited an unchanged Responses replay with decoded encrypted reasoning; no fallback served | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
 | Other failure after following the binding              | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
 | Cancelled by the caller after following the binding    | Unchanged, the failure is not the provider's                           | Unchanged                                                            |
 | Request failed on every attempt without following a binding | Untouched                                                              | Untouched                                                            |
