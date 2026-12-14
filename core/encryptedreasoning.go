@@ -364,10 +364,36 @@ func stripUnverifiableReasoning(ctx *schemas.BifrostContext, req *schemas.Bifros
 	if req == nil {
 		return false
 	}
-	if req.ChatRequest != nil {
-		return stripChatUnverifiableReasoning(ctx, req.ChatRequest)
+	// The worker owns this envelope, but shares its sub-request with the fallback
+	// orchestrator. Copy that sub-request before publishing a rewritten history;
+	// the strip helpers already copy the slices, blocks and raw bytes they change.
+	rewritten := *req
+	switch {
+	case req.ChatRequest != nil:
+		chat := *req.ChatRequest
+		rewritten.ChatRequest = &chat
+	case req.ResponsesRequest != nil:
+		responses := *req.ResponsesRequest
+		rewritten.ResponsesRequest = &responses
+	case req.CountTokensRequest != nil:
+		countTokens := *req.CountTokensRequest
+		rewritten.CountTokensRequest = &countTokens
+	case req.CompactionRequest != nil:
+		compaction := *req.CompactionRequest
+		rewritten.CompactionRequest = &compaction
+	default:
+		return false
 	}
-	return stripResponsesEncryptedContent(ctx, req)
+	var changed bool
+	if rewritten.ChatRequest != nil {
+		changed = stripChatUnverifiableReasoning(ctx, rewritten.ChatRequest)
+	} else {
+		changed = stripResponsesEncryptedContent(ctx, &rewritten)
+	}
+	if changed {
+		*req = rewritten
+	}
+	return changed
 }
 
 // stripChatUnverifiableReasoning clears signatures and encrypted payloads from every

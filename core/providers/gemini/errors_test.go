@@ -110,10 +110,8 @@ func TestParseGeminiError_RetryInfo(t *testing.T) {
 		{name: "retry info beats the header", body: body, retryAfter: "5", want: 39844},
 		{name: "header without retry info", body: `{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}`, retryAfter: "5", want: 5000},
 		{name: "no hint", body: `{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest"}]}}`},
-		// The RetryInfo path is clamped like the header path, which is the [1000, 300000]
-		// range the OpenAPI schema declares for retry_after_ms.
-		{name: "retry info below the floor clamps up to 1000", body: strings.Replace(body, "39.844676573s", "0.5s", 1), want: 1000},
-		{name: "retry info above the ceiling clamps down to 300000", body: strings.Replace(body, "39.844676573s", "24h", 1), want: 300000},
+		{name: "sub-second retry info stays sub-second", body: strings.Replace(body, "39.844676573s", "0.5s", 1), want: 500},
+		{name: "long retry info keeps its duration", body: strings.Replace(body, "39.844676573s", "24h", 1), want: 86400000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-func TestAdaptiveRateLimitsWithoutHintDoNotSuppressNativeAttempts(t *testing.T) {
+func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 	c, now := testController()
 	keys := []schemas.Key{{ID: "a", Weight: 1}, {ID: "b", Weight: 1}, {ID: "revoked", Weight: 1}}
 	for _, k := range keys[:2] {
@@ -17,12 +17,7 @@ func TestAdaptiveRateLimitsWithoutHintDoNotSuppressNativeAttempts(t *testing.T) 
 	observe(c, "p", "m", "revoked", responseError(401))
 	counts := map[string]int{}
 	probes := map[string]int{}
-	holds := map[string]string{}
-	for _, k := range keys {
-		if h := c.holdLocked(routeID{"p", "m", k.ID}, *now); h != nil {
-			holds[k.ID] = h.ID
-		}
-	}
+	hold := c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID
 	var pending []schemas.ProviderAttempt
 	for range 200 {
 		ctx := testContext()
@@ -36,7 +31,7 @@ func TestAdaptiveRateLimitsWithoutHintDoNotSuppressNativeAttempts(t *testing.T) 
 		}
 		a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", Key: key, KeyID: key.ID})
 		if a == nil {
-			t.Fatal("native fail-open lost actual attempt")
+			t.Fatal("native dispatch lost actual attempt")
 		}
 		pending = append(pending, a)
 	}
@@ -46,13 +41,10 @@ func TestAdaptiveRateLimitsWithoutHintDoNotSuppressNativeAttempts(t *testing.T) 
 		}
 	}()
 	if counts["a"] < 40 || counts["b"] < 40 || counts["revoked"] != 0 {
-		t.Fatalf("all-held dispatch suppressed useful alternatives or preferred known refusal: %v", counts)
+		t.Fatalf("dispatch suppressed possible capacity or preferred known refusal: %v", counts)
 	}
-	for _, k := range keys {
-		h := c.holdLocked(routeID{"p", "m", k.ID}, *now)
-		if probes[k.ID] > 1 || (h != nil && h.ID != holds[k.ID]) || (h == nil && holds[k.ID] != "") {
-			t.Fatalf("ordinary traffic rewrote the hold or multiplied priority checks: %v", probes)
-		}
+	if len(probes) != 0 || len(c.conditions) != 1 || c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID != hold {
+		t.Fatalf("rate limits created holds/checks or changed the credential refusal: %v", probes)
 	}
 	t.Logf("200 native attempts, no waits or gateway refusals: %v, priority checks: %v", counts, probes)
 }
@@ -64,10 +56,10 @@ func TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess(t *testing.T) {
 	}
 	*now = now.Add(recoveryInterval + time.Second)
 	id := routeID{"p", "m", "a"}
-	prev := c.keyWeightLocked(id, *now)
+	prev := c.keyWeightLocked(id, *now, 0)
 	for i := 1; i <= 5; i++ {
 		observe(c, "p", "m", "a", nil)
-		next := c.keyWeightLocked(id, *now)
+		next := c.keyWeightLocked(id, *now, 0)
 		if next <= prev {
 			t.Fatalf("success %d reduced the route's share: %f -> %f", i, prev, next)
 		}
@@ -78,12 +70,12 @@ func TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess(t *testing.T) {
 		t.Fatalf("five real successful outcomes did not finish recovery: %+v score=%f", r, prev)
 	}
 	observe(c, "p", "m", "a", responseError(503))
-	if c.keyWeightLocked(id, *now) >= prev {
+	if c.keyWeightLocked(id, *now, 0) >= prev {
 		t.Fatal("new refusal ignored after recovery")
 	}
 }
 
-func TestAdaptiveDirectionWeightUsesOutstandingWork(t *testing.T) {
+func TestAdaptiveDirectionScoreDoesNotUseKeyUtilization(t *testing.T) {
 	c, _ := providerController()
 	ctx := testContext()
 	for _, key := range testKeys {
@@ -104,11 +96,11 @@ func TestAdaptiveDirectionWeightUsesOutstandingWork(t *testing.T) {
 			a.End()
 		}
 	}()
-	if after := c.direction(ctx, nil, "p1", "m", "").score; after >= before || after <= 0 {
-		t.Fatalf("outstanding work did not reduce the direction weight: %f -> %f", before, after)
+	if after := c.direction(ctx, nil, "p1", "m", "").score; after != before {
+		t.Fatalf("key utilization became a second provider-level penalty: %f -> %f", before, after)
 	}
 	id := routeID{"p1", "m", "a"}
-	if c.keyWeightLocked(id, c.now()) >= before {
+	if c.keyWeightLocked(id, c.now(), 0) >= before {
 		t.Fatal("key selection lost the native utilization signal")
 	}
 }

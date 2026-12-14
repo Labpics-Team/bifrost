@@ -340,7 +340,7 @@ func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID) b
 	defer c.mu.Unlock()
 	now := c.now()
 	h := c.holdLocked(id, now)
-	if h == nil || h.HoldClass == schemas.FailureClassRateLimit || h.ProbeUntil.After(now) || h.HoldUntil.After(now) {
+	if h == nil || h.ProbeUntil.After(now) || h.HoldUntil.After(now) {
 		return false
 	}
 	c.admitConditionLocked(ctx, id, h, now)
@@ -443,15 +443,10 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 			}
 			i.Checks++
 			t.events = append(t.events, incidentEvent(i, "check_started", request, "A real request checked the held key; its outcome is recorded in this transition.", a.start))
-			if failure == "" || holdableFailure(failure, retryAfter) && failure != h.HoldClass ||
-				h.HoldClass == schemas.FailureClassRateLimit && !h.HoldUntil.After(now) && !holdableFailure(failure, retryAfter) {
+			if failure == "" || failure.IsPerKey() && failure != h.HoldClass {
 				t.remove = append(t.remove, h)
 				setIncidentState(i, "recovering", now, request)
-				message := "The check showed the previous refusal no longer applies."
-				if failure != "" && h.HoldClass == schemas.FailureClassRateLimit && !holdableFailure(failure, retryAfter) {
-					message = "The provider pause ended; the new failure did not supply another pause."
-				}
-				t.events = append(t.events, incidentEvent(i, "hold_released", request, message, now))
+				t.events = append(t.events, incidentEvent(i, "hold_released", request, "The check showed the previous refusal no longer applies.", now))
 				t.publish = func() {
 					c.rememberReleasedLocked(h, now)
 					r.Recovering = true
@@ -478,7 +473,9 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 				return followAttemptTransition(t, a)
 			}
 		}
-		if holdableFailure(failure, retryAfter) {
+		// A rate limit is backpressure on this attempt, not a durable refusal
+		// of the credential. Core owns its retry delay and retry budget.
+		if failure.IsPermanentPerKey() {
 			id := r.routeID
 			if failure.CoversAllModels() {
 				id.Model = ""

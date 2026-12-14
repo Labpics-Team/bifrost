@@ -52,7 +52,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		if !excluded {
 			if adaptive {
 				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
-				excluded = d.denied || (d.known && d.score == 0)
+				excluded = d.denied || (d.known && d.lastResort == 0)
 			} else {
 				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
 				hasNoSelectableKey := restricted && len(keys) == 0 && (a.keyless == nil || !a.keyless(route.Provider))
@@ -101,7 +101,7 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 	id := routeID{provider, model, key.ID}
 	now := a.now()
 	a.mu.Lock()
-	held := a.blockedLocked(id, now)
+	held := a.holdLocked(id, now) != nil
 	a.mu.Unlock()
 	if held {
 		// Native Observe will settle the binding from the actual outcome.
@@ -112,14 +112,4 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 		a.releaseUnusedProbe(ctx, lease)
 	}
 	return key, true
-}
-
-// A failed turn is not proof that the session's opaque provider state is lost.
-// Native resolution filters actual refusals and configuration changes. Only
-// a served replacement may settle a different binding from an outcome.
-func (a *adaptiveAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
-	if ctx != nil && a.Enabled() && supportsRequest(ctx) && outcome.Served == nil {
-		return
-	}
-	a.SessionAffinity.Observe(ctx, requested, outcome)
 }

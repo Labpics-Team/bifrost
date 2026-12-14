@@ -215,6 +215,38 @@ func (c *Controller) Restore(ctx context.Context) error {
 			c.mu.Unlock()
 		}
 	}
+	// Older versions persisted rate limits as credential refusals. Do not
+	// revive that policy (or its recovery penalty) after installing this version.
+	if err := c.transition(ctx, func() transition {
+		t := transition{}
+		now := c.now()
+		for id, h := range c.conditions {
+			if h.HoldClass != schemas.FailureClassRateLimit {
+				continue
+			}
+			t.remove = append(t.remove, h)
+			if i := t.incidentLocked(c, id); i != nil {
+				i.Status = "no_longer_observed"
+				i.UpdatedAt = now
+				i.ClosedAt = &now
+				i.Summary = "Rate limits are handled by native retries, not credential holds."
+				i.Action = ""
+				t.events = append(t.events, incidentEvent(i, "configuration_changed", "", i.Summary, now))
+			}
+		}
+		t.publish = func() {
+			for _, h := range t.remove {
+				if r := c.routes[h.routeID]; r != nil && r.FailureClass == schemas.FailureClassRateLimit {
+					r.FailedUntil = time.Time{}
+					r.Recovering = false
+					r.Recoveries = 0
+				}
+			}
+		}
+		return t
+	}); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	c.persistenceResultLocked(nil)
 	c.mu.Unlock()

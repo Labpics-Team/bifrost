@@ -20,17 +20,10 @@ func testContext() *schemas.BifrostContext {
 func responseError(status int) *schemas.BifrostError {
 	return &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Message: "provider refused"}}
 }
-func timedRateLimit() *schemas.BifrostError {
-	e := responseError(429)
-	e.ExtraFields.RetryAfter = 30000
-	return e
-}
-func permanentModelRefusal(status int) *schemas.BifrostError {
-	e := responseError(status)
-	if status == 404 {
-		e.Error.Code = schemas.Ptr("model_not_found")
-	}
-	return e
+func modelRefusal() *schemas.BifrostError {
+	err := responseError(404)
+	err.Error.Code = schemas.Ptr("model_not_found")
+	return err
 }
 func testController() (*Controller, *time.Time) {
 	c := New(DefaultConfig())
@@ -89,7 +82,7 @@ func TestAdaptiveNativeFailureScope(t *testing.T) {
 		status int
 		held   bool
 		whole  bool
-	}{{"credential", 401, true, true}, {"quota", 402, true, true}, {"rate without hint", 429, false, false}, {"model", 404, false, false}, {"request", 400, false, false}, {"transient", 503, false, false}} {
+	}{{"credential", 401, true, true}, {"quota", 402, true, true}, {"rate", 429, false, false}, {"model", 404, false, false}, {"request", 400, false, false}, {"transient", 503, false, false}} {
 		t.Run(test.name, func(t *testing.T) {
 			c, now := testController()
 			observe(c, schemas.OpenAI, "model", "a", responseError(test.status))
@@ -108,45 +101,38 @@ func TestAdaptiveNativeFailureScope(t *testing.T) {
 func TestAdaptiveHoldDoesNotGrowFromAlreadyInflightCalls(t *testing.T) {
 	c, now := testController()
 	a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: schemas.OpenAI, Model: "m", KeyID: "a"})
-	observe(c, schemas.OpenAI, "m", "a", timedRateLimit())
+	observe(c, schemas.OpenAI, "m", "a", modelRefusal())
 	h := c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, *now)
 	until := h.HoldUntil
 	*now = now.Add(time.Second)
-	a.Observe(nil, timedRateLimit())
+	a.Observe(nil, modelRefusal())
 	a.End()
 	if h.HoldUntil != until || h.Rung != 1 {
 		t.Fatal("concurrent refusals lengthened hold")
 	}
 	*now = until.Add(time.Second)
-	observe(c, schemas.OpenAI, "m", "a", timedRateLimit())
+	observe(c, schemas.OpenAI, "m", "a", modelRefusal())
 	h = c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, *now)
-	if h.Rung != 2 || h.HoldUntil.Sub(*now) != 30*time.Second {
+	if h.Rung != 2 || h.HoldUntil.Sub(*now) < 54*time.Second {
 		t.Fatalf("recheck rung=%d delay=%v", h.Rung, h.HoldUntil.Sub(*now))
 	}
-	if got := holdDuration(schemas.FailureClassRateLimit, 1, 1); got != time.Millisecond {
-		t.Fatalf("Retry-After duration %v", got)
+	if got := holdDuration(schemas.FailureClassModelGone, 1, 1); got != 10*time.Second {
+		t.Fatalf("Retry-After floor %v", got)
 	}
 }
 
-func TestAdaptiveExpiredRateLimitDoesNotInventAnotherPause(t *testing.T) {
+func TestAdaptiveTransientRecheckKeepsRefusalScope(t *testing.T) {
 	c, now := testController()
-	observe(c, schemas.OpenAI, "m", "a", timedRateLimit())
-	id := routeID{schemas.OpenAI, "m", "a"}
-	if !c.blockedLocked(id, *now) {
-		t.Fatal("provider pause was ignored")
-	}
-	h := c.holdLocked(id, *now)
-	*now = h.HoldUntil
-	if c.blockedLocked(id, *now) || c.keyWeightLocked(id, *now) <= 0 {
-		t.Fatal("expired provider pause still suppresses work")
-	}
+	observe(c, schemas.OpenAI, "m", "a", modelRefusal())
+	h := c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, *now)
+	*now = h.HoldUntil.Add(time.Second)
 	observe(c, schemas.OpenAI, "m", "a", responseError(503))
-	if c.blockedLocked(id, *now) || c.holdLocked(id, *now) != nil {
-		t.Fatal("unrelated failure invented a second pause")
+	h = c.holdLocked(routeID{schemas.OpenAI, "m", "a"}, *now)
+	if h.HoldClass != schemas.FailureClassModelAccess || h.Rung != 1 || !h.HoldUntil.After(*now) {
+		t.Fatalf("network failure changed refusal: %+v", h)
 	}
-	observe(c, schemas.OpenAI, "m", "a", responseError(429))
-	if c.holdLocked(id, *now) != nil || c.keyWeightLocked(id, *now) <= 0 {
-		t.Fatal("429 without Retry-After became a gateway restriction")
+	if status := c.Status()[0]; status.FailureClass != schemas.FailureClassModelAccess {
+		t.Fatalf("dashboard lost refusal reason: %+v", status)
 	}
 }
 
@@ -279,8 +265,8 @@ func TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool(t *testing.T) {
 
 	ctx := testContext()
 	key, err := c.SelectKey(ctx, keys, provider, model)
-	if err != nil || key.ID == "a" {
-		t.Fatalf("soft failures must not force a held key into ordinary selection: key=%q, err=%v", key.ID, err)
+	if err != nil || key.ID != "c" {
+		t.Fatalf("zero adaptive weights must use configured weights among unheld keys: key=%q, err=%v", key.ID, err)
 	}
 	hold := c.holdLocked(routeID{provider, model, "a"}, *now)
 	if ctx.Value(probeContextKey{}) != nil || hold.ProbeID != 0 {
@@ -306,15 +292,15 @@ func TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool(t *testing.T) {
 
 func TestAdaptiveStatusDistinguishesDueFromActiveCheck(t *testing.T) {
 	for _, tc := range []struct {
-		refusal int
+		refusal *schemas.BifrostError
 		scope   string
 	}{
-		{401, "key"},
-		{404, "key_model"},
+		{responseError(401), "key"},
+		{modelRefusal(), "key_model"},
 	} {
 		t.Run(tc.scope, func(t *testing.T) {
 			c, now := testController()
-			observe(c, "p", "m", "a", permanentModelRefusal(tc.refusal))
+			observe(c, "p", "m", "a", tc.refusal)
 			id := routeID{"p", "m", "a"}
 			h := c.holdLocked(id, *now)
 			revision := c.revision
@@ -450,14 +436,14 @@ func TestAdaptiveSelfLatencyDegradesEvenWithoutPeer(t *testing.T) {
 		latency(1000)
 	}
 	after := c.Status()[0]
-	if before.State != "healthy" || after.State != "degraded" || after.ErrorRate != 0 || after.Score != before.Score {
-		t.Fatalf("latency telemetry changed routing weight: before=%+v after=%+v", before, after)
+	if before.State != "healthy" || after.State != "degraded" || after.ErrorRate != 0 || after.Score >= before.Score {
+		t.Fatalf("latency degradation not reflected in state and score: before=%+v after=%+v", before, after)
 	}
 	for range 40 {
 		latency(100)
 	}
-	if got := c.Status()[0]; got.State != "healthy" || got.Score != after.Score {
-		t.Fatalf("latency telemetry did not recover: %+v", got)
+	if got := c.Status()[0]; got.State != "healthy" || got.Score <= after.Score {
+		t.Fatalf("latency did not recover: %+v", got)
 	}
 }
 
@@ -473,7 +459,7 @@ func TestAdaptiveTransientCooldownReturnsReducedTrafficWithoutObservation(t *tes
 		state  string
 		usable bool
 	}{
-		{before.FailedUntil.Add(-time.Nanosecond), "failed", true},
+		{before.FailedUntil.Add(-time.Nanosecond), "failed", false},
 		{before.FailedUntil, "recovering", true},
 		{before.FailedUntil.Add(time.Hour), "recovering", true},
 	} {

@@ -196,7 +196,7 @@ func TestAdaptiveReleaseConditionKeepsOtherHolds(t *testing.T) {
 	c, _ := providerController()
 	store := newSettingsStore(t)
 	attachStore(t, c, store)
-	observe(c, "p1", "scoped", "a", timedRateLimit())
+	observe(c, "p1", "scoped", "a", modelRefusal())
 	observe(c, "p1", "other", "a", responseError(401))
 	scoped, whole := routeID{"p1", "scoped", "a"}, routeID{"p1", "", "a"}
 	modelHold, wideHold := c.conditions[scoped], c.conditions[whole]
@@ -443,14 +443,20 @@ func adaptiveHealthyTrafficDuringSQLiteWait(t *testing.T, due, routeProvider boo
 }
 
 func TestAdaptiveScopeChangeResolvesAllRecoveredIncidents(t *testing.T) {
-	for _, codes := range [][2]int{{404, 401}, {401, 404}} {
-		t.Run(fmt.Sprint(codes), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second *schemas.BifrostError
+	}{
+		{"model-to-key", modelRefusal(), responseError(401)},
+		{"key-to-model", responseError(401), modelRefusal()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c, now := providerController()
 			s := newSettingsStore(t)
 			attachStore(t, c, s)
-			observe(c, "p1", "m", "a", permanentModelRefusal(codes[0]))
+			observe(c, "p1", "m", "a", tc.first)
 			*now = now.Add(time.Minute)
-			observe(c, "p1", "m", "a", permanentModelRefusal(codes[1]))
+			observe(c, "p1", "m", "a", tc.second)
 			if err := c.Release(context.Background(), "p1", "a", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -529,7 +535,7 @@ func TestAdaptiveResolvedIncidentKeepsFailureCauseAfterRestart(t *testing.T) {
 	c, _ := providerController()
 	s := newSettingsStore(t)
 	attachStore(t, c, s)
-	observe(c, "p1", "m", "a", timedRateLimit())
+	observe(c, "p1", "m", "a", responseError(429))
 	if err := c.Release(context.Background(), "p1", "a", "m"); err != nil {
 		t.Fatal(err)
 	}
@@ -843,7 +849,7 @@ func TestAdaptiveNativeKeyRoundTripPreservesHold(t *testing.T) {
 	c, _ := testController()
 	attachStore(t, c, s)
 	c.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return []schemas.Key{key}, nil }, nil)
-	observe(c, "p1", "test-model", key.ID, timedRateLimit())
+	observe(c, "p1", "test-model", key.ID, modelRefusal())
 	loaded, _ := testController()
 	attachStore(t, loaded, s)
 	loaded.SetCatalog(nil, func(context.Context, schemas.ModelProvider) ([]schemas.Key, error) { return stored.Keys, nil }, nil)
@@ -890,16 +896,16 @@ func TestAdaptivePartialHoldDegradesProviderAndDefersDiagnostic(t *testing.T) {
 func TestAdaptiveReholdResumesAndResetsLadder(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		status    int
+		refusal   *schemas.BifrostError
 		nextModel string
 	}{
-		{"whole-key", 401, "other"},
-		{"model", 404, "m"},
+		{"whole-key", responseError(401), "other"},
+		{"model", modelRefusal(), "m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := testController()
 			id := routeID{Provider: "p1", Model: "m", KeyID: "a"}
-			refuse := func(model string) { observe(c, "p1", model, "a", permanentModelRefusal(tc.status)) }
+			refuse := func(model string) { observe(c, "p1", model, "a", tc.refusal) }
 			refuse("m")
 			h := c.holdLocked(id, *now)
 			*now = h.HoldUntil.Add(time.Second)
@@ -946,7 +952,7 @@ func TestAdaptiveRecentReleaseMemoryIsBounded(t *testing.T) {
 	for i := range maxRoutes + 1 {
 		c.rememberReleasedLocked(&condition{
 			routeID:   routeID{Provider: "p2", Model: fmt.Sprint(i), KeyID: "b"},
-			HoldClass: schemas.FailureClassRateLimit, Rung: 2, KeyRevision: "revision",
+			HoldClass: schemas.FailureClassModelAccess, Rung: 2, KeyRevision: "revision",
 		}, now.Add(time.Duration(i)*time.Millisecond))
 	}
 	if len(c.releasedHolds) != maxRoutes {
@@ -955,7 +961,7 @@ func TestAdaptiveRecentReleaseMemoryIsBounded(t *testing.T) {
 	if _, exists := c.releasedHolds[routeID{Provider: "p2", Model: "0", KeyID: "b"}]; exists {
 		t.Fatal("oldest release was retained")
 	}
-	if got := c.reholdRungLocked(routeID{Provider: "p2", Model: fmt.Sprint(maxRoutes), KeyID: "b"}, schemas.FailureClassRateLimit, "revision", now.Add(time.Minute)); got != 2 {
+	if got := c.reholdRungLocked(routeID{Provider: "p2", Model: fmt.Sprint(maxRoutes), KeyID: "b"}, schemas.FailureClassModelAccess, "revision", now.Add(time.Minute)); got != 2 {
 		t.Fatalf("newest release lost its rung: %d", got)
 	}
 	if c.holdLocked(routeID{Provider: "p1", Model: "m", KeyID: "a"}, *now) != held {

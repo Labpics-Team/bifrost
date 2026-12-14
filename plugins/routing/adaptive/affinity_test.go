@@ -372,12 +372,11 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			pick := func(want schemas.ModelProvider) {
 				t.Helper()
 				req := routeRequest("")
-				other := testContext()
-				if err := c.Route(other, req); err != nil {
+				if err := c.Route(testContext(), req); err != nil {
 					t.Fatal(err)
 				}
-				if got, _, _ := req.GetRequestFields(); want == "p1" && (got != want || other.Value(probeContextKey{}) == nil) || want == "p2" && other.Value(probeContextKey{}) != nil {
-					t.Fatalf("unexpected priority check on %s, want check=%t", got, want == "p1")
+				if got, _, _ := req.GetRequestFields(); got != want {
+					t.Fatalf("selected provider %s, want %s", got, want)
 				}
 			}
 			for range 10 {
@@ -487,7 +486,7 @@ func TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling(t *testing.T) {
 		if err := kv.SetWithTTL(binding, "b", time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		observe(c, "p1", "m", "a", timedRateLimit())
+		observe(c, "p1", "m", "a", modelRefusal())
 		for _, delay := range []time.Duration{0, time.Minute} {
 			*now = now.Add(delay)
 			if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "b" {
@@ -497,46 +496,67 @@ func TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling(t *testing.T) {
 	}
 }
 
-func TestAdaptiveSoftFailuresKeepSessionPlacement(t *testing.T) {
-	c, _ := providerController()
-	kv, err := kvstore.New(kvstore.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer kv.Close()
-	affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
-	ctx := testContext()
-	ctx.SetValue(schemas.BifrostContextKeySessionID, "conversation")
-	requested := schemas.Route{Model: "m"}
-	p1 := schemas.Route{Provider: "p1", Model: "m"}
-	p2 := schemas.Route{Provider: "p2", Model: "m"}
-	rb := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m")
-	kb := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m")
-	if err := kv.SetWithTTL(rb, bifrost.RouteStateValue(p1), time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if err := kv.SetWithTTL(kb, "a", time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	for _, code := range []int{429, 503, 503, 503} {
-		observe(c, "p1", "m", "a", responseError(code))
-		observe(c, "p1", "m", "b", responseError(code))
-	}
-	if got := affinity.ResolveRoute(ctx, requested, []schemas.Route{p2, p1}); got[0] != p1 {
-		t.Fatal("soft failures displaced provider binding")
-	}
-	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
-		t.Fatal("soft failures displaced key binding")
-	}
-	affinity.Observe(ctx, requested, schemas.RouteOutcome{Err: responseError(429)})
-	if route, _ := bifrost.SessionStateString(kv, rb); route != bifrost.RouteStateValue(p1) {
-		t.Fatal("failed turn erased provider binding")
-	}
-	if key, _ := bifrost.SessionStateString(kv, kb); key != "a" {
-		t.Fatal("failed turn erased key binding")
-	}
-	affinity.Observe(ctx, requested, schemas.RouteOutcome{Served: &p1, KeyID: "b"})
-	if key, _ := bifrost.SessionStateString(kv, kb); key != "b" {
-		t.Fatal("successful replacement did not rebind session")
+func TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures(t *testing.T) {
+	for _, status := range []int{429, 503} {
+		for _, adaptiveKeys := range []bool{false, true} {
+			c, _ := providerController()
+			cfg := c.Config()
+			cfg.RouteSelectionEnabled = adaptiveKeys
+			if err := c.Apply(cfg); err != nil {
+				t.Fatal(err)
+			}
+			kv, err := kvstore.New(kvstore.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { kv.Close() })
+			affinity := c.SessionAffinity(bifrost.NewSessionAffinity(kv, bifrost.NewDefaultLogger(schemas.LogLevelError)))
+			newContext := func() *schemas.BifrostContext {
+				ctx := testContext()
+				ctx.SetValue(schemas.BifrostContextKeySessionID, "continuing")
+				return ctx
+			}
+			ctx := newContext()
+			requested := schemas.Route{Model: "m"}
+			bound := schemas.Route{Provider: "p1", Model: "m"}
+			routeBinding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m")
+			keyBinding := bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m")
+			if err := kv.SetWithTTL(routeBinding, bifrost.RouteStateValue(bound), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if err := kv.SetWithTTL(keyBinding, "a", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			// Other traffic must not invalidate this session's last served route.
+			for range 3 {
+				for _, key := range testKeys {
+					observe(c, "p1", "m", key.ID, responseError(status))
+				}
+			}
+			req := routeRequest("")
+			if err := c.Route(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			provider, model, fallbacks := req.GetRequestFields()
+			chain := []schemas.Route{{Provider: provider, Model: model}}
+			for _, fallback := range fallbacks {
+				chain = append(chain, schemas.Route{Provider: fallback.Provider, Model: fallback.Model, KeyID: fallback.KeyID})
+			}
+			if got := affinity.ResolveRoute(ctx, requested, chain); got[0] != bound {
+				t.Fatalf("status=%d adaptive=%v: native continuation lost from generated chain: %v", status, adaptiveKeys, got)
+			}
+			if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
+				t.Fatalf("status=%d adaptive=%v: temporary health overrode the session", status, adaptiveKeys)
+			}
+			// A real unserved turn, including max_retries=0, must still let
+			// native affinity release the binding rather than pin a failed key forever.
+			affinity.Observe(ctx, requested, schemas.RouteOutcome{Err: responseError(status)})
+			if _, ok := affinity.ResolveKey(newContext(), "p1", "m", testKeys); ok {
+				t.Fatal("an actually failed session cannot select another key")
+			}
+			if _, found := bifrost.SessionStateString(kv, routeBinding); found {
+				t.Fatal("actual failure did not release native route preference")
+			}
+		}
 	}
 }
