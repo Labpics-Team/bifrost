@@ -3667,7 +3667,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 				streamMessage.Diagnostics = bifrostResp.Response.Diagnostics
 			}
 			if bifrostResp.Response != nil && bifrostResp.Response.InputTransformations != nil {
-				streamMessage.InputTransformations = bifrostResp.Response.InputTransformations
+				streamMessage.InputTransformations = anthropicInputTransformations(bifrostResp.Response.InputTransformations)
 			}
 			// safeguard_results nested in message_start.message (Claude Code
 			// auto-mode classifier) — restore from the created chunk's carry.
@@ -6010,7 +6010,7 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 		anthropicResp.Diagnostics = bifrostResp.Diagnostics
 	}
 	if bifrostResp.InputTransformations != nil {
-		anthropicResp.InputTransformations = bifrostResp.InputTransformations
+		anthropicResp.InputTransformations = anthropicInputTransformations(bifrostResp.InputTransformations)
 	}
 
 	// Restore safeguard_results (Claude Code auto-mode classifier) forwarded
@@ -6020,6 +6020,27 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 	}
 
 	return anthropicResp
+}
+
+// Project path-based transformations without leaking another wire format or
+// mutating the superset response shared with logging and other converters.
+func anthropicInputTransformations(input *[]schemas.InputTransformation) *[]schemas.InputTransformation {
+	if input == nil {
+		return nil
+	}
+	result := make([]schemas.InputTransformation, 0, len(*input))
+	for _, transformation := range *input {
+		if transformation.Path == "" || transformation.Type == "" {
+			continue
+		}
+		result = append(result, schemas.InputTransformation{
+			Type: transformation.Type, Path: transformation.Path, Reason: transformation.Reason,
+		})
+	}
+	if len(result) == 0 && len(*input) > 0 {
+		return nil
+	}
+	return &result
 }
 
 // ConvertAnthropicMessagesToBifrostMessages converts an array of Anthropic messages to Bifrost ResponsesMessage format

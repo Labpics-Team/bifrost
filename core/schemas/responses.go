@@ -303,14 +303,13 @@ type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
 }
 
-// InputTransformation is one entry of Anthropic's input_transformations
-// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
-// through, instead of rejecting the request. Path is the block's place as sent.
-// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
-// does not copy it, so OpenAI-shaped surfaces never see it.
+// InputTransformation records a provider's adjustment to request content.
+// OpenAI identifies an item by ID and Action; Anthropic uses its original Path.
 type InputTransformation struct {
+	ID     string `json:"id,omitempty"`
+	Action string `json:"action,omitempty"`
 	Type   string `json:"type"`
-	Path   string `json:"path"`
+	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason"`
 }
 
@@ -422,6 +421,23 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 	result.Error = resp.Error
 	result.CompletedAt = resp.CompletedAt
 	result.MaxOutputTokens = resp.MaxOutputTokens
+	// Project OpenAI entries without mutating the provider's superset response.
+	// An explicit empty array remains distinct from an absent field.
+	if resp.InputTransformations != nil {
+		transformations := make([]InputTransformation, 0, len(*resp.InputTransformations))
+		for _, transformation := range *resp.InputTransformations {
+			if transformation.ID == "" || transformation.Action == "" {
+				continue
+			}
+			transformations = append(transformations, InputTransformation{
+				ID: transformation.ID, Action: transformation.Action,
+				Type: transformation.Type, Reason: transformation.Reason,
+			})
+		}
+		if len(transformations) > 0 || len(*resp.InputTransformations) == 0 {
+			result.InputTransformations = &transformations
+		}
+	}
 
 	// Status - default: "completed"
 	if resp.Status != nil {

@@ -4119,6 +4119,80 @@ func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
 	}
 }
 
+func TestInputTransformations_AnthropicProjection(t *testing.T) {
+	const native = `{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}`
+	const future = `{"type":"future_transformation","path":"messages.4.content.1","reason":"future_reason"}`
+	const openai = `{"id":"rs_1","action":"removed","reason":"organization_mismatch","type":"reasoning"}`
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "absent"},
+		{name: "empty", input: `[]`, want: `[]`},
+		{name: "openai only", input: `[` + openai + `]`},
+		{name: "mixed", input: `[` + native + `,` + openai + `,` + future + `]`, want: `[` + native + `,` + future + `]`},
+		{name: "hybrid", input: `[{"id":"rs_1","action":"removed","type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`, want: `[` + native + `]`},
+		{name: "missing type", input: `[{"path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				source := &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Model: "test-model"}
+				if tc.input != "" {
+					if err := sonic.Unmarshal([]byte(tc.input), &source.InputTransformations); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, err := sonic.Marshal(source.InputTransformations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				var projected *AnthropicMessageResponse
+				var output any
+				path := "input_transformations"
+				if stream {
+					events := ToAnthropicResponsesStreamResponse(ctx, &schemas.BifrostResponsesStreamResponse{
+						Type: schemas.ResponsesStreamResponseTypeCreated, Response: source,
+					})
+					if len(events) == 0 || events[0] == nil || events[0].Message == nil {
+						t.Fatal("missing message_start")
+					}
+					projected = events[0].Message
+					output = events[0]
+					path = "message." + path
+				} else {
+					projected = ToAnthropicResponsesResponse(ctx, source)
+					output = projected
+				}
+				encoded, err := sonic.Marshal(output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := gjson.GetBytes(encoded, path)
+				if tc.want == "" {
+					if got.Exists() {
+						t.Fatalf("%s must be absent: %s", path, encoded)
+					}
+				} else if got.Raw != tc.want {
+					t.Fatalf("%s = %s, want %s", path, got.Raw, tc.want)
+				}
+				if projected.InputTransformations != nil && len(*projected.InputTransformations) > 0 {
+					(*projected.InputTransformations)[0].Reason = "egress copy"
+				}
+				after, err := sonic.Marshal(source.InputTransformations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(before) != string(after) {
+					t.Fatalf("projection mutated source: before=%s after=%s", before, after)
+				}
+			})
+		}
+	}
+}
+
 func TestDiagnostics_ChatResponseRoundTrip(t *testing.T) {
 	// Chat path promotes the diagnostics opt-in on the request, so the response
 	// payload must round-trip too rather than be silently dropped.
