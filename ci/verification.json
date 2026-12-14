@@ -9,7 +9,8 @@
       "TestInputTransformationsPersistWithoutContent",
       "TestReconcileInputTransformationsRetriesWithCurrentMetadata",
       "TestReconcileLeavesPartialMetadataIntact",
-      "TestProcessBatchAppliesInsertsBeforeUpdates"
+      "TestProcessBatchAppliesInsertsBeforeUpdates",
+      "TestNativeRetryWaitIsGatewayOverhead"
     ],
     "github.com/maximhq/bifrost/framework/logstore": [
       "TestSQLiteFilterIndexesPreserveResultsAndCoverQueries"

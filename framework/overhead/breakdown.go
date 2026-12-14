@@ -113,7 +113,7 @@ func overheadBucketName(s *schemas.Span) string {
 // Buckets are returned with microsecond values, measured spans first (chronological)
 // then the scheduling residual.
 //
-// Compute returns the per-phase buckets, the measured Bifrost-CPU total in ms (the sum
+// Compute returns the per-phase buckets, the measured gateway phases in ms (the sum
 // of those buckets), and whether this was a streaming request. For streams the caller
 // uses measuredMs as the overhead (see the logging plugin's Inject): total-upstream
 // over-counts stream overhead because it includes off-CPU relay/scheduler wait between
@@ -389,6 +389,7 @@ var bucketCategory = map[string]string{
 	"worker-setup":               CategoryProcessing,
 	"worker-handoff":             CategoryProcessing,
 	"queue-wait":                 CategoryProcessing,
+	"retry-wait":                 CategoryProcessing,
 	"attribute-population":       CategoryProcessing,
 	"miscellaneous":              CategoryMiscellaneous,
 	"provider-internal":          CategoryNetworking,

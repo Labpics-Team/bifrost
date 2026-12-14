@@ -2135,6 +2135,7 @@
 			"workerSetup": "Preparação do worker",
 			"workerHandoff": "Passagem ao worker",
 			"queueWait": "Espera na fila",
+			"retryWait": "Espera antes de tentar novamente",
 			"attributePopulation": "Preenchimento de atributos",
 			"miscellaneous": "Código de ligação não captado",
 			"providerInternal": "Processamento do fornecedor",

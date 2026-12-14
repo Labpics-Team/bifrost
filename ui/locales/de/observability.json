@@ -2135,6 +2135,7 @@
 			"workerSetup": "Worker-Setup",
 			"workerHandoff": "Worker-Übergabe",
 			"queueWait": "Wartezeit in der Warteschlange",
+			"retryWait": "Wartezeit vor erneutem Versuch",
 			"attributePopulation": "Attribut-Befüllung",
 			"miscellaneous": "Nicht erfasster Glue-Code",
 			"providerInternal": "Anbieterverarbeitung",

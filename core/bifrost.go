@@ -7450,6 +7450,9 @@ func executeRequestWithRetries[T any](
 ) (result T, bifrostError *schemas.BifrostError) {
 	var attempts int
 	isStreamRequest := IsStreamRequestType(requestType)
+	// Key selection and attempts replace the active parent. Retry waits belong
+	// to the enclosing request/fallback, not to an attempt that already ended.
+	retryParentSpanID, _ := ctx.Value(schemas.BifrostContextKeySpanID).(string)
 
 	// Emit the terminal routing-engine entry on every return path — including
 	// early returns from key-selection failures and tracer-missing — so the
@@ -7776,7 +7779,12 @@ func executeRequestWithRetries[T any](
 			}
 			if backoff > 0 {
 				logger.Debug("sleeping for %s before retry", backoff)
+				waitCtx := context.WithValue(ctx, schemas.BifrostContextKeySpanID, retryParentSpanID)
+				waitTracer, waitSpan := providerUtils.StartPhaseSpan(waitCtx, "retry-wait")
 				ctxEnded = waitRetryBackoff(ctx, backoff)
+				if waitTracer != nil {
+					waitTracer.EndSpan(waitSpan, schemas.SpanStatusOk, "")
+				}
 				stage = "during retry backoff"
 			} else {
 				ctxEnded = ctx.Err() != nil

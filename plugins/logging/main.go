@@ -3213,7 +3213,7 @@ func (p *LoggerPlugin) Inject(_ context.Context, trace *schemas.Trace) error {
 				entry.OverheadLatency = nil
 			}
 			if isStreaming && upOK && ovOK {
-				// Streaming: overhead is the measured Bifrost CPU (the breakdown buckets),
+				// Streaming: overhead is the measured gateway phases (the breakdown buckets),
 				// not total-upstream. The remainder (total - upstream - measured) is the
 				// off-CPU relay/scheduler wait the request goroutine spends parked between
 				// provider chunks — not Bifrost work — so it is folded into upstream. This

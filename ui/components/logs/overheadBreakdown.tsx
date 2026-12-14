@@ -75,6 +75,7 @@ const OVERHEAD_LABEL_KEYS = {
 	"worker-setup": "overhead.members.workerSetup",
 	"worker-handoff": "overhead.members.workerHandoff",
 	"queue-wait": "overhead.members.queueWait",
+	"retry-wait": "overhead.members.retryWait",
 	"attribute-population": "overhead.members.attributePopulation",
 	miscellaneous: "overhead.members.miscellaneous",
 	// Networking (client<->gateway<->provider handling)
@@ -119,6 +120,7 @@ const OVERHEAD_BUCKET_CATEGORY: Record<string, string> = {
 	"worker-setup": "processing",
 	"worker-handoff": "processing",
 	"queue-wait": "processing",
+	"retry-wait": "processing",
 	"attribute-population": "processing",
 	miscellaneous: "miscellaneous",
 	"provider-internal": "networking",

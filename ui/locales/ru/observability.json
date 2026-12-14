@@ -2203,6 +2203,7 @@
 			"workerSetup": "Подготовка обработчика",
 			"workerHandoff": "Передача обработчику",
 			"queueWait": "Ожидание в очереди",
+			"retryWait": "Ожидание повторной попытки",
 			"attributePopulation": "Заполнение атрибутов",
 			"miscellaneous": "Прочие накладные операции",
 			"providerInternal": "Обработка провайдером",
