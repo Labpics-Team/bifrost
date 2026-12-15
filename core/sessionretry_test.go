@@ -136,8 +136,10 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 		{"stored", 429, true, 0}, {"stored rotation", 429, true, 1},
 		{"unknown response", 429, true, 1}, {"conversation", 429, true, 1},
 		{"failed fallback", 429, false, 0}, {"failed job", 200, false, 0},
+		{"wrapped failed job", 429, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			job := tc.name == "failed job" || tc.name == "wrapped failed job"
 			var a, b, fallback atomic.Int32
 			u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
@@ -151,8 +153,12 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 				}
 				if r.Header.Get("Authorization") == "Bearer sk-a" {
 					a.Add(1)
-					if tc.code == 200 {
-						writeJSON(w, 200, `{"id":"resp_started","object":"response","status":"failed","error":{"code":"rate_limit_exceeded","message":"Rejected"},"output":[]}`)
+					if job {
+						reply := `{"id":"resp_started","object":"response","status":"failed","error":{"code":"rate_limit_exceeded","message":"Rejected"},"output":[]}`
+						if tc.code != 200 {
+							reply = `{"error":{"code":"rate_limit_error","message":"Relay quota"},"response":` + reply + `}`
+						}
+						writeJSON(w, tc.code, reply)
 					} else if tc.code == 429 {
 						writeJSON(w, 429, azureRateLimitBody)
 					} else {
@@ -198,7 +204,7 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 				defer ctx.Cancel()
 				req := newEncryptedReasoningRequest("original-cipher").ResponsesRequest
 				req.Provider, req.Model = schemas.OpenAI, "m"
-				if tc.name == "failed fallback" || tc.name == "failed job" {
+				if tc.name == "failed fallback" || job {
 					req.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "backup"}}
 				} else if tc.name == "conversation" {
 					conv := &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("resp_old")}
@@ -213,7 +219,7 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 				}
 				reply, requestErr := client.ResponsesRequest(ctx, req)
 				if i == 0 && tc.retries == 0 {
-					if tc.code == 200 {
+					if job {
 						if requestErr != nil || reply == nil || reply.Error == nil || reply.Error.Code != "rate_limit_exceeded" || fallback.Load() != 0 {
 							t.Fatalf("failed job was replayed or hidden: %v %v", reply, requestErr)
 						}

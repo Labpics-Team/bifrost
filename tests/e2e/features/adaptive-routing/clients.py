@@ -418,23 +418,24 @@ def interrupted_turns(binary):
 
     item = {"type": "mcp_call", "id": "mcp_17", "name": "submit", "server_label": "local",
             "arguments": "{}", "status": "completed", "output": "receipt-17"}
+    job_error = {"code": "rate_limit_exceeded", "message": "Job interrupted"}
     outputs = (
         {"id": "resp_17", "output": [item]},
         {"id": "resp_17", "output": [item], "usage": {"input_tokens": "unreadable"}},
-        {"response": {"id": "resp_17", "output": [item]}},
+        {"response": {"id": "resp_17", "output": [item], "error": job_error}},
         {"id": "resp_17", "background": True, "status": "queued"},
         {"id": "resp_17", "output": True},
         {"id": "resp_17", "choices": [{"message": {"role": "assistant", "content": "done"}}]},
         {"id": "resp_17", "output": [], "usage": {"output_tokens": 0}},
     )
-    failed_job = {"object": "response", "id": "resp_17", "status": "failed", "output": []}
-    replies = [*itertools.product((200, 400, 401, 429, 503), outputs), (200, failed_job)]
+    failed_job = {"object": "response", "id": "resp_17", "status": "failed", "output": [], "error": job_error}
+    jobs = (failed_job, {"response": failed_job}, {"result": dict(failed_job, status="cancelled")})
     count = 0
     with application(binary, pool, lambda base: base) as fixture, openai.OpenAI(
         api_key="test-key", max_retries=1, http_client=httpx.Client(trust_env=False, timeout=12),
         base_url=f"http://127.0.0.1:{fixture.args.port}/v1"
     ) as client:
-        for stream, earlier, (status, data) in itertools.product((False, True), (False, True), replies):
+        for stream, status, earlier, data in itertools.product((False, True), (200, 400, 401, 429, 503), (False, True), (*outputs, *jobs)):
             count += 1
             context = stream, status, earlier, data
             fixture.requests.clear()
@@ -455,15 +456,18 @@ def interrupted_turns(binary):
                 require(data in outputs[4:6] and failure.status_code == 424, (context, failure))
                 require(failure.response.headers.get("x-should-retry") == "false" and "resp_17" in str(failure), context)
             else:
+                if data in jobs or "response" in data:
+                    require(result.error and result.error.code == job_error["code"] and result.error.message == job_error["message"], context)
                 if data == outputs[-1]:
                     require(result.status == "completed" and result.output_text == "continued safely", context)
+                elif data in jobs:
+                    job = data.get("response", data.get("result", data))
+                    require(result.id == job["id"] and result.status == job["status"] and not result.output, context)
+                    require(not stream or terminal.type == "response.failed", context)
                 else:
                     require(result.status == "failed" and result.id == "resp_17", context)
                     if data in outputs[:3]:
                         require(result.output[0].output == "receipt-17", context)
-                    elif data == failed_job:
-                        require(not result.output and result.error and result.error.code == "server_error", context)
-                        require(not stream or terminal.type == "response.failed", context)
                     else:
                         require(data == outputs[3] and result.background, context)
             require(len(fixture.requests) == 1 + earlier + (data == outputs[-1]), (context, len(fixture.requests)))

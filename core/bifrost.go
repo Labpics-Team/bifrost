@@ -10126,7 +10126,9 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest, original *schemas.BifrostResponsesRequest) (result *schemas.BifrostResponsesResponse, failure *schemas.BifrostError) {
 	defer func() {
 		err, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError)
-		if result == nil || err == nil || err.Error == nil {
+		// Fill in a missing failure after conversion. A job's own error and
+		// status take precedence over the relay's HTTP error.
+		if result == nil || result.Error != nil || err == nil || err.Error == nil {
 			return
 		}
 		result.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)

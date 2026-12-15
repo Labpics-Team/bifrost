@@ -18,7 +18,7 @@ import (
 )
 
 func TestResponsesFailedTurnAccounting(t *testing.T) {
-	raw := []byte(`{"type":"response.failed","response":{"status":"failed","stop_reason":"content_filter","output":[]}}`)
+	raw := []byte(`{"type":"response.failed","response":{"object":"response","id":"resp_1","status":"failed","stop_reason":"content_filter","output":[]}}`)
 	var event schemas.BifrostResponsesStreamResponse
 	require.NoError(t, json.Unmarshal(raw, &event))
 	_, failure := responsesStreamOutcome(&event, raw)
@@ -33,6 +33,7 @@ func TestResponsesFailedTurnAccounting(t *testing.T) {
 }
 
 func TestHTTPFailurePreservesCommittedWork(t *testing.T) {
+	const job = `"object":"response","id":"resp_1","status":"failed","output":[]`
 	const receipt = `"output":[{"type":"mcp_call","id":"mcp_17","name":"submit","server_label":"local","arguments":"{}","status":"completed","output":"receipt-17"}]`
 	for _, status := range []int{400, 401, 429, 503} {
 		for _, tc := range []struct {
@@ -41,6 +42,11 @@ func TestHTTPFailurePreservesCommittedWork(t *testing.T) {
 		}{
 			{`"request_id":"req"`, false, false},
 			{`"id":"resp_1","output":[],"usage":{"output_tokens":0}`, false, false},
+			{`"id":"resp_1","status":"failed","output":[]`, false, false},
+			{`"object":"response","status":"failed","output":[]`, false, false},
+			{job, true, true},
+			{`"response":{` + job + `}`, true, true},
+			{`"result":{` + job + `}`, true, true},
 			{`"choices":[{"delta":{"role":"assistant"}}]`, false, false},
 			{`"usage":{"completion_tokens":2}`, true, false},
 			{`"usageMetadata":{"candidatesTokenCount":2}`, true, false},

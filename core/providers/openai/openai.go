@@ -2203,9 +2203,7 @@ func HandleOpenAIResponsesRequest(
 			customErrorConverter = ParseOpenAIError
 		}
 		failure := customErrorConverter(resp)
-		if result := interruptedResponsesResult(failure); result != nil {
-			failure.ExtraFields.RawResponse = nil
-			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+		if result := interruptedHTTPResponse(ctx, failure); result != nil {
 			result.ExtraFields.Latency = latency.Milliseconds()
 			result.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
 			recordResponsesServerToolUsage(result, jsonData)
@@ -2454,9 +2452,7 @@ func HandleOpenAIResponsesStreaming(
 			customErrorConverter = ParseOpenAIError
 		}
 		failure := customErrorConverter(resp)
-		if result := interruptedResponsesResult(failure); result != nil {
-			failure.ExtraFields.RawResponse = nil
-			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+		if result := interruptedHTTPResponse(ctx, failure); result != nil {
 			recordResponsesServerToolUsage(result, jsonBody)
 			result.ExtraFields.Latency = latency.Milliseconds()
 			events := providerUtils.ResponsesEvents(result)
@@ -5455,12 +5451,6 @@ func normalizeResponse(data []byte, r *schemas.BifrostResponsesResponse) (*schem
 			if partial := interruptedResponsesResult(failure); partial != nil {
 				return partial, nil
 			}
-		}
-		// A whole HTTP 200 response can be a terminal job with no output.
-		// A diagnostic ID alone (or the first SSE rejection) is not a job.
-		if r.Object == "response" && r.ID != nil && *r.ID != "" && r.Status != nil &&
-			(*r.Status == schemas.ResponsesResponseStatusFailed || *r.Status == schemas.ResponsesResponseStatusCancelled) {
-			return r, nil
 		}
 		return nil, failure
 	}

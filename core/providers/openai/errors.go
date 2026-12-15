@@ -27,6 +27,17 @@ func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	return nil
 }
 
+// Partial output must not be replayed. A terminal job without output
+// already stops this request; let affinity select a new key next turn.
+func interruptedHTTPResponse(ctx *schemas.BifrostContext, failure *schemas.BifrostError) *schemas.BifrostResponsesResponse {
+	result := interruptedResponsesResult(failure)
+	if result.HasCommittedOutput() {
+		failure.ExtraFields.RawResponse = nil
+		ctx.SetValue(providerUtils.PartialGenerationError, failure)
+	}
+	return result
+}
+
 // A failed HTTP request can still return a completed call or a running
 // background job. Deliver it through the same terminal path as an in-band
 // failure, including post-hooks. Never turn a malformed receipt into success.
@@ -40,11 +51,16 @@ func interruptedResponsesResult(failure *schemas.BifrostError) *schemas.BifrostR
 		return nil
 	}
 	r := &schemas.BifrostResponsesResponse{}
-	if json.Unmarshal(raw, r) != nil || !r.HasCommittedOutput() {
+	if json.Unmarshal(raw, r) != nil {
 		return nil
 	}
+	if !providerUtils.IsTerminalResponsesJob(body) {
+		if !r.HasCommittedOutput() {
+			return nil
+		}
+		r.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+	}
 	r.ExtraFields = schemas.BifrostResponseExtraFields{}
-	r.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
 	if r.Error == nil {
 		r.Error = &schemas.ResponsesResponseError{}
 	}
@@ -54,6 +70,9 @@ func interruptedResponsesResult(failure *schemas.BifrostError) *schemas.BifrostR
 		}
 		if r.Error.Code == "" && failure.Error.Code != nil {
 			r.Error.Code = *failure.Error.Code
+		}
+		if r.Error.Type == "" && failure.Error.Type != nil {
+			r.Error.Type = *failure.Error.Type
 		}
 	}
 	return r

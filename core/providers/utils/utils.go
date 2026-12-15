@@ -3216,6 +3216,15 @@ func HasChatResult(data []byte) bool {
 	return GetJSONField(data, "usage.completion_tokens").Int() > 0
 }
 
+// IsTerminalResponsesJob distinguishes a whole failed job from a diagnostic
+// ID. A pre-output SSE refusal is an event, not a whole HTTP result.
+func IsTerminalResponsesJob(result map[string]any) bool {
+	id, _ := result["id"].(string)
+	status, _ := result["status"].(string)
+	return result["object"] == "response" && id != "" &&
+		(status == schemas.ResponsesResponseStatusFailed || status == schemas.ResponsesResponseStatusCancelled)
+}
+
 // InterruptedGeneration finds returned work even when the HTTP status
 // reports rejection. The provider parser still has the decoded body here.
 // Do not treat a request ID, an empty array or zero usage as output.
@@ -3232,6 +3241,9 @@ func InterruptedGeneration(failure *schemas.BifrostError) map[string]any {
 	for _, result := range []map[string]any{nested, envelope, body} {
 		if result == nil {
 			continue
+		}
+		if IsTerminalResponsesJob(result) {
+			return result
 		}
 		for _, name := range []string{"output", "output_text", "item", "delta", "content", "tool_calls"} {
 			switch value := result[name].(type) {
