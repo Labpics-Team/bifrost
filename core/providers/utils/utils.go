@@ -2473,6 +2473,16 @@ func (b *NonSSEStreamBody) Err() error {
 // and info carries a bounded sample of it. Discarding that sample outright is
 // what previously left this failure with no raw response to inspect.
 func DrainNonSSEStreamReader(resp *fasthttp.Response, reader io.Reader) (io.Reader, *NonSSEStreamBody) {
+	return drainStreamReader(resp, reader, false)
+}
+
+// GenerationStreamReader lets the native SSE data reader handle JSON
+// envelopes too. Some backends return a complete generation on stream=true.
+func GenerationStreamReader(resp *fasthttp.Response, reader io.Reader) (io.Reader, *NonSSEStreamBody) {
+	return drainStreamReader(resp, reader, true)
+}
+
+func drainStreamReader(resp *fasthttp.Response, reader io.Reader, acceptsJSON bool) (io.Reader, *NonSSEStreamBody) {
 	ct := strings.ToLower(string(resp.Header.ContentType()))
 	// The provider declared SSE: hand the stream over untouched, exactly as
 	// before. Probing here would swallow a stream truncated before its first
@@ -2489,6 +2499,12 @@ func DrainNonSSEStreamReader(resp *fasthttp.Response, reader io.Reader) (io.Read
 
 	br := bufio.NewReaderSize(reader, sseInitialBufSize)
 	looksSSE, readErr := hasSSEPrefix(br)
+	if acceptsJSON && readErr == nil && !looksSSE {
+		window, _ := br.Peek(min(br.Buffered(), sseProbeWindow))
+		if first := bytes.TrimSpace(window); len(first) > 0 && first[0] == '{' {
+			return br, nil
+		}
+	}
 	if looksSSE {
 		return br, nil
 	}
@@ -3270,6 +3286,138 @@ func UnreadableGenerationResult(id string) *schemas.BifrostError {
 // reports an error. Conversion can fail, but the work still happened.
 const PartialGenerationError schemas.BifrostContextKey = "bifrost-partial-generation-error"
 
+// ResponsesEvents turns a complete Responses result into a stream for
+// both local answers and backends that ignored the streaming flag.
+func ResponsesEvents(r *schemas.BifrostResponsesResponse) []schemas.BifrostResponsesStreamResponse {
+	result := *r
+	result.ExtraFields = schemas.BifrostResponseExtraFields{}
+	created := result
+	created.Status, created.Output = new(schemas.ResponsesResponseStatusInProgress), []schemas.ResponsesMessage{}
+	created.Error, created.Usage, created.IncompleteDetails, created.CompletedAt = nil, nil, nil, nil
+	events := []schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeCreated, Response: &created}}
+	for i, item := range result.Output {
+		group := ResponsesItemEvents(item)
+		for j := range group {
+			group[j].OutputIndex = &i
+		}
+		events = append(events, group...)
+	}
+	last := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &result}
+	if r.Error != nil || r.Status != nil && (*r.Status == schemas.ResponsesResponseStatusFailed || *r.Status == schemas.ResponsesResponseStatusCancelled) {
+		last.Type = schemas.ResponsesStreamResponseTypeFailed
+	} else if r.Status != nil && (*r.Status == schemas.ResponsesResponseStatusQueued || *r.Status == schemas.ResponsesResponseStatusInProgress) {
+		// A whole-object hook cannot follow a background job. Return its
+		// actual status and ID, without claiming the provider stopped it.
+		last.Type = schemas.ResponsesStreamResponseTypeError
+		last.Code = new("response_pending")
+		last.Message = new("The response is still pending. Check its status before submitting more work.")
+	} else if r.IncompleteDetails != nil || r.Status != nil && *r.Status != schemas.ResponsesResponseStatusCompleted {
+		last.Type = schemas.ResponsesStreamResponseTypeIncomplete
+	}
+	// Each event represents part of the original response.
+	last.ExtraFields = r.ExtraFields
+	last.ExtraFields.RawResponse = nil
+	events = append(events, last)
+	for i := range events {
+		events[i].SequenceNumber = i
+	}
+	return events
+}
+
+// ResponsesItemEvents emits the same item lifecycle for a summary or a complete answer.
+func ResponsesItemEvents(item schemas.ResponsesMessage) []schemas.BifrostResponsesStreamResponse {
+	done := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, Item: &item}
+	added := item
+	if item.Status != nil {
+		added.Status = new("in_progress")
+	}
+	start := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, Item: &added}
+	if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil && item.Arguments != nil {
+		call := *item.ResponsesToolMessage
+		call.Arguments = new("")
+		added.ResponsesToolMessage = &call
+		return []schemas.BifrostResponsesStreamResponse{
+			start,
+			{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, ItemID: item.ID, Delta: item.Arguments},
+			{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone, ItemID: item.ID, Arguments: item.Arguments},
+			done,
+		}
+	}
+	if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeMessage || item.Content == nil {
+		return []schemas.BifrostResponsesStreamResponse{start, done}
+	}
+	parts := item.Content.ContentBlocks
+	if text := item.Content.ContentStr; text != nil {
+		parts = []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: text}}
+	}
+	added.Status = new("in_progress")
+	added.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}
+	events := []schemas.BifrostResponsesStreamResponse{start}
+	for i, part := range parts {
+		empty := part
+		isText := part.Type == schemas.ResponsesOutputMessageContentTypeText && part.Text != nil
+		if isText {
+			empty.Text = new("")
+		}
+		events = append(events, schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, ItemID: item.ID, ContentIndex: &i, Part: &empty})
+		if isText {
+			events = append(events,
+				schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, ItemID: item.ID, ContentIndex: &i, Delta: part.Text},
+				schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, ItemID: item.ID, ContentIndex: &i, Text: part.Text})
+		}
+		events = append(events, schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartDone, ItemID: item.ID, ContentIndex: &i, Part: &part})
+	}
+	return append(events, done)
+}
+
+// SendResponsesEvents passes each part through the same stream hooks as a
+// provider event. Only the terminal event contributes the usage and latency.
+func SendResponsesEvents(ctx *schemas.BifrostContext, post schemas.PostHookRunner, out chan *schemas.BifrostStreamChunk, finalize func(context.Context), events []schemas.BifrostResponsesStreamResponse, convert func(*schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse) {
+	for i := range events {
+		event := &events[i]
+		if convert != nil {
+			if mapped := convert(event); mapped != nil {
+				event = mapped
+			}
+		}
+		event.ExtraFields.ChunkIndex = i
+		if i == len(events)-1 {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		}
+		ProcessAndSendResponse(ctx, post, GetBifrostResponseForStreamResponse(nil, nil, event, nil, nil, nil), out, finalize)
+	}
+}
+
+// ChatChoiceToDelta also accepts providers returning a whole message
+// when the client asked for a stream.
+func ChatChoiceToDelta(c *schemas.BifrostResponseChoice) bool {
+	if (c.ChatStreamResponseChoice == nil || c.Delta == nil) && c.ChatNonStreamResponseChoice != nil && c.Message != nil {
+		// A full message can carry text blocks. Chat deltas carry a string.
+		if content := c.Message.Content; content != nil && len(content.ContentBlocks) != 0 {
+			var text strings.Builder
+			for _, block := range content.ContentBlocks {
+				if block.Type != schemas.ChatContentBlockTypeText || block.Text == nil {
+					return false
+				}
+				text.WriteString(*block.Text)
+			}
+			c.Message.Content = &schemas.ChatMessageContent{ContentStr: schemas.Ptr(text.String())}
+		}
+		var delta schemas.ChatStreamResponseChoiceDelta
+		raw, err := sonic.Marshal(c.Message)
+		if err != nil || sonic.Unmarshal(raw, &delta) != nil {
+			return false
+		}
+		// Parallel calls in a full message are ordered by position.
+		for i := range delta.ToolCalls {
+			delta.ToolCalls[i].Index = uint16(i)
+		}
+		c.ChatStreamResponseChoice = &schemas.ChatStreamResponseChoice{Delta: &delta}
+	}
+	c.ChatNonStreamResponseChoice = nil
+	return true
+}
+
 // SendInterruptedResult delivers a mixed error frame's content through
 // the usual hooks, followed by the caller's terminal error.
 func SendInterruptedResult(ctx *schemas.BifrostContext, post schemas.PostHookRunner, out chan *schemas.BifrostStreamChunk, finalize func(context.Context), result *schemas.BifrostChatResponse, state *schemas.ChatToResponsesStreamState) bool {
@@ -3279,26 +3427,9 @@ func SendInterruptedResult(ctx *schemas.BifrostContext, post schemas.PostHookRun
 	for i := range result.Choices {
 		c := &result.Choices[i]
 		c.FinishReason = nil
-		if c.ChatStreamResponseChoice == nil && c.ChatNonStreamResponseChoice != nil && c.Message != nil {
-			// A full message can carry text blocks. Chat deltas carry a string.
-			if content := c.Message.Content; content != nil && len(content.ContentBlocks) != 0 {
-				var text strings.Builder
-				for _, block := range content.ContentBlocks {
-					if block.Type != schemas.ChatContentBlockTypeText || block.Text == nil {
-						return false
-					}
-					text.WriteString(*block.Text)
-				}
-				c.Message.Content = &schemas.ChatMessageContent{ContentStr: schemas.Ptr(text.String())}
-			}
-			var delta schemas.ChatStreamResponseChoiceDelta
-			raw, err := sonic.Marshal(c.Message)
-			if err != nil || sonic.Unmarshal(raw, &delta) != nil {
-				return false
-			}
-			c.ChatStreamResponseChoice = &schemas.ChatStreamResponseChoice{Delta: &delta}
+		if !ChatChoiceToDelta(c) {
+			return false
 		}
-		c.ChatNonStreamResponseChoice = nil
 	}
 	result.Object = "chat.completion.chunk"
 	if state == nil {

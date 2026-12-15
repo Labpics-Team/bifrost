@@ -1511,9 +1511,8 @@ func HandleOpenAIChatCompletionStreaming(
 		stopCancellation := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), logger)
 		defer stopCancellation()
 
-		// Skip scanner for non-SSE responses — avoids bufio.Scanner buffer bloat
-		// on non-line-delimited data (e.g. provider returned JSON instead of SSE).
-		reader, nonSSE := providerUtils.DrainNonSSEStreamReader(resp, reader)
+		// Keep SSE and complete JSON generations, drain unrelated payloads.
+		reader, nonSSE := providerUtils.GenerationStreamReader(resp, reader)
 		if nonSSE != nil {
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 			providerUtils.ProcessAndSendNonSSEStreamError(ctx, postHookRunner, nonSSE, responseChan, logger, postHookSpanFinalizer)
@@ -1705,10 +1704,16 @@ func HandleOpenAIChatCompletionStreaming(
 			// `delta` in every stream chunk, and BifrostResponseChoice decodes
 			// both embedded shapes. chat.completion.chunk choices carry only
 			// delta, so drop the non-stream shape whenever a delta is present
-			// (#7294). A message-only frame (no delta) is left untouched.
+			// (#7294). Convert a message-only reply to an actual chunk.
+			if response.Object == "chat.completion" {
+				response.Object = "chat.completion.chunk"
+			}
 			for i := range response.Choices {
-				if response.Choices[i].ChatStreamResponseChoice != nil {
-					response.Choices[i].ChatNonStreamResponseChoice = nil
+				if !providerUtils.ChatChoiceToDelta(&response.Choices[i]) {
+					failure := providerUtils.UnreadableGenerationResult(response.ID)
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+					return
 				}
 			}
 
@@ -2253,10 +2258,7 @@ func HandleOpenAIResponsesRequest(
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
-	// Some relays return HTTP 200 with only an error or an empty envelope.
-	// A job ID, usage, status or output can already represent accepted work.
-	if response.ID == nil && response.Status == nil && response.Usage == nil && response.Output == nil {
-		bifrostErr = missingResponsesResult(body)
+	if response, bifrostErr = normalizeResponse(body, response); bifrostErr != nil {
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
@@ -2456,11 +2458,10 @@ func HandleOpenAIResponsesStreaming(
 			failure.ExtraFields.RawResponse = nil
 			ctx.SetValue(providerUtils.PartialGenerationError, failure)
 			recordResponsesServerToolUsage(result, jsonBody)
-			event := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: result}
-			event.ExtraFields.Latency = latency.Milliseconds()
-			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-			out := make(chan *schemas.BifrostStreamChunk, 1)
-			providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, event, nil, nil, nil), out, postHookSpanFinalizer)
+			result.ExtraFields.Latency = latency.Milliseconds()
+			events := providerUtils.ResponsesEvents(result)
+			out := make(chan *schemas.BifrostStreamChunk, len(events))
+			providerUtils.SendResponsesEvents(ctx, postHookRunner, out, postHookSpanFinalizer, events, postResponseConverter)
 			close(out)
 			return out, nil
 		}
@@ -2507,9 +2508,8 @@ func HandleOpenAIResponsesStreaming(
 		stopCancellation := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), logger)
 		defer stopCancellation()
 
-		// Skip scanner for non-SSE responses — avoids bufio.Scanner buffer bloat
-		// on non-line-delimited data (e.g. provider returned JSON instead of SSE).
-		reader, nonSSE := providerUtils.DrainNonSSEStreamReader(resp, reader)
+		// Keep SSE and complete JSON generations, drain unrelated payloads.
+		reader, nonSSE := providerUtils.GenerationStreamReader(resp, reader)
 		if nonSSE != nil {
 			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 			providerUtils.ProcessAndSendNonSSEStreamError(ctx, postHookRunner, nonSSE, responseChan, logger, postHookSpanFinalizer)
@@ -2518,6 +2518,7 @@ func HandleOpenAIResponsesStreaming(
 
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
+		first := true
 		lastChunkTime := startTime
 
 		for {
@@ -2541,6 +2542,27 @@ func HandleOpenAIResponsesStreaming(
 				}
 				break
 			}
+			// A backend can ignore stream=true and finish the entire
+			// request. Keep its one result and the regular egress hooks.
+			if first && customResponseHandler == nil && !providerUtils.GetJSONField(data, "type").Exists() {
+				result, failure := wholeResponse(data)
+				if failure != nil {
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, failure, jsonBody, data, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
+					return
+				}
+				if result != nil {
+					recordResponsesServerToolUsage(result, jsonBody)
+					result.Usage.PreserveTokenCountZeros(data, "usage.input_tokens", "usage.output_tokens")
+					result.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+					if sendBackRawRequest {
+						providerUtils.ParseAndSetRawRequest(&result.ExtraFields, jsonBody)
+					}
+					providerUtils.SendResponsesEvents(ctx, postHookRunner, responseChan, postHookSpanFinalizer, providerUtils.ResponsesEvents(result), postResponseConverter)
+					return
+				}
+			}
+			first = false
 			jsonData := string(data)
 
 			// Parse into bifrost response
@@ -5401,6 +5423,56 @@ func (provider *OpenAIProvider) Compaction(ctx *schemas.BifrostContext, key sche
 		nil,
 		provider.logger,
 	)
+}
+
+// A type-less heartbeat is not a response. Require evidence of the result
+// before interpreting an entire JSON object as a terminal turn.
+func wholeResponse(data []byte) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if !providerUtils.GetJSONField(data, "output").Exists() && !providerUtils.GetJSONField(data, "status").Exists() &&
+		!providerUtils.GetJSONField(data, "error").Exists() && !providerUtils.GetJSONField(data, "choices").Exists() {
+		return nil, unreadableResponsesResult(data)
+	}
+	r := &schemas.BifrostResponsesResponse{}
+	if sonic.Unmarshal(data, r) != nil {
+		return nil, missingResponsesResult(data)
+	}
+	r.ExtraFields = schemas.BifrostResponseExtraFields{}
+	return normalizeResponse(data, r)
+}
+
+// Whole replies have the same meaning on both transports. Some relays
+// include the completed work inside "response" alongside a top-level error.
+func normalizeResponse(data []byte, r *schemas.BifrostResponsesResponse) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if r.Error != nil {
+		if r.HasCommittedOutput() {
+			r.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+			return r, nil
+		}
+		failure := ResponsesFailure(r)
+		var body map[string]any
+		if sonic.Unmarshal(data, &body) == nil {
+			failure.ExtraFields.RawResponse = body
+			if partial := interruptedResponsesResult(failure); partial != nil {
+				return partial, nil
+			}
+		}
+		return nil, failure
+	}
+	if r.Output == nil && r.Status == nil && !r.HasCommittedOutput() {
+		if providerUtils.HasChatResult(data) {
+			var chat schemas.BifrostChatResponse
+			if sonic.Unmarshal(data, &chat) == nil {
+				if answer := chat.ToBifrostResponsesResponse(); len(answer.Output) > 0 && answer.Status != nil {
+					return answer, nil
+				}
+			}
+			return nil, missingResponsesResult(data)
+		}
+		if r.ID == nil && r.Usage == nil {
+			return nil, missingResponsesResult(data)
+		}
+	}
+	return r, nil
 }
 
 // A relay can return an error as JSON under HTTP 200. Only a bare error

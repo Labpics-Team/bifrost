@@ -399,39 +399,10 @@ func newBifrostMessageChan(ctx *schemas.BifrostContext, message *schemas.Bifrost
 	// SDKs consume the opening event, the finished items and the terminal
 	// independently. The entire replay shares the same response identity.
 	if r := message.ResponsesResponse; r != nil && message.ResponsesStreamResponse == nil {
-		result := *r
-		result.ExtraFields = schemas.BifrostResponseExtraFields{}
-		created := result
-		created.Status, created.Output = new(schemas.ResponsesResponseStatusInProgress), []schemas.ResponsesMessage{}
-		created.Error, created.Usage, created.IncompleteDetails, created.CompletedAt = nil, nil, nil, nil
-		events := []schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeCreated, Response: &created}}
-		for i, item := range result.Output {
-			group := responsesItemEvents(item)
-			for j := range group {
-				group[j].OutputIndex = &i
-			}
-			events = append(events, group...)
-		}
-		last := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &result}
-		if r.Error != nil || r.Status != nil && (*r.Status == schemas.ResponsesResponseStatusFailed || *r.Status == schemas.ResponsesResponseStatusCancelled) {
-			last.Type = schemas.ResponsesStreamResponseTypeFailed
-		} else if r.Status != nil && (*r.Status == schemas.ResponsesResponseStatusQueued || *r.Status == schemas.ResponsesResponseStatusInProgress) {
-			// A whole-object hook cannot follow a background job. Return its
-			// actual status and ID, without claiming the provider stopped it.
-			last.Type = schemas.ResponsesStreamResponseTypeError
-			last.Code = new("response_pending")
-			last.Message = new("The response is still pending. Check its status before submitting more work.")
-		} else if r.IncompleteDetails != nil || r.Status != nil && *r.Status != schemas.ResponsesResponseStatusCompleted {
-			last.Type = schemas.ResponsesStreamResponseTypeIncomplete
-		}
-		// A local answer never ran the provider worker that establishes
-		// raw-body visibility. No wire body belongs to this turn.
-		last.ExtraFields = r.ExtraFields
-		last.ExtraFields.RawRequest, last.ExtraFields.RawResponse = nil, nil
-		events = append(events, last)
+		events := providerUtils.ResponsesEvents(r)
+		events[len(events)-1].ExtraFields.RawRequest = nil
 		ch := make(chan *schemas.BifrostStreamChunk, len(events))
 		for i := range events {
-			events[i].SequenceNumber = i
 			ch <- providerUtils.BuildClientStreamChunk(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &events[i]}, nil)
 		}
 		close(ch)

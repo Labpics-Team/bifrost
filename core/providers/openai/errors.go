@@ -19,8 +19,8 @@ type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
 // apparently empty stream, eligible for another POST on a different route.
 func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	result := gjson.ParseBytes(data)
-	for _, payload := range []gjson.Result{result.Get("response"), result} {
-		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
+	for _, payload := range []gjson.Result{result.Get("response"), result.Get("result"), result} {
+		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("output_text").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
 			return providerUtils.UnreadableGenerationResult(id.Str)
 		}
 	}

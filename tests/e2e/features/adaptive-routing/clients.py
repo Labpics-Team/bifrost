@@ -126,12 +126,16 @@ def result(case, response):
         return "".join(e.text or "" for e in frames), last.candidates[0].finish_reason.value, last.usage_metadata.cached_content_token_count
     choices = [c for e in frames for c in e.choices]
     text = "".join(c.delta.content or "" for c in choices) if stream else last.choices[0].message.content
-    return text, choices[-1].finish_reason, last.usage.prompt_tokens_details.cached_tokens
+    # An empty usage frame can follow the final content + finish reason.
+    stops = [i for i, choice in enumerate(choices) if choice.finish_reason]
+    if len(stops) != 1 or stream and any(c.delta.content or c.delta.tool_calls for c in choices[stops[0]+1:]):
+        return text, None, 0
+    return text, choices[stops[0]].finish_reason, last.usage.prompt_tokens_details.cached_tokens
 
 
-def useful(value):
+def useful(value, expected="continued safely"):
     text, finish, cached = value
-    return text == "continued safely" and finish in ("response.completed", "completed", "end_turn", "STOP", "stop") and cached == 1024
+    return text == expected and finish in ("response.completed", "completed", "end_turn", "STOP", "stop") and cached == 1024
 
 
 def projections(binary):
@@ -219,10 +223,9 @@ def faults(binary):
     total = hops = 0
 
     def upstream(base):
-        class Provider(handler(base, calls, lambda: mode if isinstance(mode, int) else 200)):
+        class Provider(handler(base, calls, lambda: mode if isinstance(mode, int) else 503 if mode == "committed" else 200)):
             def send_json(self, body, status=200, headers=None):
                 if self.command == "POST" and mode == "committed":
-                    status = 503
                     body = {"error": {"message": "interrupted", "code": 503, "status": "UNAVAILABLE"}}
                     if provider == "gemini":
                         body["candidates"] = [{"content": {"role": "model", "parts": [{"text": "receipt-17"}]}}]
@@ -299,6 +302,104 @@ def faults(binary):
     print("SDK failure matrix", total, "provider calls", hops, flush=True)
 
 
+def buffered_replies(binary):
+    # A provider may complete the turn in a single JSON body, including a
+    # large, pretty-printed one. Keep client retries enabled to catch replays.
+    calls = []
+
+    def upstream(base):
+        class Provider(handler(base, calls, buffered=True)):
+            def send_json(self, body, status=200, headers=None):
+                if self.command != "POST" or not large:
+                    return super().send_json(body, status, headers)
+                data = json.dumps(body, indent=2).replace("continued safely", expected).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+        return Provider
+
+    count = 0
+    with gateway(binary, configure, upstream) as port, clients(port, 1) as (dispatch, requests):
+        for (route, provider), large in itertools.product(NATIVE, (False, True)):
+            count += 1
+            calls.clear()
+            requests.clear()
+            expected = "continued safely" + ("x" * 16000 if large else "")
+            case = (route, provider, True, 1, True, "decision-17")
+            text, stop, cached = result(case, dispatch(case))
+            problem = verify_wire(case, calls)
+            require(len(requests) == 1 and not problem and useful((text, stop, cached), expected),
+                    (case, len(requests), problem, len(text), stop, cached))
+    print("JSON replies to streaming requests", count, flush=True)
+
+
+def buffered_calls(binary):
+    # Keep both calls independent, including their arguments, even if an
+    # adapter has to translate whole JSON to events for a different client.
+    calls = []
+    tools = [(f"call_{i}", f"name_{i}", {"key": i}) for i in (3, 4)]
+    expected = [(n, a) for _, n, a in tools]
+
+    def upstream(base):
+        class Provider(handler(base, calls, buffered=True)):
+            def send_json(self, body, status=200, headers=None):
+                if self.command != "POST":
+                    return super().send_json(body, status, headers)
+                if self.path.endswith("/messages"):
+                    body.update(content=[dict(type="tool_use", id=c, name=n, input=a) for c, n, a in tools], stop_reason="tool_use")
+                elif self.path.endswith("/responses"):
+                    body.update(output=[dict(type="function_call", id="fc_"+c, call_id=c, name=n, arguments=json.dumps(a),
+                                             status="completed") for c, n, a in tools])
+                elif "/gemini/models/" in self.path:
+                    body["candidates"][0]["content"]["parts"] = [{"functionCall": dict(id=c, name=n, args=a)} for c, n, a in tools]
+                else:
+                    actions = [dict(id=c, type="function", function=dict(name=n, arguments=json.dumps(a))) for c, n, a in tools]
+                    body["choices"] = [dict(index=0, finish_reason="tool_calls", message=dict(role="assistant", tool_calls=actions))]
+                if failed:
+                    body.update(error={"message": "interrupted", "code": 503 if provider == "gemini" else "server_error", "type": "api_error"})
+                return super().send_json(body, status, headers)
+        return Provider
+
+    count = 0
+    with gateway(binary, configure, upstream) as port, clients(port, 1) as (dispatch, requests):
+        for (route, _), (_, provider), failed in itertools.product(NATIVE, NATIVE, (False, True)):
+            count += 1
+            calls.clear()
+            requests.clear()
+            frames = []
+            error = False
+            case = (route, provider, True, 0, False, "decision-17")
+            try:
+                frames.extend(dispatch(case))
+            except (openai.APIError, anthropic.APIError, genai.errors.APIError):
+                error = True
+            context = route, provider, failed, len(requests), len(calls)
+            require(len(requests) == 1 and not verify_wire(case, calls), context)
+            if route.endswith("/completions"):
+                choices = [c for e in frames for c in e.choices]
+                items = [t for c in choices for t in c.delta.tool_calls or []]
+                require([t.index for t in items] == [0, 1], context)
+                received = [(t.function.name, json.loads(t.function.arguments)) for t in items]
+                finished = any(c.finish_reason == "tool_calls" for c in choices)
+            elif route.endswith("/responses"):
+                received = [(e.item.name, json.loads(e.item.arguments)) for e in frames if e.type == "response.output_item.done"]
+                finished = clean_stop("openai", frames)
+                if not failed:
+                    require([(t.name, json.loads(t.arguments)) for t in frames[-1].response.output] == expected, context)
+            elif route.endswith("/messages"):
+                items = {e.index: e.content_block for e in frames if e.type == "content_block_start"}
+                received = [(t.name, json.loads("".join(e.delta.partial_json for e in frames
+                             if e.type == "content_block_delta" and e.index == index))) for index, t in items.items()]
+                finished = any(e.type == "message_delta" and e.delta.stop_reason == "tool_use" for e in frames)
+            else:
+                received = [(p.function_call.name, p.function_call.args) for e in frames for c in e.candidates or []
+                            if c.content for p in c.content.parts or [] if p.function_call]
+                finished = clean_stop("gemini", frames)
+            require(received == expected and finished != failed and (failed or not error), (context, received, finished, error))
+    print("Parallel tool calls across SDKs", count, flush=True)
+
+
 def interrupted_turns(binary):
     # Client retries deliberately remain enabled. A single completed
     # action must stay single across both layers.
@@ -323,7 +424,7 @@ def interrupted_turns(binary):
         api_key="test-key", max_retries=1, http_client=httpx.Client(trust_env=False, timeout=12),
         base_url=f"http://127.0.0.1:{fixture.args.port}/v1"
     ) as client:
-        for stream, status, earlier, data in itertools.product((False, True), (400, 401, 429, 503), (False, True), outputs):
+        for stream, status, earlier, data in itertools.product((False, True), (200, 400, 401, 429, 503), (False, True), outputs):
             count += 1
             context = stream, status, earlier, data
             fixture.requests.clear()
@@ -332,9 +433,13 @@ def interrupted_turns(binary):
                 fixture.outcomes.append("reject")
             fixture.outcomes.append((status, data))
             try:
-                result = client.responses.create(**history("roll", "decision", stream, ""))
+                request = history("roll", "decision", stream, "")
                 if stream:
-                    result = list(result)[-1].response
+                    request.pop("stream")
+                    with client.responses.stream(**request) as events:
+                        result = list(events)[-1].response
+                else:
+                    result = client.responses.create(**request)
             except openai.APIStatusError as failure:
                 require(data in outputs[4:6] and failure.status_code == 424, (context, failure))
                 require(failure.response.headers.get("x-should-retry") == "false" and "resp_17" in str(failure), context)
@@ -670,6 +775,8 @@ if __name__ == "__main__":
         projections(opt.binary)
         handovers(opt.binary)
         faults(opt.binary)
+        buffered_replies(opt.binary)
+        buffered_calls(opt.binary)
         interrupted_turns(opt.binary)
         websocket_turns(opt.binary)
         websocket_routes(opt.binary)

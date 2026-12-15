@@ -172,7 +172,7 @@ def handler_for(fixture):
             error = {"code": "invalid_encrypted_content", "message": "History belongs to another project"}
             if isinstance(outcome, tuple):
                 status, evidence = outcome
-                return self.send_json({"error": error if status == 400 else {"message": "Controlled refusal"}, **evidence}, status)
+                return self.send_json({"error": error if status == 400 else {"code": "server_error", "message": "Controlled refusal"}, **evidence}, status)
             if outcome in (401, 429, 503):
                 return self.send_json({"error": {"message": "Controlled refusal"}}, outcome)
             if outcome == "reject":

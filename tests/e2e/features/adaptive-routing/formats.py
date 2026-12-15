@@ -70,11 +70,13 @@ def turn(route, provider, stream, depth, cache, token):
     return route, data
 
 
-def handler(base, calls, status=lambda: 200):
+def handler(base, calls, status=lambda: 200, *, buffered=False):
     class Provider(base):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, body))
+            if buffered:
+                body = {**body, "stream": False}
             code = status()
             if code != 200:
                 reason = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 429: "RESOURCE_EXHAUSTED", 503: "UNAVAILABLE"}
@@ -100,7 +102,7 @@ def handler(base, calls, status=lambda: 200):
                 reply = {"modelVersion": "test-model", "responseId": "rep_1",
                          "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "continued safely"}]}, "finishReason": "STOP"}],
                          "usageMetadata": {"promptTokenCount": 1200, "cachedContentTokenCount": 1024, "candidatesTokenCount": 2, "totalTokenCount": 1202}}
-                if ":streamGenerateContent" not in self.path:
+                if buffered or ":streamGenerateContent" not in self.path:
                     return self.send_json(reply)
                 events = [reply]
             else:

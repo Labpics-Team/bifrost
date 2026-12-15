@@ -177,6 +177,7 @@
       "TestAdmittedMCPMixedStream",
       "TestAdmittedMCPStreamPreservesCustomCall",
       "TestAdmittedMCPInterruptedStream",
+      "TestInjectedResponsesStreamWholeAnswer",
       "TestAdmittedMCPStreamShellOwnership",
       "TestReasoningRecoveryKeepsFallbackHistory",
       "TestReasoningRecoveryDoesNotChangeNextCredentialsHistory",
