@@ -149,7 +149,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -167,18 +167,11 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	// Pre-pin the upstream to the session so the native path reuses it (matching
-	// provider + key) instead of dialing through the pool.
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
 	ctx := schemas.NewBifrostContext(nil, time.Time{})
@@ -257,7 +250,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -275,16 +268,11 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
 	ctx := schemas.NewBifrostContext(nil, time.Time{})
@@ -361,7 +349,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -382,16 +370,11 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
 	ctx := schemas.NewBifrostContext(nil, time.Time{})

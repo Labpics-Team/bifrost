@@ -302,14 +302,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 
 	var proxyConfig *schemas.ProxyConfig
+	var disableStore bool
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(req.Provider); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
-		if req.Params != nil && providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore {
-			req.Params.Store = schemas.Ptr(false)
-		}
-	}
-	if req.Params != nil && req.Params.Store == nil {
-		req.Params.Store = schemas.Ptr(true)
+		disableStore = providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore
 	}
 
 	// Admission supplies the eligible pool, including changes between turns.
@@ -363,8 +359,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: alias})
 		model = alias.ModelID
 	}
-	var store *bool
-	if req.Params != nil {
+	// A provider's storage policy applies only to its own frame.
+	// An eligible fallback shares Params and must see the caller's choice.
+	store := schemas.Ptr(!disableStore)
+	if !disableStore && req.Params != nil && req.Params.Store != nil {
 		store = req.Params.Store
 	}
 	rawEvent, err = rewriteUpstreamEvent(rawEvent, model, store)
@@ -594,7 +592,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			// When isTerminal && streamResp != nil, PostHookRunner already ran above (line 366),
 			// so calling finalizeTerminalPostHooks again would double-fire the end-of-stream signal.
 			if streamResp == nil || !isTerminal {
-				finalizeTerminalPostHooks(newBifrostError(499, "client_connection_error", "client websocket connection interrupted"))
+				finalizeTerminalPostHooks(newBifrostError(499, schemas.RequestCancelled, "client websocket connection interrupted"))
 			}
 			return true
 		}
@@ -608,7 +606,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 				var local string
 				if reply := streamResp.Response; reply != nil && reply.ID != nil {
 					session.SetLastResponseID(*reply.ID)
-					if reply.Store != nil && !*reply.Store || store != nil && !*store {
+					if reply.Store != nil && !*reply.Store || !*store {
 						local = *reply.ID
 					}
 				}
