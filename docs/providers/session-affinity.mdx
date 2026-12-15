@@ -64,6 +64,8 @@ A stored response ID, conversation, file or opaque checkpoint needs its original
 
 When the client keeps a complete conversation with inline signatures, an explicitly configured fallback can also serve it. Each adapter receives the original input. Its own [compatibility settings](/features/compat-plugin) and model capabilities determine what reaches the provider. On later turns, keep the original items and tool results in the client. A gateway cannot reconstruct items the client discarded or force a provider to recognize another project's signature.
 
+Even without a session ID or with affinity off, an explicit signature refusal lets other eligible keys try the original HTTP request. If the pool or the configured retry budget runs out, the existing recovery can retry once without unverifiable reasoning on a key that rejected it. The routing log records that change. An unsupported field can trigger this recovery immediately. Opaque checkpoints are never removed. Bound sessions keep their signatures.
+
 If no key has access, restore access to the project that owns the state. If that is impossible, export the conversation from the client and open a fresh session in the same workspace with the transcript. Include decisions, files, unfinished steps and completed actions. Check the result of any interrupted action before resuming work. A transcript preserves visible work, but cannot recreate private provider state.
 
 If a model switch fails, return to the last working model before compacting. Compaction sends the original history to the provider and can hit the same rejection. Its output can still depend on the original project.

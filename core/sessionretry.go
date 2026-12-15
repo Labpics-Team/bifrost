@@ -32,6 +32,10 @@ func responseInput(req *schemas.BifrostRequest) *schemas.BifrostResponsesRequest
 }
 
 func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
+	return requestReplayScope(ctx, req, schemas.IsSessionAffinityActive(ctx))
+}
+
+func requestReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, includeInline bool) replayScope {
 	if req == nil {
 		return portableInput
 	}
@@ -45,15 +49,14 @@ func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 	// Item references require a provider lookup even when the client
 	// opts out of affinity. Inline checkpoints have their own wire guard.
 	input, _ := encryptedReasoningCarriers(req)
-	active := schemas.IsSessionAffinityActive(ctx)
 	scope := portableInput
 	if input != nil {
 		for i := range *input {
 			m := &(*input)[i]
-			if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeItemReference || active && m.IsOpaqueHistoryItem() {
+			if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeItemReference || includeInline && m.IsOpaqueHistoryItem() {
 				return placedInput
 			}
-			if !active {
+			if !includeInline {
 				continue
 			}
 			switch responsesItemType(m) {
@@ -75,7 +78,7 @@ func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 			}
 		}
 	}
-	if !active {
+	if !includeInline {
 		return portableInput
 	}
 	if r != nil && r.Params != nil {
