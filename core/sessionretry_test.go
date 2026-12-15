@@ -116,7 +116,7 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 				t.Fatalf("model switch lost placement: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 			}
 			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "next", "a")
-			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), &schemas.BifrostRequest{ResponsesRequest: next}); owner.reference.Provider != "" {
+			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), next.Model, &schemas.BifrostRequest{ResponsesRequest: next}); owner.reference.Provider != "" {
 				t.Fatal("response placement leaked across sessions")
 			}
 		})
@@ -455,7 +455,13 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 		ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(payload))
 		ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(payload))
 		ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
-		request := scenarioRequest(schemas.OpenAI, "m", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "another"}}).ToResponsesRequest()
+		// The first key cannot serve the model. Its pre-dispatch failure
+		// leaves the body intact for the configured backup.
+		unavailable := scenarioKey("unavailable", 1)
+		unavailable.Models = schemas.WhiteList{"different"}
+		account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{unavailable, scenarioKey("b", 1)})
+		ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "unavailable")
+		request := scenarioRequest(schemas.OpenAI, "m", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "m", KeyID: "b"}, {Provider: schemas.OpenAI, Model: "another"}}).ToResponsesRequest()
 		request.Input = nil
 		_, err := client.ResponsesRequest(ctx, request)
 		if calls.Load() != 1 || err == nil || err.StatusCode == nil || *err.StatusCode != 503 {
@@ -521,6 +527,18 @@ func TestSessionStoredKeyFallback(t *testing.T) {
 		t.Fatalf("caller pin: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 	}
 
+	hitsA.Store(0)
+	hitsB.Store(0)
+	direct := sessionCtx("direct")
+	defer direct.Cancel()
+	direct.SetValue(schemas.BifrostContextKeyDirectKey, first)
+	router.setRoute(fixedRoute(schemas.Fallback{Provider: schemas.OpenAI, Model: "m"}, allowed))
+	req = scenarioRequest("", "m", nil).ToResponsesRequest()
+	req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prior")}
+	if _, err := client.ResponsesRequest(direct, req); err != nil || hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("direct key: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
+	}
+
 	// The same explicit backup must not re-enter an exhausted unpinned pool.
 	closed.Store(true)
 	hitsA.Store(0)
@@ -561,11 +579,15 @@ func TestSessionModelChange(t *testing.T) {
 		a.Observe(ctx, route, servedBy(route, id, false))
 	}
 	refuse := func(ctx *schemas.BifrostContext) {
-		a.Observe(ctx, routeOf(schemas.OpenAI, "B"), schemas.RouteOutcome{Err: &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Message: "Rejected"}}})
+		a.Observe(ctx, routeOf(schemas.OpenAI, "B"), schemas.RouteOutcome{Err: &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Code: schemas.Ptr("invalid_encrypted_content"), Message: "Rejected"}}})
 	}
 	serve(pick("A", portableInput, pool, ""), "A", "a")
 	pick("B", portableInput, pool, "")
 	pick("B", signedInput, []schemas.Key{{ID: "b"}, {ID: "c"}}, "")
+	invalid := pick("B", placedInput, pool, "a")
+	a.Observe(invalid, routeOf(schemas.OpenAI, "B"), schemas.RouteOutcome{Err: &schemas.BifrostError{
+		StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Param: "max_output_tokens", Message: "Invalid parameter"},
+	}})
 	refuse(pick("B", placedInput, pool, "a"))
 	pick("B", signedInput, pool, "")
 	serve(pick("A", signedInput, pool, "a"), "A", "a")
@@ -584,6 +606,20 @@ func TestSessionStoredModelChoice(t *testing.T) {
 	kv := newMockKVStore()
 	client := &Bifrost{kvStore: kv, sessionAffinity: testAffinity(kv)}
 	owner := schemas.Route{Provider: schemas.OpenRouter, Model: "org/A", KeyID: "a"}
+	// A persisted branch from before model switches used the requested
+	// model in its address. New replies must supersede it without a scan.
+	ctx := sessionCtx("branch")
+	defer ctx.Cancel()
+	legacy := SessionStateKey(ctx, "response", "A", "resp1")
+	if err := kv.SetWithTTL(legacy, `{"Provider":"openai","Model":"A","KeyID":"old"}`, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	req := newEncryptedReasoningRequest("saved")
+	req.ResponsesRequest.Model = "A"
+	req.ResponsesRequest.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp1")}
+	if got := client.storedResponseOwner(ctx, "A", req); got.reference.KeyID != "old" {
+		t.Fatalf("lost response from earlier version: %+v", got.reference)
+	}
 	client.rememberStoredResponse(sessionCtx("branch"), "A", owner, &schemas.BifrostResponsesResponse{Store: schemas.Ptr(true), ID: schemas.Ptr("resp1")})
 	for _, tc := range []struct {
 		requested         string
@@ -616,6 +652,9 @@ func TestSessionCompactionRequiresHistory(t *testing.T) {
 		{200, " { } ", false}, {200, "null", false}, {200, `{"output":[]}`, false},
 		{200, `{"id":"started","output":[{}]}`, false},
 		{200, `{"output":[{"type":"compaction"}]}`, false},
+		{200, `{"output":[{"type":"message","role":"assistant","content":[]}]}`, false},
+		{200, `{"output":[{"role":"user","content":""}]}`, false},
+		{200, `{"output":[{"type":"message","role":"user","content":"original"}]}`, true},
 		{200, `{"error":{"code":"server_error"},"output":[{"role":"user","content":"old"}]}`, false},
 		{200, `{"error":{"code":"invalid_request_error","message":"Rejected"}}`, false},
 		{400, `{"error":{"type":"invalid_request_error","message":"The request was rejected by the model service"}}`, false},

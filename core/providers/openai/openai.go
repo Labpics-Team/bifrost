@@ -5374,12 +5374,21 @@ func validateCompactionResult(body []byte, response *schemas.BifrostCompactionRe
 	if len(response.Output) == 0 || bytes.Contains(body, []byte(`"error"`)) && providerUtils.GetJSONField(body, "error").IsObject() {
 		return missingResponsesResult(body)
 	}
+	hasHistory := false
 	for i := range response.Output {
 		item := &response.Output[i]
-		if (item.Type == nil || *item.Type == "") && item.Content == nil ||
-			item.Type != nil && item.Type.IsCompaction() && !item.IsOpaqueHistoryItem() && item.Content == nil && (item.ResponsesReasoning == nil || len(item.Summary) == 0) {
+		content := item.Content != nil && (len(item.Content.ContentBlocks) != 0 || item.Content.ContentStr != nil && *item.Content.ContentStr != "")
+		switch {
+		case item.Type == nil || *item.Type == "" || *item.Type == schemas.ResponsesMessageTypeMessage:
+			hasHistory = hasHistory || content
+		case item.Type.IsCompaction() && !item.IsOpaqueHistoryItem() && !content && (item.ResponsesReasoning == nil || len(item.Summary) == 0):
 			return missingResponsesResult(body)
+		default:
+			hasHistory = true
 		}
+	}
+	if !hasHistory {
+		return missingResponsesResult(body)
 	}
 	return nil
 }

@@ -6088,11 +6088,13 @@ func observedAttemptError(result *schemas.BifrostResponse, err *schemas.BifrostE
 	return err
 }
 
+const bodyDispatchedKey schemas.BifrostContextKey = "bifrost-body-dispatched"
+
 // Even before the first output token a tool may have run or a background
 // job may exist. A streamed request body also cannot be sent twice.
 func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
 	return err != nil && err.ExtraFields.ProviderJob != nil ||
-		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || isLargePayloadPassthrough(ctx))
+		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || ctx.Value(bodyDispatchedKey) == true)
 }
 
 func shouldContinueWithFallbacks(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
@@ -7953,6 +7955,10 @@ func executeRequestWithRetries[T any](
 		var streamDiagnostics *providerUtils.StreamDiagnostics
 		if isStreamRequest {
 			streamDiagnostics = providerUtils.BeginStreamDiagnostics(ctx, tracer, handle)
+		}
+		// Admission may fail before anyone receives the one-shot reader.
+		if isLargePayloadPassthrough(ctx) {
+			ctx.SetValue(bodyDispatchedKey, true)
 		}
 		result, bifrostError = requestHandler(currentKey)
 

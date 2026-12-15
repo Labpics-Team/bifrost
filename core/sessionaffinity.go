@@ -283,8 +283,10 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	}
 	// A real refusal on B can retire the cross-model suggestion, never
 	// A's working key. A late failure cannot clear a newer success.
-	if resolved.borrowed && resolved.keyID != "" && outcome.Served == nil && outcome.Err != nil && !outcome.Err.IsBifrostError && !cannotReplay(ctx, outcome.Err) {
-		a.forget(resolved.lastModelKey, resolved.lastModelVersion, "prior model")
+	if resolved.borrowed && resolved.keyID != "" && outcome.Served == nil {
+		if !cannotReplay(ctx, outcome.Err) && (resolved.reselectKey || historyRefused(outcome.Err)) {
+			a.forget(resolved.lastModelKey, resolved.lastModelVersion, "prior model")
+		}
 		return
 	}
 	if outcome.Served == nil && resolved.scope != portableInput && (!resolved.reselectKey || outcome.Err == nil || cannotReplay(ctx, outcome.Err)) {
@@ -472,7 +474,7 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 	}
 }
 
-func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) sessionResolution {
+func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) sessionResolution {
 	if bifrost.kvStore == nil || !schemas.IsSessionAffinityActive(ctx) {
 		return sessionResolution{}
 	}
@@ -502,6 +504,14 @@ func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, req *sc
 	if raw, ok := sessionStateValue(value); err == nil && ok && sonic.UnmarshalString(raw, &owner) == nil {
 		return sessionResolution{reference: owner, referenceKey: key, referenceVersion: version}
 	}
+	// Older deployments addressed stored replies by model as well as ID.
+	// Read that address only on a miss. Observe writes the new one on success.
+	if kind == "response" && model != "" {
+		if raw, ok := SessionStateString(bifrost.kvStore, SessionStateKey(ctx, kind, model, *id)); ok && sonic.UnmarshalString(raw, &owner.Route) == nil {
+			owner.RequestedModel = model
+			return sessionResolution{reference: owner, referenceKey: key}
+		}
+	}
 	return sessionResolution{referenceKey: key}
 }
 
@@ -514,7 +524,7 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
 	if scope := sessionReplayScope(ctx, req); scope != portableInput {
-		resolved := bifrost.storedResponseOwner(ctx, req)
+		resolved := bifrost.storedResponseOwner(ctx, requested.Model, req)
 		resolved.referenceTarget = resolved.reference.target(requested.Model, req)
 		resolved.scope = scope
 		ctx.SetValue(sessionAffinityResolvedKey, resolved)
@@ -534,6 +544,7 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 		if pin == "" && named {
 			pin = bifrost.callerKeyID(ctx, provider)
 		}
+		_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 		seen := map[string]bool{pin: true}
 		var compatible []schemas.Fallback
 		for _, fb := range fallbacks {
@@ -549,7 +560,7 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 			// Without a pin, core already walks this pool. A second walk
 			// would forget which credentials refused this history.
 			key := strings.TrimSpace(fb.KeyID)
-			if (pin != "" || named) && key != "" && !seen[key] {
+			if (pin != "" || named || direct) && key != "" && !seen[key] {
 				seen[key] = true
 				compatible = append(compatible, fb)
 			}
