@@ -1230,9 +1230,10 @@ func (bifrost *Bifrost) ResponsesStreamRequest(ctx *schemas.BifrostContext, req 
 }
 
 // ResponsesStreamWithTransport offers each eligible route to a native WebSocket
-// after routing and validation. Returning false continues the same request over
-// HTTP. Returning true means the transport already answered the client.
-func (bifrost *Bifrost) ResponsesStreamWithTransport(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest, tryNative func(*schemas.BifrostContext, *schemas.BifrostResponsesRequest) bool) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+// after routing, validation and pre-hooks. Returning false continues the
+// admitted request over HTTP. Returning true means the transport answered
+// the client. The callback borrows the hooks for this call only.
+func (bifrost *Bifrost) ResponsesStreamWithTransport(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest, tryNative func(*schemas.BifrostContext, *WSStreamHooks) bool) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if req == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -5558,7 +5559,7 @@ func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvid
 
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
 // Call PostHookRunner for each streaming chunk, setting StreamEndIndicator on the final chunk.
-// Call Cleanup when done to release the pipeline back to the pool.
+// RunStreamPreHooks callers own Cleanup. ResponsesStreamWithTransport owns its own pipeline.
 // If ShortCircuitResponse is non-nil, a plugin short-circuited with a cached response —
 // the caller should write this response to the client and skip the upstream call.
 type WSStreamHooks struct {
@@ -5705,7 +5706,17 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 		}
 	}
 
-	websocket := req.RequestType == schemas.WebSocketResponsesRequest
+	_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+	hooks := bifrost.streamPostHooks(ctx, req.RequestType, preReq, pipeline, preCount, direct)
+	hooks.Cleanup = cleanup
+	return hooks, nil
+}
+
+// Native and bridged streams share the admission for this route. A transport
+// can decline before sending without re-running plugins or losing the trace.
+func (bifrost *Bifrost) streamPostHooks(ctx *schemas.BifrostContext, requestType schemas.RequestType, preReq *schemas.BifrostRequest, pipeline *PluginPipeline, preCount int, direct bool) *WSStreamHooks {
+	tracer := bifrost.getTracer()
+	websocket := requestType == schemas.WebSocketResponsesRequest
 	requested := requestedRouteFromContext(ctx)
 	wsProvider, wsModel, _ := preReq.GetRequestFields()
 	postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -5722,16 +5733,16 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 				bifrost.rememberStoredResponse(ctx, requested.Model, served, event.Response)
 				pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
 				if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.referenceKey != "" && pref.SocketOnly == nil {
-					_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
-					bifrost.observeSessionOutcome(ctx, requested, &served, false, direct, nil)
+					index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int)
+					bifrost.observeSessionOutcome(ctx, requested, &served, index > 0, direct, nil)
 				}
 			}
 		}
 		if result != nil {
-			result.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			result.PopulateExtraFields(requestType, wsProvider, wsModel, wsModel)
 		}
 		if err != nil {
-			err.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			err.PopulateExtraFields(requestType, wsProvider, wsModel, wsModel)
 		}
 		resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, preCount)
 		if IsFinalChunk(ctx) {
@@ -5741,10 +5752,13 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 			}
 		}
 		if bifrostErr != nil {
-			bifrostErr.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			bifrostErr.PopulateExtraFields(requestType, wsProvider, wsModel, wsModel)
+			if websocket && bifrostErr == err {
+				return resp, bifrostErr
+			}
 			return nil, bifrostErr
 		} else if resp != nil {
-			resp.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			resp.PopulateExtraFields(requestType, wsProvider, wsModel, wsModel)
 		}
 		return resp, nil
 	}
@@ -5763,9 +5777,8 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 		BeginAttempt:   begin,
 		ReferenceKey:   resolved.referenceKey,
 		PostHookRunner: postHookRunner,
-		Cleanup:        cleanup,
 		Request:        preReq,
-	}, nil
+	}
 }
 
 // RunRealtimeTurnPreHooks acquires a plugin pipeline and runs LLM pre-hooks for
@@ -6515,7 +6528,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	return bifrost.dispatchStream(ctx, req, nil)
 }
 
-func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, tryNative func(*schemas.BifrostContext, *schemas.BifrostResponsesRequest) bool) (stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError) {
+type streamTransport struct {
+	send            func(*schemas.BifrostContext, *WSStreamHooks) bool
+	direct, handled bool
+}
+
+func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, tryNative func(*schemas.BifrostContext, *WSStreamHooks) bool) (stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError) {
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
@@ -6536,9 +6554,13 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
-	servedFallback, nativeHandled := false, false
+	var servedFallback bool
+	var native *streamTransport
+	if tryNative != nil {
+		native = &streamTransport{send: tryNative, direct: directKey}
+	}
 	defer func() {
-		if !nativeHandled {
+		if native == nil || !native.handled {
 			bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 		}
 	}()
@@ -6590,11 +6612,6 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 		return nil, validateErr
 	}
 
-	if tryNative != nil && tryNative(ctx, req.ResponsesRequest) {
-		nativeHandled = true
-		return nil, nil
-	}
-
 	bifrost.logger.Debug("primary provider %s with model %s and %d fallbacks", provider, model, len(fallbacks))
 
 	// TTFT deadline: every attempt but the last gets it, so a slow provider hands
@@ -6610,7 +6627,10 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 		return firstTokenTimeout
 	}
 
-	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0))
+	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0), native)
+	if native != nil && native.handled {
+		return nil, nil
+	}
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6673,12 +6693,11 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 		}
 
 		// Try the fallback provider
-		if tryNative != nil && tryNative(ctx, fallbackReq.ResponsesRequest) {
-			nativeHandled = true
+		result, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1), native)
+		if native != nil && native.handled {
 			tracer.EndSpan(handle, schemas.SpanStatusUnset, "")
 			return nil, nil
 		}
-		result, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1))
 		// Layer on Primary/IsFallback on errors. For the success case the
 		// result is a chan of stream chunks emitted asynchronously — those
 		// chunks already carry per-attempt RoutingInfo populated upstream,
@@ -7010,7 +7029,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
 //
 // firstTokenTimeout is this attempt's TTFT deadline; 0 disables it.
-func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration, native *streamTransport) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	ctx.MarkStreamAttemptStart()
@@ -7056,6 +7075,11 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 	}
 
+	if native != nil {
+		ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+		ctx.SetValue(schemas.BifrostContextKeyStreamStartTime, time.Now())
+	}
+
 	pipeline := bifrost.getPluginPipeline()
 	releasePipeline := true
 	defer func() {
@@ -7073,6 +7097,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
 	if shortCircuit != nil {
+		if shortCircuit.Stream == nil {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		}
 		// A stream's headers are written from the routing info a provider worker records for each
 		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's
 		// record would still stand and the headers would name the provider that failed, so the
@@ -7108,7 +7135,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				return nil, bifrostErr
 			}
 			markLocalAnswer(ctx)
-			return newBifrostMessageChan(resp), nil
+			return newBifrostMessageChan(ctx, resp), nil
 		}
 		// Handle short-circuit with stream
 		if shortCircuit.Stream != nil {
@@ -7213,13 +7240,29 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				return nil, bifrostErr
 			}
 			markLocalAnswer(ctx)
-			return newBifrostMessageChan(resp), nil
+			return newBifrostMessageChan(ctx, resp), nil
 		}
 	}
 	if preReq == nil {
-		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
-		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		return nil, bifrostErr
+		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, nil, req.RequestType, provider, model, newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil"))
+	}
+
+	if native != nil {
+		// A routing change belongs in PreRequestHook, before choosing the
+		// provider queue and running the policies for that provider.
+		if preReq.ResponsesRequest == nil || preReq.ResponsesRequest.Provider != provider {
+			failure := providerUtils.NewBifrostBadRequestError("Select the provider in a routing rule or PreRequestHook, before stream admission.")
+			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, nil, req.RequestType, provider, model, failure)
+		}
+		hooks := bifrost.streamPostHooks(ctx, schemas.WebSocketResponsesRequest, preReq, pipeline, preCount, native.direct)
+		native.handled = native.send(ctx, hooks)
+		if native.handled {
+			pipeline.FinalizeStreamingPostHookSpans(ctx)
+			if traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string); traceID != "" {
+				tracer.CleanupStreamAccumulator(traceID)
+			}
+			return nil, nil
+		}
 	}
 
 	// "miscellaneous" phase: field re-read + channel-message setup before enqueue.
@@ -7311,7 +7354,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return nil, recoveredErr
 		}
 		if recoveredResp != nil {
-			return newBifrostMessageChan(recoveredResp), nil
+			return newBifrostMessageChan(ctx, recoveredResp), nil
 		}
 		return nil, &bifrostErrVal
 	}
@@ -9275,7 +9318,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				req.streamPostHooksRan = true
 			} else {
 				recovered.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
-				stream, bifrostError = newBifrostMessageChan(recovered), nil
+				stream, bifrostError = newBifrostMessageChan(req.Context, recovered), nil
 			}
 		}
 
@@ -9371,7 +9414,9 @@ func (bifrost *Bifrost) runStreamErrorPostHooks(ctx *schemas.BifrostContext, bif
 // rejectUnqueuedRequest fails a request whose pre-hooks ran but which never reached a
 // worker (queue full, provider shutting down, ctx done), running the matching post-hooks.
 func (bifrost *Bifrost) rejectUnqueuedRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
-	bifrost.releaseChannelMessage(msg)
+	if msg != nil {
+		bifrost.releaseChannelMessage(msg)
+	}
 	bifrostErr.PopulateExtraFields(requestType, provider, model, model)
 	resp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, bifrostErr, preCount)
 	if recoveredErr != nil {
@@ -9395,7 +9440,7 @@ func (bifrost *Bifrost) rejectUnqueuedStreamRequest(ctx *schemas.BifrostContext,
 	if recoveredErr != nil {
 		return nil, recoveredErr
 	}
-	return newBifrostMessageChan(resp), nil
+	return newBifrostMessageChan(ctx, resp), nil
 }
 
 // sendWorkerError hands an error the worker produced without a provider call

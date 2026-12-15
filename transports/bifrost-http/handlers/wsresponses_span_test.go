@@ -174,18 +174,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	session := bfws.NewSession(clientConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the turn")
 
 	select {
@@ -275,18 +264,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	session := bfws.NewSession(clientConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the failed turn")
 
 	select {
@@ -377,18 +355,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	session := bfws.NewSession(clientConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the stalled turn")
 
 	select {
@@ -402,4 +369,21 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	assert.Equal(t, "gpt-realtime", capture.model, "errored llm.call span must carry the request model")
 	assert.Equal(t, schemas.SpanStatusError, capture.status, "stalled turn must end the llm.call span with error status")
 	assert.Equal(t, 504, capture.statusCode, "errored llm.call span must carry the upstream status code")
+}
+
+func runNativeTurn(t *testing.T, h *WSResponsesHandler, session *bfws.Session) bool {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(nil, time.Time{})
+	defer ctx.Cancel()
+	frame := []byte(`{"type":"response.create","model":"openai/gpt-realtime","input":"hello"}`)
+	req, wire, err := h.decodeResponsesEvent(frame)
+	require.NoError(t, err)
+	var handled bool
+	stream, failure := h.client.ResponsesStreamWithTransport(ctx, req, func(ctx *schemas.BifrostContext, hooks *bifrost.WSStreamHooks) bool {
+		handled = h.tryNativeWSUpstream(session, ctx, hooks, wire)
+		return handled
+	})
+	require.Nil(t, failure)
+	require.Nil(t, stream)
+	return handled
 }

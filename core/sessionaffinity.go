@@ -242,11 +242,17 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 // A cached answer has no serving route, even if a previous attempt on
 // this context selected a key. Only mark a successful short circuit.
 func markLocalAnswer(ctx *schemas.BifrostContext) {
-	if schemas.IsSessionAffinityActive(ctx) {
+	if schemas.IsSessionAffinityActive(ctx) || ctx.Value(schemas.BifrostContextKeyHTTPRequestType) == schemas.WebSocketResponsesRequest {
 		r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 		r.local = true
 		ctx.SetValue(sessionAffinityResolvedKey, r)
 	}
+}
+
+// IsLocalAnswer distinguishes a plugin answer from a turn that consumed a provider attempt.
+func IsLocalAnswer(ctx *schemas.BifrostContext) bool {
+	r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	return r.local
 }
 
 // IsPlacedReplay protects both signed input and references from history edits
@@ -403,6 +409,9 @@ func cancelledByCaller(err *schemas.BifrostError) bool {
 
 // forget retires only the binding this request observed.
 func (a *sessionAffinity) forget(key string, version uint64, what string) bool {
+	if a.kv == nil || key == "" {
+		return false
+	}
 	changed, err := a.kv.CompareAndSwap(key, version, nil, 0)
 	if err != nil {
 		a.logger.Warn("error dropping failed session %s: %s", what, err.Error())
@@ -479,7 +488,7 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct {
 		return
 	}
-	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
+	if IsLocalAnswer(ctx) {
 		return
 	}
 	owner, err := sonic.MarshalString(storedPlacement{Route: served, RequestedModel: model})
@@ -747,7 +756,7 @@ func (bifrost *Bifrost) observeSessionOutcome(ctx *schemas.BifrostContext, reque
 	if !schemas.IsSessionAffinityActive(ctx) {
 		return
 	}
-	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
+	if IsLocalAnswer(ctx) {
 		bifrost.sessionAffinity.Observe(ctx, requested, schemas.RouteOutcome{})
 		return
 	}

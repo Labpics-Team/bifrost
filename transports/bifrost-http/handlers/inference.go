@@ -795,6 +795,10 @@ func extractExtraParams(data []byte, knownFields map[string]bool) (map[string]an
 		return nil, err
 	}
 
+	return extraParamsFromFields(rawData, knownFields), nil
+}
+
+func extraParamsFromFields(rawData map[string]json.RawMessage, knownFields map[string]bool) map[string]any {
 	// Extract unknown fields
 	extraParams := make(map[string]any)
 	for key, value := range rawData {
@@ -807,7 +811,7 @@ func extractExtraParams(data []byte, knownFields map[string]bool) (map[string]an
 		}
 	}
 
-	return extraParams, nil
+	return extraParams
 }
 
 const (
@@ -1275,6 +1279,16 @@ func prepareResponsesRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Res
 	return req, parsed, nil
 }
 
+func (r *ResponsesRequestInput) messages() []schemas.ResponsesMessage {
+	if r.ResponsesRequestInputArray != nil || r.ResponsesRequestInputStr == nil {
+		return r.ResponsesRequestInputArray
+	}
+	return []schemas.ResponsesMessage{{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: r.ResponsesRequestInputStr},
+	}}
+}
+
 // response.create uses the same input and parameters as POST /responses.
 func (req *ResponsesRequest) toBifrost(base *requestBase) (*schemas.BifrostResponsesRequest, error) {
 	if len(req.Input.ResponsesRequestInputArray) == 0 && req.Input.ResponsesRequestInputStr == nil {
@@ -1282,19 +1296,10 @@ func (req *ResponsesRequest) toBifrost(base *requestBase) (*schemas.BifrostRespo
 	}
 	req.ResponsesParameters.ExtraParams = base.ExtraParams
 
-	input := req.Input.ResponsesRequestInputArray
-	if input == nil {
-		input = []schemas.ResponsesMessage{
-			{
-				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-				Content: &schemas.ResponsesMessageContent{ContentStr: req.Input.ResponsesRequestInputStr},
-			},
-		}
-	}
 	return &schemas.BifrostResponsesRequest{
 		Provider:  base.Provider,
 		Model:     base.ModelName,
-		Input:     input,
+		Input:     req.Input.messages(),
 		Params:    &req.ResponsesParameters,
 		Fallbacks: base.Fallbacks,
 	}, nil
@@ -2049,20 +2054,10 @@ func prepareCompactionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Co
 		return nil, nil, fmt.Errorf("input or previous_response_id is required for compaction")
 	}
 
-	input := req.Input.ResponsesRequestInputArray
-	if input == nil && req.Input.ResponsesRequestInputStr != nil {
-		input = []schemas.ResponsesMessage{
-			{
-				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-				Content: &schemas.ResponsesMessageContent{ContentStr: req.Input.ResponsesRequestInputStr},
-			},
-		}
-	}
-
 	return req, &schemas.BifrostCompactionRequest{
 		Provider:             base.Provider,
 		Model:                base.ModelName,
-		Input:                input,
+		Input:                req.Input.messages(),
 		Instructions:         req.Instructions,
 		PreviousResponseID:   req.PreviousResponseID,
 		PromptCacheKey:       req.PromptCacheKey,

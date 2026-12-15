@@ -16,6 +16,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -389,16 +390,46 @@ func newBifrostQueueFullError() *schemas.BifrostError {
 
 // newBifrostMessageChan creates a channel that sends a bifrost response.
 // It is used to send a bifrost response to the client.
-func newBifrostMessageChan(message *schemas.BifrostResponse) chan *schemas.BifrostStreamChunk {
+func newBifrostMessageChan(ctx *schemas.BifrostContext, message *schemas.BifrostResponse) chan *schemas.BifrostStreamChunk {
 	// Filled and closed up front: a stream nobody reads holds no goroutine.
-	ch := make(chan *schemas.BifrostStreamChunk, 1)
-	ch <- &schemas.BifrostStreamChunk{
-		BifrostTextCompletionResponse:      message.TextCompletionResponse,
-		BifrostChatResponse:                message.ChatResponse,
-		BifrostResponsesStreamResponse:     message.ResponsesStreamResponse,
-		BifrostSpeechStreamResponse:        message.SpeechStreamResponse,
-		BifrostTranscriptionStreamResponse: message.TranscriptionStreamResponse,
+	// A cache or recovery hook may answer with a single Responses object.
+	// SDKs consume the opening event, the finished items and the terminal
+	// independently. The entire replay shares the same response identity.
+	if r := message.ResponsesResponse; r != nil && message.ResponsesStreamResponse == nil {
+		result := *r
+		result.ExtraFields = schemas.BifrostResponseExtraFields{}
+		created := result
+		created.Status, created.Output = new(schemas.ResponsesResponseStatusInProgress), []schemas.ResponsesMessage{}
+		created.Error, created.Usage, created.IncompleteDetails, created.CompletedAt = nil, nil, nil, nil
+		events := []schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeCreated, Response: &created}}
+		for i, item := range result.Output {
+			group := responsesItemEvents(item)
+			for j := range group {
+				group[j].OutputIndex = &i
+			}
+			events = append(events, group...)
+		}
+		terminal := schemas.ResponsesStreamResponseTypeCompleted
+		if r.Error != nil || r.Status != nil && (*r.Status == schemas.ResponsesResponseStatusFailed || *r.Status == schemas.ResponsesResponseStatusCancelled) {
+			terminal = schemas.ResponsesStreamResponseTypeFailed
+		} else if r.IncompleteDetails != nil || r.Status != nil && *r.Status != schemas.ResponsesResponseStatusCompleted {
+			terminal = schemas.ResponsesStreamResponseTypeIncomplete
+		}
+		// A local answer never ran the provider worker that establishes
+		// raw-body visibility. No wire body belongs to this turn.
+		extra := r.ExtraFields
+		extra.RawRequest, extra.RawResponse = nil, nil
+		events = append(events, schemas.BifrostResponsesStreamResponse{Type: terminal, Response: &result, ExtraFields: extra})
+		ch := make(chan *schemas.BifrostStreamChunk, len(events))
+		for i := range events {
+			events[i].SequenceNumber = i
+			ch <- providerUtils.BuildClientStreamChunk(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &events[i]}, nil)
+		}
+		close(ch)
+		return ch
 	}
+	ch := make(chan *schemas.BifrostStreamChunk, 1)
+	ch <- providerUtils.BuildClientStreamChunk(ctx, message, nil)
 	close(ch)
 	return ch
 }

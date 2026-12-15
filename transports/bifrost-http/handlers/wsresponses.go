@@ -1,11 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -194,45 +197,55 @@ func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, set
 	}
 }
 
-// Decode the HTTP request contract once. Only the envelope belongs to WebSocket.
-func (h *WSResponsesHandler) decodeResponsesEvent(message []byte) (*schemas.BifrostResponsesRequest, bool, error) {
+// Keep the envelope and provider extensions for native forwarding. Fields
+// shared with the bridge use the HTTP decoder and the same plugin pipeline.
+type responsesFrame struct {
+	raw, params map[string]json.RawMessage
+	prewarm     bool
+}
+
+func (h *WSResponsesHandler) decodeResponsesEvent(message []byte) (*schemas.BifrostResponsesRequest, *responsesFrame, error) {
 	var event struct {
 		ResponsesRequest
 		Generate *bool `json:"generate"`
 	}
 	if err := sonic.Unmarshal(message, &event); err != nil {
-		return nil, false, errorf("failed to parse response.create event")
+		return nil, nil, errorf("failed to parse response.create event")
 	}
 	provider, model := schemas.ParseModelString(event.Model, "")
 	if model == "" {
-		return nil, false, errModelFormat
+		return nil, nil, errModelFormat
 	}
-
-	prewarm := event.Generate != nil && !*event.Generate
-	// An empty input is valid for a native warm-up with tools or instructions.
-	if prewarm && len(event.Input.ResponsesRequestInputArray) == 0 && event.Input.ResponsesRequestInputStr == nil {
-		return &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: []schemas.ResponsesMessage{}, Params: &event.ResponsesParameters}, true, nil
+	frame := &responsesFrame{prewarm: event.Generate != nil && !*event.Generate}
+	if err := sonic.Unmarshal(message, &frame.raw); err != nil {
+		return nil, nil, err
 	}
-	extra, err := extractExtraParams(message, responsesParamsKnownFields)
-	if err != nil {
-		return nil, false, err
-	}
+	extra := extraParamsFromFields(frame.raw, responsesParamsKnownFields)
 	delete(extra, "type")
 	delete(extra, "generate")
 	delete(extra, "stream_id")
 	fallbacks, err := parseFallbacks(event.Fallbacks)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	req, err := event.toBifrost(&requestBase{Provider: provider, ModelName: model, Fallbacks: fallbacks, ExtraParams: extra})
-	return req, prewarm, err
+	base := &requestBase{Provider: provider, ModelName: model, Fallbacks: fallbacks, ExtraParams: extra}
+	var req *schemas.BifrostResponsesRequest
+	if frame.prewarm && len(event.Input.ResponsesRequestInputArray) == 0 && event.Input.ResponsesRequestInputStr == nil {
+		// An empty input is valid for a native warm-up with tools or instructions.
+		event.ExtraParams = extra
+		req = &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: []schemas.ResponsesMessage{}, Params: &event.ResponsesParameters, Fallbacks: fallbacks}
+	} else if req, err = event.toBifrost(base); err != nil {
+		return nil, nil, err
+	}
+	frame.params, err = wsParamFields(req.Params)
+	return req, frame, err
 }
 
 // handleResponseCreate processes a response.create event.
 // Strategy: try native WS upstream for providers that support it, otherwise use HTTP bridge.
 // A transport failure after dispatch leaves execution uncertain.
 func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHeaders *sessionHeaders, message []byte) {
-	bifrostReq, prewarm, err := h.decodeResponsesEvent(message)
+	bifrostReq, frame, err := h.decodeResponsesEvent(message)
 	if err != nil {
 		writeWSError(session, 400, "invalid_request_error", err.Error())
 		return
@@ -257,8 +270,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 			bifrostCtx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
 		}
 	}
-	stream, failure := h.client.ResponsesStreamWithTransport(bifrostCtx, bifrostReq, func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) bool {
-		return h.tryNativeWSUpstream(session, ctx, req, message, prewarm)
+	stream, failure := h.client.ResponsesStreamWithTransport(bifrostCtx, bifrostReq, func(ctx *schemas.BifrostContext, hooks *bifrost.WSStreamHooks) bool {
+		return h.tryNativeWSUpstream(session, ctx, hooks, frame)
 	})
 	if failure != nil {
 		writeWSBifrostError(session, failure)
@@ -279,17 +292,16 @@ func isServedResponsesTurn(t schemas.ResponsesStreamResponseType) bool {
 func (h *WSResponsesHandler) tryNativeWSUpstream(
 	session *bfws.Session,
 	ctx *schemas.BifrostContext,
-	req *schemas.BifrostResponsesRequest,
-	rawEvent []byte,
-	prewarm bool,
+	hooks *bifrost.WSStreamHooks,
+	frame *responsesFrame,
 ) bool {
-	var hooks *bifrost.WSStreamHooks
+	prewarm := frame.prewarm
+	bifrostReq := hooks.Request
+	req := bifrostReq.ResponsesRequest
 	reject := func(code, message string) bool {
 		failure := newBifrostError(400, code, message)
-		if hooks != nil {
-			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-			_, _ = hooks.PostHookRunner(ctx, nil, failure)
-		}
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, _ = hooks.PostHookRunner(ctx, nil, failure)
 		writeWSBifrostError(session, failure)
 		return true
 	}
@@ -310,35 +322,6 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		disableStore = providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore
 	}
 
-	// Admission supplies the eligible pool, including changes between turns.
-	requestedProvider := req.Provider
-	bifrostReq := &schemas.BifrostRequest{
-		RequestType:      schemas.WebSocketResponsesRequest,
-		ResponsesRequest: req,
-	}
-
-	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
-	if preErr != nil {
-		writeWSBifrostError(session, preErr)
-		return true
-	}
-	defer hooks.Cleanup()
-
-	// If a plugin short-circuited with a cached response, write it and skip upstream
-	if hooks.ShortCircuitResponse != nil {
-		writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
-		return true
-	}
-
-	if hooks.Request != nil && hooks.Request.ResponsesRequest != nil {
-		bifrostReq = hooks.Request
-		if updated := bifrostReq.ResponsesRequest; updated != req {
-			*req = *updated
-		}
-	}
-	if req.Provider != requestedProvider {
-		return bridge()
-	}
 	if enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); !configured || enabled {
 		var previous *string
 		if req.Params != nil {
@@ -367,7 +350,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	if !disableStore && req.Params != nil && req.Params.Store != nil {
 		store = req.Params.Store
 	}
-	rawEvent, err = rewriteUpstreamEvent(rawEvent, model, store)
+	rawEvent, err := frame.upstreamEvent(req, model, store)
 	if err != nil {
 		return reject("invalid_request_error", "Failed to prepare response.create event")
 	}
@@ -499,7 +482,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	streamIdleTimeout := resolveWSStreamIdleTimeout(h.config, req.Provider)
 
 	// Read response events from upstream and relay to client, running post-hooks per chunk
-	forwardedAny := false
+	receivedAny := false
 	for {
 		if err := upstream.SetReadDeadline(time.Now().Add(streamIdleTimeout)); err != nil {
 			// Fail closed: if we can't arm the idle timeout, don't risk hanging forever.
@@ -532,13 +515,16 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
 		// Only a standalone protocol rejection can take the HTTP recovery path.
 		// A failed job may include both an error and a completed tool call.
-		if !prewarm && !forwardedAny && !req.HasConversationReference() && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError && streamResp.Response == nil &&
+		if !prewarm && !receivedAny && !req.HasConversationReference() && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError && streamResp.Response == nil &&
 			providerUtils.GetJSONField(data, "error.code").String() == "invalid_encrypted_content" && openai.IsResponsesRefusal(streamResp, data) {
 			logger.Warn("upstream WS refused replayed encrypted reasoning for %s/%s, retrying through the HTTP bridge", req.Provider, req.Model)
 			closeUpstream()
 			return false
 		}
 
+		// A post-hook can hide a completed action from the client.
+		// Seeing the action here already rules out trying another transport.
+		receivedAny = true
 		isTerminal := streamResp != nil && isTerminalStreamType(streamResp.Type)
 		var failure *schemas.BifrostError
 		if isTerminal {
@@ -578,9 +564,29 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 				endLLMSpan(buildWSTurnSpanResponse(streamResp, req), terminalErr)
 			}
 
-			_, postErr := hooks.PostHookRunner(ctx, resp, terminalErr)
-			if postErr != nil && terminalErr == nil {
-				logger.Warn("WS post-hook returned an error for %s: %v", req.Provider, postErr)
+			processed, postErr := hooks.PostHookRunner(ctx, resp, terminalErr)
+			if (postErr == nil || postErr == terminalErr) && processed != nil && processed.ResponsesStreamResponse != nil {
+				data, err = wsClientEvent(data, processed.ResponsesStreamResponse)
+				if err != nil {
+					postErr = newBifrostError(500, "server_error", "Failed to encode the processed response event")
+				}
+			} else if postErr == nil {
+				if !isTerminal {
+					continue
+				}
+				postErr = newBifrostError(500, "server_error", "A plugin did not return a terminal response")
+			}
+			if postErr != nil && postErr != terminalErr {
+				// The provider has already seen this turn. A plugin decision
+				// is neither a provider failure nor a reason to resend it.
+				if !isTerminal {
+					closeUpstream()
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					endLLMSpan(nil, postErr)
+					_, _ = hooks.PostHookRunner(ctx, nil, postErr)
+				}
+				writeWSBifrostError(session, postErr)
+				return true
 			}
 		}
 
@@ -598,7 +604,6 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			}
 			return true
 		}
-		forwardedAny = true
 
 		if isTerminal {
 			session.MarkResponsesTurnCompleted()
@@ -701,28 +706,6 @@ func newBifrostError(statusCode int, errType, message string) *schemas.BifrostEr
 	}
 }
 
-// writeWSShortCircuitResponse writes a short-circuited plugin response as WS events.
-func writeWSShortCircuitResponse(session *bfws.Session, resp *schemas.BifrostResponse) {
-	if resp.ResponsesResponse != nil {
-		data, err := sonic.Marshal(resp.ResponsesResponse)
-		if err != nil {
-			return
-		}
-		if err := session.WriteMessage(ws.TextMessage, data); err != nil {
-			return
-		}
-		if resp.ResponsesResponse.ID != nil && *resp.ResponsesResponse.ID != "" {
-			session.SetLastResponseID(*resp.ResponsesResponse.ID)
-		}
-	} else if resp.ResponsesStreamResponse != nil {
-		data, err := sonic.Marshal(resp.ResponsesStreamResponse)
-		if err != nil {
-			return
-		}
-		session.WriteMessage(ws.TextMessage, data)
-	}
-}
-
 // parseUpstreamWSEvent attempts to parse a raw upstream WS event into a BifrostResponsesStreamResponse.
 // It populates ExtraFields so downstream plugins (logging, tracing) can identify the request type.
 // Returns nil if the data cannot be parsed (non-fatal, the raw bytes are still relayed).
@@ -748,6 +731,32 @@ func parseUpstreamWSEvent(data []byte, provider schemas.ModelProvider, model str
 	// output text, token usage, and cost data from the logs.
 	streamResp.ExtraFields.ChunkIndex = streamResp.SequenceNumber
 	return &streamResp
+}
+
+// A post-hook can replace an event or edit its fields in place. Keep native
+// extensions when only text changed. Never send the old text after an edit.
+func wsClientEvent(data []byte, processed *schemas.BifrostResponsesStreamResponse) ([]byte, error) {
+	before := parseUpstreamWSEvent(data, "", "")
+	after := *processed
+	after.ExtraFields = before.ExtraFields
+	if after.Response != nil {
+		r := *after.Response
+		r.ExtraFields = schemas.BifrostResponseExtraFields{}
+		after.Response = &r
+	}
+	if reflect.DeepEqual(before, &after) {
+		return data, nil
+	}
+	raw, err := schemas.SyncRawResponseText(string(data), schemas.RawResponseFormatOpenAIResponsesStreamEvent, before, &after)
+	if text, ok := raw.(string); err == nil && ok && reflect.DeepEqual(parseUpstreamWSEvent([]byte(text), "", ""), &after) {
+		return []byte(text), nil
+	}
+	// A structural change, such as a removed output, needs the new shape.
+	body, err := sonic.Marshal(&after)
+	if err != nil {
+		return nil, err
+	}
+	return providerUtils.DeleteJSONField(body, "extra_fields")
 }
 
 // buildWSTurnSpanResponse builds the response used to populate the llm.call span's
@@ -1002,7 +1011,7 @@ func relayResponsesStream(session *bfws.Session, ctx *schemas.BifrostContext, re
 		}
 
 		// Track terminal responses for session chaining and close classification.
-		if chunk.BifrostResponsesStreamResponse != nil &&
+		if chunk.BifrostResponsesStreamResponse != nil && !bifrost.IsLocalAnswer(ctx) &&
 			isTerminalStreamType(chunk.BifrostResponsesStreamResponse.Type) {
 			session.MarkResponsesTurnCompleted()
 			if chunk.BifrostResponsesStreamResponse.Response != nil &&
@@ -1071,18 +1080,73 @@ func wsBifrostErrorFields(bifrostErr *schemas.BifrostError) (int, string, string
 	return status, code, msg
 }
 
-// rewriteUpstreamEvent modifies the raw JSON event for upstream consumption:
-// - Replaces "model" with provider-native name (strips provider/ prefix)
-// - Applies store override if modified
-// Uses json.RawMessage to preserve all other field values exactly as-is.
-// Re-marshaling via a map may reorder object fields; Responses JSON is
-// order-insensitive, and this path only preserves semantics, not byte order.
-func rewriteUpstreamEvent(rawEvent []byte, nativeModel string, store *bool) ([]byte, error) {
-	var m map[string]json.RawMessage
-	if err := sonic.Unmarshal(rawEvent, &m); err != nil {
+// Check only input on native dispatch. Hooks can edit nested fields in place.
+func (f *responsesFrame) upstreamEvent(admitted *schemas.BifrostResponsesRequest, nativeModel string, store *bool) ([]byte, error) {
+	m := maps.Clone(f.raw)
+	var before ResponsesRequestInput
+	raw := m["input"]
+	if len(raw) > 0 {
+		if err := sonic.Unmarshal(raw, &before); err != nil {
+			return nil, err
+		}
+	}
+	originalInput := before.messages()
+	changed := len(originalInput) != len(admitted.Input)
+	for i := 0; !changed && i < len(originalInput); i++ {
+		changed = !reflect.DeepEqual(&originalInput[i], &admitted.Input[i])
+	}
+	if changed {
+		var original []json.RawMessage
+		if len(raw) > 0 && raw[0] == '[' {
+			if err := sonic.Unmarshal(raw, &original); err != nil {
+				return nil, err
+			}
+		}
+		// Inserting or removing instructions can also move an item.
+		// Match its typed contents, consuming identical items in order.
+		untouched := make(map[string][]json.RawMessage, len(original))
+		for i, raw := range original {
+			if i >= len(originalInput) {
+				break
+			}
+			value, err := schemas.MarshalSorted(&originalInput[i])
+			if err != nil {
+				return nil, err
+			}
+			untouched[string(value)] = append(untouched[string(value)], raw)
+		}
+		items := make([]json.RawMessage, len(admitted.Input))
+		for i := range admitted.Input {
+			value, err := schemas.MarshalSorted(&admitted.Input[i])
+			if err != nil {
+				return nil, err
+			}
+			items[i] = value
+			if matches := untouched[string(value)]; len(matches) > 0 {
+				items[i] = matches[0]
+				untouched[string(value)] = matches[1:]
+			}
+		}
+		data, err := sonic.Marshal(items)
+		if err != nil {
+			return nil, err
+		}
+		m["input"] = data
+	}
+	current, err := wsParamFields(admitted.Params)
+	if err != nil {
 		return nil, err
 	}
-
+	for k := range f.params {
+		if _, ok := current[k]; !ok {
+			delete(m, k)
+		}
+	}
+	for k, value := range current {
+		if !bytes.Equal(f.params[k], value) {
+			m[k] = value
+		}
+	}
 	modelBytes, err := sonic.Marshal(nativeModel)
 	if err != nil {
 		return nil, err
@@ -1099,6 +1163,27 @@ func rewriteUpstreamEvent(rawEvent []byte, nativeModel string, store *bool) ([]b
 	}
 
 	return sonic.Marshal(m)
+}
+
+func wsParamFields(p *schemas.ResponsesParameters) (map[string]json.RawMessage, error) {
+	if p == nil {
+		return nil, nil
+	}
+	fields, err := schemas.ConvertViaJSON[map[string]json.RawMessage](p)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range p.ExtraParams {
+		switch k {
+		case "type", "generate", "stream_id", "input", "model", "store", "fallbacks":
+			continue
+		}
+		fields[k], err = schemas.MarshalSorted(v)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return fields, nil
 }
 
 // completeTrace flushes the trace so the log entry is persisted to the log store.

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -503,6 +504,7 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
 	refuseSocket    bool
+	prelude         []string
 	replies         []string // an empty reply closes the socket after accepting a turn
 	wsBodies        []string
 
@@ -536,6 +538,9 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			f.wsBodies = append(f.wsBodies, string(data))
 			index := len(f.wsBodies) - 1
 			f.mu.Unlock()
+			for _, msg := range f.prelude {
+				_ = c.WriteMessage(websocket.TextMessage, []byte(msg))
+			}
 			if index < len(f.replies) {
 				if f.replies[index] == "" {
 					return
@@ -694,7 +699,46 @@ func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
 
 type wsRoutingRule struct {
 	allowedKeysPlugin
-	calls int
+	calls              int
+	admitted, finished atomic.Int32
+	answer             *schemas.BifrostResponsesResponse
+	block              string
+}
+
+func (p *wsRoutingRule) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.admitted.Add(1)
+	if p.answer != nil {
+		return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ResponsesResponse: p.answer}}, nil
+	}
+	if r := req.ResponsesRequest; r != nil && len(r.Input) == 2 {
+		r.Input[1].Content.ContentStr = schemas.Ptr("edited")
+		r.Params.Instructions = schemas.Ptr("new policy")
+		delete(r.Params.ExtraParams, "discard")
+		r.Input = append([]schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("prepended")}}}, r.Input...)
+	}
+	return p.allowedKeysPlugin.PreLLMHook(ctx, req)
+}
+
+func (p *wsRoutingRule) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrost.IsFinalChunk(ctx) {
+		p.finished.Add(1)
+	}
+	if resp != nil && resp.ResponsesStreamResponse != nil {
+		event := resp.ResponsesStreamResponse
+		if event.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+			return nil, nil, nil // hidden by the plugin, still executed
+		}
+		if string(event.Type) == p.block {
+			return nil, newBifrostError(400, "plugin_refusal", "withheld"), nil
+		}
+		if event.Delta != nil && *event.Delta == "PRIVATE" {
+			*event.Delta = "public"
+		}
+		if event.Response != nil && len(event.Response.Output) > 0 {
+			*event.Response.Output[0].Content.ContentBlocks[0].Text = "public"
+		}
+	}
+	return p.allowedKeysPlugin.PostLLMHook(ctx, resp, err)
 }
 
 func (p *wsRoutingRule) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
@@ -719,6 +763,100 @@ func (p *wsRoutingRule) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 	return nil
 }
 
+func TestResponsesWSHonorsPostHooks(t *testing.T) {
+	for _, block := range []string{"", "response.output_text.delta", "response.completed"} {
+		t.Run("block-"+block, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{
+				prelude: []string{`{"type":"response.output_text.delta","delta":"PRIVATE","extension":"keep","sequence_number":0}`},
+				replies: []string{`{"type":"response.completed","sequence_number":1,"extension":"keep","response":{"id":"resp_first","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"PRIVATE"}]}]}}`},
+			}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}, block: block}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+			for _, kind := range []string{"response.output_text.delta", "response.completed"} {
+				var msg string
+				select {
+				case msg = <-relayed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing event")
+				}
+				require.NotContains(t, msg, "PRIVATE")
+				if kind == block {
+					require.Contains(t, msg, "withheld")
+					break
+				}
+				require.Contains(t, msg, "public")
+				require.Contains(t, msg, "keep")
+			}
+			require.Equal(t, int32(1), rule.finished.Load())
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
+}
+
+func TestResponsesWSHiddenActionPreventsReplay(t *testing.T) {
+	fake := &fakeOpenAIResponses{
+		prelude: []string{`{"type":"response.output_item.done","item":{"type":"mcp_call","id":"mcp_1","status":"completed","output":"saved"}}`},
+		replies: []string{fakeEncryptedRefusal},
+	}
+	rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) { cfg.LLMPlugins = []schemas.LLMPlugin{rule} })
+	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, "invalid_encrypted_content")
+	require.NotContains(t, msg, "saved")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Len(t, fake.wsBodies, 1)
+	require.Empty(t, fake.httpBodies)
+}
+
+// A cache can return the whole object. A streaming client still needs the
+// lifecycle and the delivered items, and no upstream should see this turn.
+func TestResponsesWSLocalAnswer(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{billed: new([]string)}, answer: &schemas.BifrostResponsesResponse{
+		ID: schemas.Ptr("resp_cached"), Status: schemas.Ptr(schemas.ResponsesResponseStatusCompleted),
+		ExtraFields: schemas.BifrostResponseExtraFields{RawRequest: "PRIVATE-REQUEST", RawResponse: "PRIVATE-REPLY"},
+		Output: []schemas.ResponsesMessage{{ID: schemas.Ptr("msg_local"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesOutputMessageContentTypeRefusal, ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: "first block"}},
+			{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("useful text")},
+		}}}},
+	}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+	})
+	session.SetResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, schemas.Ptr("key-a"), nil, "")
+	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	for _, event := range []string{"response.created", "response.output_item.added", "response.content_part.added", "response.content_part.done", "response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"} {
+		select {
+		case msg := <-relayed:
+			require.Contains(t, msg, `"type":"`+event+`"`)
+			require.NotContains(t, msg, "PRIVATE")
+			if event == "response.output_text.delta" {
+				require.Contains(t, msg, "useful text")
+				require.Contains(t, msg, `"content_index":1`)
+			}
+			if event != "response.created" {
+				require.Contains(t, msg, "msg_local")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s from local answer", event)
+		}
+	}
+	require.NotNil(t, session.ResponsesPreference(schemas.OpenAI, "shared", nil).RefusedOn)
+	require.Equal(t, int32(1), rule.finished.Load())
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Empty(t, fake.wsBodies)
+	require.Empty(t, fake.httpBodies)
+}
+
 func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 	for _, bridge := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bridge=%t", bridge), func(t *testing.T) {
@@ -730,7 +868,10 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 			var setup fasthttp.RequestCtx
 			setup.Request.SetRequestURI("/v1/responses?target=shared")
 			headers := captureSessionHeaders(&setup)
-			first := `{"type":"response.create","model":"alias","store":false,"input":"hello"}`
+			first := `{"type":"response.create","model":"alias","store":false,"discard":true,"input":[
+				{"type":"reasoning","encrypted_content":"opaque","summary":[],"id":"rs_original","vendor_field":{"v":1}},
+				{"type":"message","role":"user","content":"ORIGINAL"}
+			]}`
 			turns := []string{first}
 			if !bridge {
 				// Only the continuation needs the old primary. No session header is needed.
@@ -741,16 +882,28 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 				require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
 			}
 			require.Equal(t, len(turns), rule.calls)
+			require.Equal(t, int32(len(turns)), rule.admitted.Load(), "a change of transport is still the same attempt")
+			require.Equal(t, rule.admitted.Load(), rule.finished.Load(), "each admission ends exactly once")
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
+			checkAdmission := func(body string) {
+				require.NotContains(t, body, "ORIGINAL")
+				require.NotContains(t, body, "discard")
+				require.Contains(t, body, "edited")
+				require.Contains(t, body, "prepended")
+				require.Contains(t, body, "new policy")
+			}
 			if bridge {
 				require.Empty(t, fake.wsBodies)
 				require.Len(t, fake.httpBodies, 1)
 				require.Contains(t, fake.httpBodies[0], `"model":"deployed-b"`)
+				checkAdmission(string(fake.httpBodies[0]))
 				return
 			}
 			require.Empty(t, fake.httpBodies)
 			require.Len(t, fake.wsBodies, 4)
+			checkAdmission(string(fake.wsBodies[0]))
+			require.Contains(t, fake.wsBodies[0], `"vendor_field"`, "keep untouched history in its original format")
 			for i, want := range []string{"deployed-b", "deployed-b", "deployed-b", "other"} {
 				require.Contains(t, fake.wsBodies[i], `"model":"`+want+`"`)
 			}
