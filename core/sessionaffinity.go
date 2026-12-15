@@ -48,6 +48,7 @@ type sessionResolution struct {
 	reference          schemas.Route // exact owner of an earlier response or tool turn
 	scope              replayScope   // fixed before selecting the route or arming a fallback timer
 	unavailable        bool          // a referenced placement is no longer offered
+	local              bool          // a plugin answered without dispatch
 }
 
 // sessionAffinity is the session affinity Bifrost ships, installed when the configuration
@@ -195,6 +196,16 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 	return schemas.Key{}, false
 }
 
+// A cached answer has no serving route, even if a previous attempt on
+// this context selected a key. Only mark a successful short circuit.
+func markLocalAnswer(ctx *schemas.BifrostContext) {
+	if schemas.IsSessionAffinityActive(ctx) {
+		r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+		r.local = true
+		ctx.SetValue(sessionAffinityResolvedKey, r)
+	}
+}
+
 // IsPlacedReplay reports whether affinity is resolving a stateful continuation.
 func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
@@ -221,7 +232,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 
 	// Continuing an earlier branch must not move the latest session preference.
-	if resolved.reference.Provider != "" {
+	if resolved.local || resolved.reference.Provider != "" {
 		return
 	}
 	// A refused continuation neither moves nor refreshes its placement.
@@ -346,6 +357,9 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 		return
 	}
 	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct {
+		return
+	}
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
 		return
 	}
 	owner, err := sonic.MarshalString(served)
@@ -527,6 +541,10 @@ func setRoutingPin(ctx *schemas.BifrostContext, keyID string) {
 // request carried a direct key, which the caller reads before the first fallback clears it.
 func (bifrost *Bifrost) observeSessionOutcome(ctx *schemas.BifrostContext, requested schemas.Route, served *schemas.Route, fallback, directKey bool, err *schemas.BifrostError) {
 	if !schemas.IsSessionAffinityActive(ctx) {
+		return
+	}
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
+		bifrost.sessionAffinity.Observe(ctx, requested, schemas.RouteOutcome{})
 		return
 	}
 	outcome := schemas.RouteOutcome{Served: served, Fallback: fallback, DirectKey: directKey, Err: err}

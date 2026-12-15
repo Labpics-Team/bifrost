@@ -10,7 +10,8 @@ type Route struct {
 	KeyID    string
 }
 
-// RouteOutcome is how a request ended.
+// RouteOutcome is how a request ended. A plugin that answered locally
+// leaves both Served and Err nil. No provider or key served that request.
 type RouteOutcome struct {
 	// Served is the route that answered, nil when no route did.
 	Served *Route

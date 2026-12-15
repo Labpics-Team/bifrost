@@ -280,3 +280,51 @@ func TestSessionStoredContinuation(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionLocalAnswersDoNotBind(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		u := newScenarioUpstream(t)
+		kv := newMockKVStore()
+		router := &scenarioRouter{route: chainOf(provB, provA)}
+		account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+			provA: {scenarioKey("a", 1)}, provB: {scenarioKey("b", 1)},
+		})
+		client, err := Init(context.Background(), schemas.BifrostConfig{
+			Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError),
+			LLMPlugins: []schemas.LLMPlugin{router, &fallbackAnsweringPlugin{answers: provB}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Shutdown)
+		ctx := sessionCtx("branch")
+		t.Cleanup(ctx.Cancel)
+		run := func() {
+			t.Helper()
+			req := scenarioRequest("", "m", nil)
+			if stream {
+				chunks, e := client.ChatCompletionStreamRequest(ctx, req)
+				if e != nil {
+					t.Fatal(e)
+				}
+				drainChatStream(chunks)
+			} else if _, e := client.ChatCompletionRequest(ctx, req); e != nil {
+				t.Fatal(e)
+			}
+		}
+		run() // B answers locally, no placement.
+		requireSessionState(t, kv, "branch", SessionStateKindRoute, "", "m", "")
+		requireHits(t, u, map[string]int{"sk-a": 0, "sk-b": 0})
+		router.setRoute(chainOf(provA, provB))
+		run() // A actually serves on the same context.
+		key := SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+		_, version, _ := kv.GetWithVersion(key)
+		requireSessionState(t, kv, "branch", SessionStateKindRoute, "", "m", "prov-a/m")
+		u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": "60"}})
+		run() // B answers the fallback locally, leaving A's binding untouched.
+		requireHits(t, u, map[string]int{"sk-a": 2, "sk-b": 0})
+		if _, after, _ := kv.GetWithVersion(key); after != version {
+			t.Fatalf("local fallback moved or refreshed the session, stream=%t", stream)
+		}
+	}
+}

@@ -128,7 +128,7 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 func (a *adaptiveAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
 	// Dispatch consumes its ticket. A continuation refused before dispatch
 	// must leave a sibling's unused check available for the next request.
-	if ctx != nil && outcome.Served == nil && bifrost.IsPlacedReplay(ctx) {
+	if ctx != nil && outcome.Served == nil && (outcome.Err == nil || bifrost.IsPlacedReplay(ctx)) {
 		if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok {
 			a.releaseUnusedProbe(ctx, lease)
 		}

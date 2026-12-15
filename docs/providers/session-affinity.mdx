@@ -64,6 +64,8 @@ A session can have simultaneous branches. For a response reporting `store: true`
 
 Ordinary function declarations, plain reasoning text and cache-control fields alone do not require a fixed credential. Unknown extensions, raw bodies and large payloads stay outside the bounded migration policy. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
 
+A local cache hit cannot bind or refresh a provider or key. A continuation requiring its placement skips local response caching, including similarity search.
+
 Once an injected tool has run, the gateway does not restart the original request on a fallback. Agent continuations keep the serving route and key.
 
 ## Lifecycle of a binding

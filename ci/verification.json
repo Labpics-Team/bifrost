@@ -47,6 +47,7 @@
       "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC"
     ],
     "github.com/maximhq/bifrost/plugins/semanticcache": [
+      "TestPlacedContinuationBypassesResponseCache",
       "TestDirectCachePreservesExactMatching",
       "TestCacheReplayPreservesRawResponsePrecision",
       "TestCacheReplayPreservesResponsesRawResponsePrecision",
@@ -165,6 +166,7 @@
       "TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement",
       "TestSessionStoredContinuation",
       "TestSessionToolReferences",
+      "TestSessionLocalAnswersDoNotBind",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
       "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal",
