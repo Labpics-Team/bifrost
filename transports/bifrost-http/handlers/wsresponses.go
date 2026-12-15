@@ -267,28 +267,6 @@ func isServedResponsesTurn(t schemas.ResponsesStreamResponseType) bool {
 	return t == schemas.ResponsesStreamResponseTypeCompleted || t == schemas.ResponsesStreamResponseTypeIncomplete
 }
 
-// isEncryptedReasoningRefusalEvent reports whether an upstream WS event is OpenAI's refusal of a
-// replayed reasoning item it cannot decrypt for this key's organization.
-func isEncryptedReasoningRefusalEvent(data []byte) bool {
-	if providerUtils.GetJSONField(data, "error.code").String() != "invalid_encrypted_content" {
-		return false
-	}
-	// A standalone refusal contains only protocol diagnostics. An
-	// additional field may be a receipt the typed decoder does not know.
-	var envelope map[string]json.RawMessage
-	if sonic.Unmarshal(data, &envelope) != nil {
-		return false
-	}
-	for field := range envelope {
-		switch field {
-		case "type", "error", "status", "status_code", "sequence_number", "event_id", "request_id":
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // tryNativeWSUpstream attempts to forward the event to a native WS upstream connection.
 // Returns true if the event was handled (successfully or with error sent to client).
 // Returns false if the provider doesn't support WS and we should fall back to HTTP bridge.
@@ -343,12 +321,11 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		writeWSBifrostError(session, failure)
 	}
 	if enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); !configured || enabled {
-		pref := session.ResponsesPreference(req.Provider, req.Model)
-		// A socket-local response ID continues on its connection, even
-		// when the caller changes models.
-		if req.UsesStoredContext() {
-			pref.OtherModel = false
+		var previous *string
+		if req.Params != nil {
+			previous = req.Params.PreviousResponseID
 		}
+		pref := session.ResponsesPreference(req.Provider, req.Model, previous)
 		ctx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
 	}
 	key, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
@@ -521,8 +498,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
 		// Only a standalone protocol rejection can take the HTTP recovery path.
 		// A failed job may include both an error and a completed tool call.
-		if !forwardedAny && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError &&
-			isEncryptedReasoningRefusalEvent(data) {
+		if !forwardedAny && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError && streamResp.Response == nil &&
+			providerUtils.GetJSONField(data, "error.code").String() == "invalid_encrypted_content" && openai.IsResponsesRefusal(streamResp, data) {
 			logger.Warn("upstream WS refused replayed encrypted reasoning for %s/%s, retrying through the HTTP bridge", req.Provider, req.Model)
 			closeUpstream()
 			return false
@@ -574,10 +551,19 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 		if isTerminal {
 			session.MarkResponsesTurnCompleted()
-			h.trackResponseID(session, data)
 			served := isServedResponsesTurn(streamResp.Type)
-			if served || wsTurnRefused(streamResp, data) {
-				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID}, !served)
+			route := schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID}
+			if served {
+				var local string
+				if reply := streamResp.Response; reply != nil && reply.ID != nil {
+					session.SetLastResponseID(*reply.ID)
+					if reply.Store != nil && !*reply.Store || store != nil && !*store {
+						local = *reply.ID
+					}
+				}
+				session.SetResponsesTurn(route, false, local)
+			} else if wsTurnRefused(streamResp, data) {
+				session.SetResponsesTurn(route, true, "")
 			}
 			return true
 		}
@@ -587,16 +573,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 // A provider refusal releases only the socket preference for the next turn.
 // The client receives the original frame and decides whether to send another.
 func wsTurnRefused(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
-	if event.Response.HasCommittedOutput() {
+	if !openai.IsResponsesRefusal(event, data) {
 		return false
 	}
-	failure := openai.ResponsesFailure(event.Response)
-	if failure == nil {
-		failure = openai.ResponsesFailure(&schemas.BifrostResponsesResponse{Error: event.Error})
-	}
-	if failure == nil {
-		return false
-	}
+	failure := openai.ResponsesStreamFailure(event)
 	if status := int(providerUtils.GetJSONField(data, "status").Int()); status >= 400 && status < 600 {
 		failure.StatusCode = &status
 	}
@@ -780,18 +760,6 @@ func isTerminalStreamType(t schemas.ResponsesStreamResponseType) bool {
 		return true
 	}
 	return false
-}
-
-// trackResponseID extracts and stores the response ID from terminal events.
-func (h *WSResponsesHandler) trackResponseID(session *bfws.Session, data []byte) {
-	var envelope struct {
-		Response struct {
-			ID string `json:"id"`
-		} `json:"response"`
-	}
-	if err := sonic.Unmarshal(data, &envelope); err == nil && envelope.Response.ID != "" {
-		session.SetLastResponseID(envelope.Response.ID)
-	}
 }
 
 // createBifrostContextFromHeaders builds a BifrostContext from captured session setup headers.
@@ -992,7 +960,7 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 			}
 			if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" &&
 				isServedResponsesTurn(chunk.BifrostResponsesStreamResponse.Type) {
-				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: keyID}, false)
+				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: keyID}, false, "")
 			}
 		}
 	}

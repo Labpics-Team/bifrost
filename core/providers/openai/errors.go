@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -17,14 +18,12 @@ type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
 // apparently empty stream, eligible for another POST on a different route.
 func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	result := gjson.ParseBytes(data)
-	if response := result.Get("response"); response.IsObject() {
-		result = response
+	for _, payload := range []gjson.Result{result.Get("response"), result} {
+		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
+			return unknownResponsesResult(id.Str)
+		}
 	}
-	id := result.Get("id")
-	if !id.Exists() && !result.Get("output").Exists() && !result.Get("item").Exists() && !result.Get("delta").Exists() {
-		return nil
-	}
-	return unknownResponsesResult(id.Str)
+	return nil
 }
 
 func unknownResponsesResult(id string) *schemas.BifrostError {
@@ -58,12 +57,44 @@ func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostE
 	return failure
 }
 
-// A provider may send a rejection or an already executed tool in the very
-// first response.failed event. Only the former is an ordinary startup error.
-func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse) (terminal bool, err *schemas.BifrostError) {
+// ResponsesStreamFailure reports the terminal error even when the response
+// also carries work that must be delivered to the caller.
+func ResponsesStreamFailure(event *schemas.BifrostResponsesStreamResponse) *schemas.BifrostError {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
-		if !event.Response.HasCommittedOutput() {
+		return responsesStreamError(event)
+	default:
+		return ResponsesFailure(event.Response)
+	}
+}
+
+// IsResponsesRefusal recognizes a protocol rejection before any output.
+// A receipt can accompany the error on the event itself, even under a
+// field the typed decoder doesn't know. Inspect only the two error events.
+func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
+	if (event.Type != schemas.ResponsesStreamResponseTypeFailed && event.Type != schemas.ResponsesStreamResponseTypeError) || event.Response.HasCommittedOutput() {
+		return false
+	}
+	frame := gjson.ParseBytes(data)
+	bare := frame.IsObject()
+	frame.ForEach(func(name, value gjson.Result) bool {
+		switch name.Str {
+		case "type", "error", "response", "code", "message", "param", "status", "status_code", "headers", "sequence_number", "event_id", "request_id":
+		case "usage":
+			var usage schemas.ResponsesResponseUsage
+			bare = json.Unmarshal([]byte(value.Raw), &usage) == nil && !(&schemas.BifrostResponsesResponse{Usage: &usage}).HasCommittedOutput()
+		default:
+			bare = value.Type == gjson.Null || value.IsArray() && value.Get("#").Int() == 0
+		}
+		return bare
+	})
+	return bare
+}
+
+func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data []byte) (terminal bool, err *schemas.BifrostError) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if IsResponsesRefusal(event, data) {
 			return true, responsesStreamError(event)
 		}
 		return true, nil

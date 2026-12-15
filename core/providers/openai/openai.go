@@ -2557,7 +2557,7 @@ func HandleOpenAIResponsesStreaming(
 				response.Response.Usage.PreserveTokenCountZeros(data, "response.usage.input_tokens", "response.usage.output_tokens")
 			}
 
-			terminal, failure := responsesStreamOutcome(&response)
+			terminal, failure := responsesStreamOutcome(&response, data)
 			if failure != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, failure, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)

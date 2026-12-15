@@ -740,6 +740,49 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 	require.NotContains(t, fake.wsBodies[1], "fallbacks")
 }
 
+func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
+	store, err := kvstore.New(kvstore.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"example"}}}
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, headers)
+	defer cancel()
+	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-b"))
+
+	fake := &fakeOpenAIResponses{replies: []string{
+		`{"type":"response.completed","response":{"id":"resp_local","store":false}}`,
+		`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+	}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.KVStore = store
+		cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+			return keys[0], nil
+		}
+	})
+	const next = `{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":false,"input":"more"}`
+	for i, frame := range []string{
+		`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`,
+		next, next,
+		`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`,
+	} {
+		before := session.Upstream()
+		h.handleResponseCreate(session, headers, []byte(frame))
+		msg := awaitTerminalWSMessage(t, relayed)
+		if i == 1 {
+			require.Contains(t, msg, "rate_limit_exceeded")
+		} else {
+			require.Contains(t, msg, "response.completed")
+		}
+		if i == 2 {
+			require.Same(t, before, session.Upstream())
+		}
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b"}, fake.wsAuth)
+	require.Empty(t, fake.httpBodies)
+}
+
 func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 	for _, tc := range []struct{ name, reply, want string }{
 		{"disconnect", "", "upstream_connection_error"},

@@ -386,7 +386,7 @@ func (provider *OpenAIProvider) ResponsesRetrieveStream(ctx *schemas.BifrostCont
 				response.ExtraFields.RawResponse = jsonData
 			}
 
-			terminal, failure := responsesStreamOutcome(&response)
+			terminal, failure := responsesStreamOutcome(&response, data)
 			if failure != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, failure, nil, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, provider.logger, postHookSpanFinalizer)

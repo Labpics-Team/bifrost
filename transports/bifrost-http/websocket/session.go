@@ -39,6 +39,7 @@ type Session struct {
 
 	responsesRoute   schemas.Route
 	responsesRefused bool
+	localResponseID  string // store:false, valid only on the current upstream connection
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
@@ -229,6 +230,9 @@ func (s *Session) SetUpstream(conn *UpstreamConn) {
 	if s.upstream != nil && s.upstream != conn {
 		s.upstream.Close()
 	}
+	if s.upstream != conn {
+		s.localResponseID = ""
+	}
 	s.upstream = conn
 }
 
@@ -270,20 +274,29 @@ func (s *Session) MarkResponsesTurnCompleted() {
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
-	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, false)
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, false, "")
 }
 
 // SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
-func (s *Session) SetResponsesTurn(route schemas.Route, refused bool) {
+func (s *Session) SetResponsesTurn(route schemas.Route, refused bool, localID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.responsesRoute, s.responsesRefused = route, refused
+	if !refused {
+		s.localResponseID = localID
+	}
 }
 
 // ResponsesPreference consumes a refusal on the next matching turn only.
-func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model string) schemas.WebSocketKeyPreference {
+func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model string, previous *string) schemas.WebSocketKeyPreference {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Moving a socket-only response after a temporary refusal would close
+	// the only connection that can continue it. Admission still wins.
+	if previous != nil && *previous != "" && *previous == s.localResponseID &&
+		s.upstream != nil && !s.upstream.IsClosed() && s.upstream.Provider() == provider {
+		return schemas.WebSocketKeyPreference{KeyID: s.upstream.KeyID()}
+	}
 	r := s.responsesRoute
 	if r.Provider != provider || s.responsesRefused && r.Model != model {
 		return schemas.WebSocketKeyPreference{}

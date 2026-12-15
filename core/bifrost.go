@@ -6081,7 +6081,7 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 func observedAttemptError(result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
 	if err == nil && result != nil {
 		if event := result.ResponsesStreamResponse; event != nil {
-			return openai.ResponsesFailure(event.Response)
+			return openai.ResponsesStreamFailure(event)
 		}
 		return openai.ResponsesFailure(result.ResponsesResponse)
 	}
@@ -6249,6 +6249,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	// Try the primary provider first
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
+	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6494,6 +6495,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 	// Try the primary provider first
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
+	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
