@@ -69,7 +69,7 @@ class Fixture:
     def start(self):
         self.generation += 1
         self.log = (self.app_dir / f"server-{self.generation}.log").open("w", encoding="utf-8")
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.app_dir), "TMPDIR": str(self.app_dir)}
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.app_dir), "TMPDIR": str(self.app_dir)}
         self.process = subprocess.Popen([str(self.binary), "--app-dir", str(self.app_dir), "--port", str(self.args.port), "--host", "127.0.0.1", "--log-level", "info"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 90
         local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -237,7 +237,13 @@ def handler_for(fixture):
                 failure = body.get("failure", 0)
                 if failure not in (0, 401, 404, 429, 503):
                     return self.send_json({"error": "unsupported test response"}, 400)
-                fixture.outcomes = deque(body.get("outcomes", []))
+                outcomes = body.get("outcomes", [])
+                if not isinstance(outcomes, list) or any(outcome not in (
+                    "success", "reject", "no_access", "invalid", "empty", "unknown", "error", "transformed",
+                    "receipt", "unreadable", "background", "truncated", "missing", "partial", 401, 429, 503,
+                ) for outcome in outcomes):
+                    return self.send_json({"error": "unsupported test outcome"}, 400)
+                fixture.outcomes = deque(outcomes)
                 fixture.failure = failure
                 return self.send_json({"failure": fixture.failure})
             if self.path == "/_fixture/restart":

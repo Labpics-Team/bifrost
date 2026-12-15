@@ -80,7 +80,7 @@ enabled = false
 """)
 
         def invoke(*args, expect_block=False):
-            env = {"HOME": home, "CODEX_HOME": home, "PATH": os.environ["PATH"], "TMPDIR": str(root / "tmp")}
+            env = {"HOME": home, "CODEX_HOME": home, "PATH": os.environ.get("PATH", os.defpath), "TMPDIR": str(root / "tmp")}
             result = subprocess.run([cli, "exec", *args], env=env, cwd=work, capture_output=True, timeout=60, text=True)
             events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
             if expect_block:
@@ -109,7 +109,7 @@ enabled = false
         if pool() != remaining:
             raise AssertionError("The deleted key reappeared or the remaining key changed")
         resumed = invoke("resume", *flags, thread, "Continue from the test receipt. Do not repeat the action.")
-        if len(calls) != 3 or calls[-1][0] == removed or "RESUME-OK" not in str(resumed):
+        if len(calls) != 3 or calls[-1][0] not in remaining or "RESUME-OK" not in str(resumed):
             raise AssertionError("One request using the remaining key must complete the original thread")
         executions = [e for e in first + blocked + resumed if e["type"] == "item.completed" and e["item"]["type"] == "command_execution"]
         history = calls[-1][1]["input"]

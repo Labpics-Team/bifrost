@@ -29,6 +29,7 @@ from formats import (
     configure,
     destination,
     handler,
+    tool_references,
     turn,
     values,
     verify_wire,
@@ -341,7 +342,6 @@ def buffered_calls(binary):
     # adapter has to translate whole JSON to events for a different client.
     calls = []
     tools = [(f"call_{i}", f"name_{i}", {"key": i}) for i in (3, 4)]
-    expected = [(n, a) for _, n, a in tools]
 
     def upstream(base):
         class Provider(handler(base, calls, buffered=True)):
@@ -370,35 +370,41 @@ def buffered_calls(binary):
             calls.clear()
             requests.clear()
             frames = []
-            error = False
+            error = None
             case = (route, provider, True, 0, False, "decision-17")
             try:
                 frames.extend(dispatch(case))
-            except (openai.APIError, anthropic.APIError, genai.errors.APIError):
-                error = True
+            except (openai.APIError, anthropic.APIError, genai.errors.APIError) as exc:
+                error = exc
             context = route, provider, failed, len(requests), len(calls)
             require(len(requests) == 1 and not verify_wire(case, calls), context)
             if route.endswith("/completions"):
                 choices = [c for e in frames for c in e.choices]
                 items = [t for c in choices for t in c.delta.tool_calls or []]
                 require([t.index for t in items] == [0, 1], context)
-                received = [(t.function.name, json.loads(t.function.arguments)) for t in items]
+                received = [(t.id, t.function.name, json.loads(t.function.arguments)) for t in items]
                 finished = any(c.finish_reason == "tool_calls" for c in choices)
             elif route.endswith("/responses"):
-                received = [(e.item.name, json.loads(e.item.arguments)) for e in frames if e.type == "response.output_item.done"]
+                received = [(e.item.call_id, e.item.name, json.loads(e.item.arguments)) for e in frames if e.type == "response.output_item.done"]
                 finished = clean_stop("openai", frames)
-                if not failed:
-                    require([(t.name, json.loads(t.arguments)) for t in frames[-1].response.output] == expected, context)
+                if not error:
+                    terminal = frames[-1]
+                    require(terminal.type == ("response.failed" if failed else "response.completed"), context)
+                    require([(t.call_id, t.name, json.loads(t.arguments)) for t in terminal.response.output] == received, context)
+                    error = terminal.response.error
             elif route.endswith("/messages"):
                 items = {e.index: e.content_block for e in frames if e.type == "content_block_start"}
-                received = [(t.name, json.loads("".join(e.delta.partial_json for e in frames
+                received = [(t.id, t.name, json.loads("".join(e.delta.partial_json for e in frames
                              if e.type == "content_block_delta" and e.index == index))) for index, t in items.items()]
                 finished = any(e.type == "message_delta" and e.delta.stop_reason == "tool_use" for e in frames)
             else:
-                received = [(p.function_call.name, p.function_call.args) for e in frames for c in e.candidates or []
+                received = [(p.function_call.id, p.function_call.name, p.function_call.args) for e in frames for c in e.candidates or []
                             if c.content for p in c.content.parts or [] if p.function_call]
                 finished = clean_stop("gemini", frames)
-            require(received == expected and finished != failed and (failed or not error), (context, received, finished, error))
+                require(not any(e.prompt_feedback for e in frames), context)
+                if failed:
+                    require(isinstance(error, genai.errors.APIError) and error.code >= 500, (context, error))
+            require(received == tools and finished != failed and bool(error) == failed, (context, received, finished, error))
     print("Parallel tool calls across SDKs", count, flush=True)
 
 
@@ -732,15 +738,18 @@ def javascript(binary):
                             "ai@7.1.5", "@ai-sdk/openai@4.0.134", "@ai-sdk/openai-compatible@3.0.105",
                             "@ai-sdk/anthropic@4.0.120", "@ai-sdk/google@4.0.139", "zod@4.6.7"], check=True, timeout=180)
             run = subprocess.run(["node", "--input-type=module", "-", str(port), *PROVIDERS],
-                                 input=script.read_text(), cwd=tmp, env={"PATH": os.environ["PATH"], "HOME": tmp},
+                                 input=script.read_text(), cwd=tmp, env={"PATH": os.environ.get("PATH", os.defpath), "HOME": tmp},
                                  text=True, stdout=subprocess.PIPE, timeout=240, check=True)
     records = [json.loads(s) for s in run.stdout.splitlines()]
     require(len(records) == len(calls) == 5 * len(PROVIDERS) * 4, (len(records), len(calls)))
     for case, (path, body) in zip(records, calls, strict=True):
         require(not destination(path, body, case["target"]), case)
+        require(bool(body.get("stream") or ":streamGenerateContent" in path) == case["stream"], case)
         markers = ["policy-17", "decision-17"]
         if case["history"]:
             markers.extend(["arg-17", "receipt-17"])
+            ids = [item.get(field) for item, field in tool_references(path, body)]
+            require(ids == ["call_0", "call_0"], (case, ids))
         wire = list(values(body))
         require(all(any(token in value for value in wire) for token in markers), case)
         if case["source"] in ("responses", "chat") and case["target"] in ("openai", "relay", "local"):

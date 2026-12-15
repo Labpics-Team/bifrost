@@ -357,7 +357,7 @@ available for embedding. Compare against both the previous release and a
 fixed known-good release to catch gradual drift. Keep host load comparable.
 The following checks start their own gateways on loopback. The Python standard
 library is enough for the first four commands. The SDK runs install pinned test
-packages with uv or npm, and the CLI run uses a temporary home and a local
+packages with uv or npm (Node 22 or later for `--javascript`), and the CLI run uses a temporary home and a local
 `printf` command.
 
 ```sh
@@ -383,7 +383,8 @@ continuation before dispatch, then upgrades the same database and client thread.
 healthy pool with `--rpm 0`. Capacity comes from the simulated quotas. A useful
 turn needs intact history, the expected answer and cache accounting, and a
 complete response. Compare the number of attempts per useful turn, recovery
-after refusal, throughput by phase and p95 from scheduled arrival. The SDK
+after refusal and throughput by phase. Scheduled p95 includes the wait from
+planned arrival; saturation p95 starts when a worker takes the request. The SDK
 benchmark measures multiple open WebSockets with the same amount of text
 split into 10 or 800 messages. Runs alternate order. The paired sign test
 reports regressions separately from comparisons with too few non-tied pairs.

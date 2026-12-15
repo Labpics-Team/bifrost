@@ -27,13 +27,15 @@ runtime = runpy.run_path(str(Path(__file__).with_name("runtime-fixture.py")))
 ADMIN = "Basic " + base64.b64encode(b"adaptive-test:adaptive-test-password").decode()
 
 
-def request(port, path, body=None, headers=None, method=None):
+def request(port, path, body=None, headers=None, method=None, *, response_headers=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         connection.request(method or ("GET" if body is None else "POST"), path,
                            None if body is None else json.dumps(body, ensure_ascii=False).encode(),
                            {"Content-Type": "application/json", **(headers or {})})
         response = connection.getresponse()
+        if response_headers is not None:
+            response_headers.update((key.lower(), value) for key, value in response.getheaders())
         return response.status, response.read().decode()
     finally:
         connection.close()
@@ -121,14 +123,17 @@ def useful(reply, tag, stream):
     try:
         if stream:
             events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:") and line[5:].strip() != "[DONE]"]
-            if not events or events[-1]["type"] != "response.completed":
+            if not events or events[-1]["type"] != "response.completed" or any(
+                e.get("error") or e["type"] in ("error", "response.failed", "response.incomplete", "response.completed")
+                for e in events[:-1]
+            ):
                 return False
             if "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") != tag:
                 return False
             result = events[-1]["response"]
         else:
             result = json.loads(body)
-        return (result["status"] == "completed" and result["output"][0]["content"][0]["text"] == tag
+        return (not result.get("error") and result["status"] == "completed" and result["output"][0]["content"][0]["text"] == tag
                 and result["usage"]["input_tokens_details"]["cached_tokens"] == 1024)
     except (ValueError, KeyError, TypeError, IndexError):
         return False
@@ -140,7 +145,6 @@ def measure(binary, args, retries, seed, adaptive):
     calls = collections.defaultdict(list)
     lost = collections.Counter()
     expected = {}
-    limit = {}
     report = collections.Counter()
     problems = []
     latencies = []
@@ -164,7 +168,7 @@ def measure(binary, args, retries, seed, adaptive):
             def serve_responses(self, key, body):
                 tag = body["input"][-1]["content"]
                 with lock:
-                    want = expected[tag]
+                    want, limit = expected[tag]
                     missing = [k for k, v in want.items() if body.get(k, False if k == "stream" else None) != v]
                     lost.update(missing)
                     allowed = limit[key] > 0 and limit["group"] > 0
@@ -177,17 +181,22 @@ def measure(binary, args, retries, seed, adaptive):
                 return self.send_json({"error": {"message": "Quota window full", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}, 429)
         return Provider
 
-    def arrive(tag, session, slot, planned):
+    def arrive(tag, session, slot, planned, limit):
         if step:
             time.sleep(max(0, planned - time.monotonic()))
-        else:  # Saturation: fixed concurrency and no arrival-rate ceiling.
-            planned = time.monotonic()
+        began = time.monotonic()
+        if not step:  # Saturation: fixed concurrency and no arrival-rate ceiling.
+            planned = began
         payload = history(session, tag, slot % 2 == 0, padding)
-        expected[tag] = {**payload, "model": "test-model"}
+        with lock:
+            expected[tag] = {**payload, "model": "test-model"}, limit
         path = "/openai/v1/responses" if slot % 4 < 2 else "/v1/responses"
         reply = request(port, path, payload, {headers[slot % len(headers)]: session})
-        latency = time.monotonic() - planned
-        return tag, session, useful(reply, tag, payload["stream"]), latency
+        ended = time.monotonic()
+        with lock:
+            trace = calls.pop(tag, [])
+            expected.pop(tag)
+        return tag, session, useful(reply, tag, payload["stream"]), trace, planned, began, ended
 
     with gateway(binary, configure, handler) as port, concurrent.futures.ThreadPoolExecutor(args.clients) as pool:
         cfg = admin(port, "adaptive-routing/config")
@@ -195,34 +204,40 @@ def measure(binary, args, retries, seed, adaptive):
         admin(port, "adaptive-routing/config", cfg, "PUT")
         started = time.monotonic()
         windows = [WINDOWS[0]] * 6 if args.steady else WINDOWS
-        for index, (phase, a, b, group) in enumerate(windows):
-            window_start = time.monotonic()
+        # A late reply cannot delay the next window or spend its quota.
+        schedule = []
+        for index, (_, a, b, group) in enumerate(windows):
             limit = {"failure": a, "healthy": b, "group": group}
-            capacity = min(60, a + b, group)
-            totals = collections.Counter(demand=60, capacity=capacity)
-            refused = set()
             pending = []
             for n, slot in enumerate(rng.sample(range(60), 60)):
                 tag = f"result-{index}-{slot}"
                 session = f"worker-{slot}" if slot < 40 else f"new-{index}-{slot}"
                 planned = started + (60 * index + n) * step
-                pending.append(pool.submit(arrive, tag, session, slot, planned))
+                pending.append(pool.submit(arrive, tag, session, slot, planned, limit))
+            schedule.append(pending)
+        for index, (phase, a, b, group) in enumerate(windows):
+            capacity = min(60, a + b, group)
+            totals = collections.Counter(demand=60, capacity=capacity)
+            refused = set()
+            window_start, window_end = math.inf, 0
+            pending = schedule[index]
             for future in pending:
-                tag, session, delivered, latency = future.result()
+                tag, session, delivered, trace, planned, began, ended = future.result()
+                latency = ended - planned
+                window_start, window_end = min(window_start, planned), max(window_end, ended)
                 latencies.append(latency)
-                trace = calls.pop(tag, [])
-                expected.pop(tag)
                 accepted = sum(ok for _, ok, _ in trace)
                 if not 1 <= len(trace) <= retries + 1 or accepted > 1 or (accepted and not trace[-1][1]):
                     problems.append((tag, "attempts", trace))
                 if len({key for key, _, _ in trace}) != len(trace):
                     problems.append((tag, "same refused key before alternative", trace))
-                if trace and session in warm and trace[0][0] != warm[session]:
-                    problems.append((tag, "moved warm session", trace))
-                if accepted and delivered and session.startswith("worker-"):
-                    warm[session] = trace[-1][0]
-                else:
-                    warm.pop(session, None)
+                if session.startswith("worker-"):
+                    # Overlapping turns cannot rely on each other's placement.
+                    previous_end, key = warm.get(session, (0, None))
+                    if began >= previous_end and trace and key and trace[0][0] != key:
+                        problems.append((tag, "moved warm session", trace))
+                    owner = trace[-1][0] if began >= previous_end and accepted and delivered else None
+                    warm[session] = max(previous_end, ended), owner
                 if accepted != int(delivered):
                     problems.append((tag, "delivery", trace))
                 intact = delivered and all(ok for _, _, ok in trace)
@@ -247,7 +262,7 @@ def measure(binary, args, retries, seed, adaptive):
             phases[phase] += totals["intact"]
             report.update(totals)
             if args.verbose:
-                seconds = max(step * 60, time.monotonic() - window_start)
+                seconds = max(step * 60, window_end - window_start)
                 print(json.dumps({"phase": phase, "window": index, "useful_rpm": round(60 * totals["intact"] / seconds, 1),
                                   **totals}), flush=True)
         elapsed = max(time.monotonic() - started, step * report["demand"])
@@ -339,8 +354,10 @@ def streams(binary, idle):
             response = conn.getresponse()
             for chunk in response:
                 pieces.append(chunk)
-                if first is None and b"response.output_text.delta" in chunk:
-                    first = time.monotonic() - started
+                if first is None and chunk.startswith(b"data:") and chunk[5:].strip() != b"[DONE]":
+                    event = json.loads(chunk[5:])
+                    if event.get("type") == "response.output_text.delta" and event.get("delta") == mode:
+                        first = time.monotonic() - started
         finally:
             conn.close()
         end = time.monotonic()

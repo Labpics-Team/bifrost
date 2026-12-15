@@ -203,6 +203,28 @@ def destination(path, body, provider, model=None):
         return "wrong model"
 
 
+def tool_references(path, body):
+    # Inspect the fields a provider uses, not matching strings in metadata.
+    for item in body.get("input", []):
+        if item.get("type") in ("function_call", "function_call_output"):
+            yield item, "call_id"
+    for message in body.get("messages", []):
+        if path.endswith("/messages"):
+            for block in message.get("content", []):
+                if isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result"):
+                    yield block, "id" if block["type"] == "tool_use" else "tool_use_id"
+        else:
+            for tool in message.get("tool_calls", []):
+                yield tool, "id"
+            if message.get("role") == "tool":
+                yield message, "tool_call_id"
+    for content in body.get("contents", []):
+        for part in content.get("parts", []):
+            for kind in ("functionCall", "functionResponse"):
+                if kind in part:
+                    yield part[kind], "id"
+
+
 def verify_wire(case, upstream):
     route, provider, stream, depth, cache, token = case
     if len(upstream) != 1:
@@ -228,7 +250,7 @@ def verify_wire(case, upstream):
     actual = [v for v in fields if token in v]
     if expected != actual:
         return "history"
-    ids = [v for v in fields if v.startswith("call_")]
+    ids = [item.get(field) for item, field in tool_references(path, body)]
     if ids != [f"call_{i}" for i in range(depth) for _ in range(2)] or fields.count("lookup") != depth * (2 if provider == "gemini" else 1):
         return "tool correlation"
     if provider == "perplexity" and not path.endswith("/chat/completions"):
@@ -274,6 +296,10 @@ def challenge(case, upstream, reply):
     for field in ("input", "messages", "contents"):
         moved.pop(field, None)
     detect("history outside model input", [(path, moved)])
+    changed = copy.deepcopy(body)
+    result, key = list(tool_references(path, changed))[1]
+    result["unrelated"], result[key] = result[key], "unpaired"
+    detect("correct ID in the wrong field", [(path, changed)])
     for name, old, new in (("earlier arguments", "arg-0 ", "bad-0 "), ("lost receipt", "receipt-0 ", ""),
                            ("tool result attached to another call", "call_0", "call_2"), ("tool name", "lookup", "discard")):
         changed = json.loads(json.dumps(body).replace(old, new, 1))
@@ -432,7 +458,10 @@ def ownership(binary):
                     fixture.outcomes.append(outcome)
                 else:
                     fixture.outcomes.extend(["reject"] * (capacity if outcome == "all" else 1))
-                reply = request(port, "/v1/responses", payload, headers)
+                response_headers = {}
+                reply = request(port, "/v1/responses", payload, headers, response_headers=response_headers)
+                if outcome == "unknown" and (reply[0] != 424 or response_headers.get("x-should-retry") != "false"):
+                    raise AssertionError((context, "queued job could be repeated", reply[0], response_headers.get("x-should-retry")))
                 received = list(fixture.requests)
                 count = {"invalid": 1, "once": min(capacity, 2), "all": capacity}.get(outcome, capacity)
                 tried = [r["key"] for r in received[:count]]
