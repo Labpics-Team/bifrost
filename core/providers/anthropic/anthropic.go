@@ -389,6 +389,31 @@ func messageResult(ctx *schemas.BifrostContext, body []byte, response *Anthropic
 	return nil
 }
 
+// A relay can answer a streaming Messages request with the complete
+// message. Use the same bounded JSON reader as other generation endpoints.
+func messageEventReader(ctx *schemas.BifrostContext, resp *fasthttp.Response, reader io.Reader) func() ([]byte, error) {
+	if strings.HasPrefix(strings.ToLower(string(resp.Header.ContentType())), "application/json") {
+		return providerUtils.GetSSEDataReader(ctx, reader).ReadDataLine
+	}
+	events := providerUtils.GetSSEEventReader(ctx, reader)
+	return func() ([]byte, error) {
+		_, data, err := events.ReadEvent()
+		return data, err
+	}
+}
+
+func wholeMessage(ctx *schemas.BifrostContext, data []byte) (*AnthropicMessageResponse, *schemas.BifrostError) {
+	msg := &AnthropicMessageResponse{}
+	_, _, failure := providerUtils.HandleProviderResponseCtx(ctx, data, msg, nil, false, false)
+	if err := messageResult(ctx, data, msg, failure); err != nil {
+		return nil, err
+	}
+	if len(msg.Content) == 0 && msg.StopReason == "" {
+		return nil, providerUtils.UnreadableGenerationResult(msg.ID)
+	}
+	return msg, nil
+}
+
 func recoverMessageEvent(data []byte, event *AnthropicStreamEvent) bool {
 	var usage *AnthropicUsage
 	if providerUtils.RecoverGeneration(data, event, &usage, "message.model", "message.usage") && event.Message != nil {
@@ -1204,7 +1229,7 @@ func HandleAnthropicChatCompletionStreaming(
 		stopCancellation := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), logger)
 		defer stopCancellation()
 
-		sseReader := providerUtils.GetSSEEventReader(ctx, reader)
+		readMessage := messageEventReader(ctx, resp, reader)
 
 		chunkIndex := 0
 
@@ -1275,7 +1300,7 @@ func HandleAnthropicChatCompletionStreaming(
 			if ctx.Err() != nil {
 				return
 			}
-			eventType, eventDataBytes, readErr := sseReader.ReadEvent()
+			eventDataBytes, readErr := readMessage()
 			if readErr != nil {
 				// Recheck context cancellation
 				if ctx.Err() != nil {
@@ -1293,7 +1318,7 @@ func HandleAnthropicChatCompletionStreaming(
 				break
 			}
 			eventData := string(eventDataBytes)
-			if eventType == "" || eventData == "" {
+			if eventData == "" {
 				continue
 			}
 			var event AnthropicStreamEvent
@@ -1311,6 +1336,47 @@ func HandleAnthropicChatCompletionStreaming(
 				}
 				logger.Warn("Failed to parse message_start event: %v", umErr)
 				continue
+			}
+			if event.Type == "message" && chunkIndex == 0 {
+				msg, failure := wholeMessage(ctx, eventDataBytes)
+				if failure != nil {
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+					return
+				}
+				ctx.SetValue(schemas.BifrostContextKeyStreamUsageProvisional, false)
+				result := msg.ToBifrostChatResponse(ctx)
+				if result.Usage != nil {
+					recordAnthropicContainerSession(&result.Usage.ToolUsage, jsonBody, msg.Container)
+				}
+				for i := range result.Choices {
+					if !providerUtils.ChatChoiceToDelta(&result.Choices[i]) {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.UnreadableGenerationResult(msg.ID), responseChan, logger, postHookSpanFinalizer)
+						return
+					}
+				}
+				result.Object = "chat.completion.chunk"
+				if postResponseConverter != nil {
+					if mapped := postResponseConverter(result); mapped != nil {
+						result = mapped
+					}
+				}
+				result.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+				if sendBackRawRequest {
+					providerUtils.ParseAndSetRawRequest(&result.ExtraFields, jsonBody)
+				}
+				if interrupted, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError); interrupted != nil {
+					if !providerUtils.SendInterruptedResult(ctx, postHookRunner, responseChan, postHookSpanFinalizer, result, nil) {
+						interrupted = providerUtils.UnreadableGenerationResult(msg.ID)
+					}
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, interrupted, responseChan, logger, postHookSpanFinalizer)
+					return
+				}
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, result, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
+				return
 			}
 			if event.Type == AnthropicStreamEventTypeMessageStart && event.Message != nil && event.Message.ID != "" {
 				messageID = event.Message.ID
@@ -1892,7 +1958,7 @@ func HandleAnthropicResponsesStream(
 		stopCancellation := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), logger)
 		defer stopCancellation()
 
-		sseReader := providerUtils.GetSSEEventReader(ctx, reader)
+		readMessage := messageEventReader(ctx, resp, reader)
 		chunkIndex := 0
 
 		// Open this stream's prompt-usage presence ledger. Per stream, because
@@ -1963,7 +2029,7 @@ func HandleAnthropicResponsesStream(
 			if ctx.Err() != nil {
 				return
 			}
-			eventType, eventDataBytes, readErr := sseReader.ReadEvent()
+			eventDataBytes, readErr := readMessage()
 			if readErr != nil {
 				// Recheck context cancellation
 				if ctx.Err() != nil {
@@ -1983,7 +2049,7 @@ func HandleAnthropicResponsesStream(
 				break
 			}
 			eventData := string(eventDataBytes)
-			if eventType == "" || eventData == "" {
+			if eventData == "" {
 				continue
 			}
 			if bytes.Contains(eventDataBytes, []byte(`"amazon-bedrock-`)) {
@@ -2005,6 +2071,29 @@ func HandleAnthropicResponsesStream(
 				}
 				logger.Warn("Failed to parse message_start event: %v", umErr)
 				continue
+			}
+			if event.Type == "message" && chunkIndex == 0 {
+				msg, failure := wholeMessage(ctx, eventDataBytes)
+				if failure != nil {
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+					return
+				}
+				ctx.SetValue(schemas.BifrostContextKeyStreamUsageProvisional, false)
+				result := msg.ToBifrostResponsesResponse(ctx)
+				if result.Usage != nil {
+					recordAnthropicContainerSession(&result.Usage.ToolUsage, jsonBody, msg.Container)
+				}
+				if err, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError); err != nil && err.Error != nil {
+					result.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+					result.Error = &schemas.ResponsesResponseError{Message: err.Error.Message}
+				}
+				result.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+				if sendBackRawRequest {
+					providerUtils.ParseAndSetRawRequest(&result.ExtraFields, jsonBody)
+				}
+				providerUtils.SendResponsesEvents(ctx, postHookRunner, responseChan, postHookSpanFinalizer, providerUtils.ResponsesEvents(result), postResponseConverter)
+				return
 			}
 			if event.Message != nil && modelName == "" {
 				modelName = event.Message.Model

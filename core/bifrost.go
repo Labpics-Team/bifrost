@@ -6136,6 +6136,9 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 // The outcome reported to health and affinity is independent of whether
 // the provider returned an HTTP error or a failed job in a valid response.
 func observedAttemptError(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
+	if err == nil && result == nil && ctx != nil {
+		err, _ = ctx.Value(openai.BufferedResponseFailure).(*schemas.BifrostError)
+	}
 	if err == nil && result != nil {
 		if event := result.ResponsesStreamResponse; event != nil {
 			return openai.ResponsesStreamFailure(event)
@@ -6154,10 +6157,16 @@ const bodyDispatchedKey schemas.BifrostContextKey = "bifrost-body-dispatched"
 
 // Even before the first output token a tool may have run or a background
 // job may exist. A streamed request body also cannot be sent twice.
-func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
+func hasWorkToPreserve(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
 	return err != nil && err.ExtraFields.ProviderJob != nil ||
 		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || ctx.Value(bodyDispatchedKey) == true ||
 			ctx.Value(providerUtils.PartialGenerationError) != nil)
+}
+
+// A finished job without output still ends this request. Unlike a tool
+// receipt or a running job it does not pin the next turn to a refused key.
+func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
+	return hasWorkToPreserve(ctx, err) || ctx != nil && ctx.Value(openai.BufferedResponseFailure) != nil
 }
 
 func shouldContinueWithFallbacks(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
@@ -6314,6 +6323,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(providerUtils.PartialGenerationError, nil)
+	ctx.ClearValue(openai.BufferedResponseFailure)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6561,7 +6571,11 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 	}
 	defer func() {
 		if native == nil || !native.handled {
-			bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
+			failure := observedAttemptError(ctx, nil, bifrostErr)
+			if failure != nil {
+				served = nil
+			}
+			bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, failure)
 		}
 	}()
 	stampRequestedRoute(ctx, requested)
@@ -6576,6 +6590,7 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(providerUtils.PartialGenerationError, nil)
+	ctx.ClearValue(openai.BufferedResponseFailure)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -7603,10 +7618,10 @@ func executeRequestWithRetries[T any](
 	// Recovery is local to the credential that rejected the original history.
 	// Keep both forms only if that one recovery was needed.
 	type reasoningRecovery struct {
-		keyID              string
+		key                schemas.Key
 		original, stripped schemas.BifrostRequest
 	}
-	var recovery *reasoningRecovery
+	var pending, recovery *reasoningRecovery
 	defer func() {
 		if thinkingBindingErr != nil {
 			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
@@ -7701,7 +7716,7 @@ func executeRequestWithRetries[T any](
 		// Select / rotate key: always on attempt 0, and again when the previous failure was
 		// tied to the key itself (rate-limit, auth, billing, or permission error). Transient
 		// server errors (5xx, network) keep the same key since they're not per-key problems.
-		if keyProvider != nil && (attempts == 0 || lastWasPerKeyFailure) {
+		if keyProvider != nil && (attempts == 0 || lastWasPerKeyFailure || lastWasEncryptedContentStrip) {
 			if usedKeyIDs == nil {
 				usedKeyIDs = make(map[string]bool)
 			}
@@ -7722,7 +7737,21 @@ func executeRequestWithRetries[T any](
 				}
 			}
 
-			selectedKey, err := keyProvider(usedKeyIDs, deadKeyIDs)
+			var selectedKey schemas.Key
+			var err error
+			if !lastWasEncryptedContentStrip {
+				selectedKey, err = keyProvider(usedKeyIDs, deadKeyIDs)
+				// Let the real selector, including its pool filter, decide when
+				// there are no eligible siblings left for the original request.
+				if pending != nil && (errors.Is(err, errAllKeysDead) || errors.Is(err, errAllKeysFiltered)) {
+					lastWasEncryptedContentStrip = true
+				}
+			}
+			if lastWasEncryptedContentStrip {
+				selectedKey, err = pending.key, nil
+				delete(deadKeyIDs, selectedKey.ID)
+				delete(deadKeyClasses, selectedKey.ID)
+			}
 
 			if keyTracer != nil {
 				if err != nil {
@@ -7874,7 +7903,6 @@ func executeRequestWithRetries[T any](
 				}
 				keyNote = fmt.Sprintf("; %s=%s", rotationNote, currentKey.Name)
 			}
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Retry %d/%d for %s/%s (previous attempt failed: %s%s)", attempts, config.NetworkConfig.MaxRetries+extraAttempts, providerKey, model, routingErrorSummary(bifrostError), keyNote))
 
 			// A context that ends before the retry is dispatched ends the loop: the
 			// worker is freed and the request ends as a cancellation instead of
@@ -7898,12 +7926,20 @@ func executeRequestWithRetries[T any](
 				// The maximum pause bounds willingness to wait, not the provider's
 				// hint. Return its refusal so normal fallback can continue immediately.
 				if remaining > 0 && remaining > waitBudget && ctx.Err() == nil {
+					if pending != nil && !lastWasEncryptedContentStrip {
+						// No dispatch took place. Use this same attempt for
+						// the eligible recovery without shortening the hint.
+						lastWasEncryptedContentStrip = true
+						attempts--
+						continue
+					}
 					ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
 					bifrostError = hint.refusal
 					break
 				}
 				backoff = max(backoff, remaining)
 			}
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Retry %d/%d for %s/%s (previous attempt failed: %s%s)", attempts, config.NetworkConfig.MaxRetries+extraAttempts, providerKey, model, routingErrorSummary(bifrostError), keyNote))
 			if backoff > 0 {
 				logger.Debug("sleeping for %s before retry", backoff)
 				waitCtx := context.WithValue(ctx, schemas.BifrostContextKeySpanID, retryParentSpanID)
@@ -7924,8 +7960,13 @@ func executeRequestWithRetries[T any](
 			}
 		}
 
-		if recovery != nil && currentKey.ID != previousKeyID {
-			if currentKey.ID == recovery.keyID {
+		if lastWasEncryptedContentStrip {
+			recovery, pending = pending, nil
+			*req = recovery.stripped
+			logger.Warn("upstream rejected replayed reasoning for %s/%s; retrying once without unverifiable content", providerKey, model)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+		} else if recovery != nil && currentKey.ID != previousKeyID {
+			if currentKey.ID == recovery.key.ID {
 				*req = recovery.stripped
 			} else {
 				*req = recovery.original
@@ -8218,7 +8259,8 @@ func executeRequestWithRetries[T any](
 		// Without a key provider there is nothing to rotate to, so the failure earns only
 		// the same-key retry it has always earned.
 		shouldRetry := class == schemas.FailureClassTransient || isPerKeyFailure
-		refusedHistory := protectHistory && ExplainHistoryRefusal(bifrostError)
+		refusedHistory := class == schemas.FailureClassCallerFault &&
+			(protectHistory || requestReplayScope(ctx, req, true) != portableInput) && ExplainHistoryRefusal(bifrostError)
 		if refusedHistory {
 			isPerKeyFailure = true
 			shouldRetry = keyProvider != nil
@@ -8286,20 +8328,24 @@ func executeRequestWithRetries[T any](
 		lastWasEncryptedContentStrip = false
 		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
 		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
-		if !protectHistory && !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
-			original := *req
-			if stripUnverifiableReasoning(ctx, req) {
-				recovery = &reasoningRecovery{keyID: currentKey.ID, original: original, stripped: *req}
-				lastWasEncryptedContentStrip = true
-				extraAttempts++
-				shouldRetry = true
-				if isEncryptedReasoningRejection(bifrostError) {
-					logger.Warn("upstream rejected replayed encrypted reasoning content for %s/%s; retrying once without it: %s", providerKey, model, errMessage)
-				} else {
-					logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
-				}
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+		if !protectHistory && (!shouldRetry || refusedHistory) && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
+			stripped := *req
+			if stripUnverifiableReasoning(ctx, &stripped) {
+				// Keep the native one-shot recovery on the key that rejected
+				// the signature, but give eligible peers the full history first.
+				pending = &reasoningRecovery{key: currentKey, original: *req, stripped: stripped}
+				lastWasEncryptedContentStrip = !shouldRetry
 			}
+		}
+		// If another key explicitly refused the work and no ordinary retries
+		// remain, its presence must not cost us the original recovery.
+		if pending != nil && attempts == config.NetworkConfig.MaxRetries+extraAttempts &&
+			(class == schemas.FailureClassRateLimit || class == schemas.FailureClassTransient && bifrostError.StatusCode != nil && *bifrostError.StatusCode == 503) {
+			lastWasEncryptedContentStrip = true
+		}
+		if lastWasEncryptedContentStrip {
+			extraAttempts++
+			shouldRetry = true
 		}
 
 		// A thinking block "bound to a different conversation" is resent once with
@@ -8307,6 +8353,7 @@ func executeRequestWithRetries[T any](
 		// the context is what the provider builders read, for this request only.
 		lastWasThinkingDropBlockRetry = false
 		if !protectHistory && !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+			pending = nil
 			thinkingBindingErr = bifrostError
 			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
 			lastWasThinkingDropBlockRetry = true
@@ -8382,7 +8429,7 @@ func executeRequestWithRetries[T any](
 		// an extra attempt, which makes what would otherwise have been the final attempt
 		// non-terminal; comparing against MaxRetries alone would drop its rotation candidate
 		// and under-report the trail.
-		if lastWasPerKeyFailure && keyProvider != nil && attempts < config.NetworkConfig.MaxRetries+extraAttempts {
+		if keyProvider != nil && attempts < config.NetworkConfig.MaxRetries+extraAttempts {
 			if trail, ok := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord); ok && len(trail) > 0 {
 				pendingRotationAttemptIdx = len(trail) - 1
 			}
@@ -10094,7 +10141,9 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest, original *schemas.BifrostResponsesRequest) (result *schemas.BifrostResponsesResponse, failure *schemas.BifrostError) {
 	defer func() {
 		err, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError)
-		if result == nil || err == nil || err.Error == nil {
+		// Fill in a missing failure after conversion. A job's own error and
+		// status take precedence over the relay's HTTP error.
+		if result == nil || result.Error != nil || err == nil || err.Error == nil {
 			return
 		}
 		result.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)

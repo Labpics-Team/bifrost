@@ -265,7 +265,7 @@ func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 // Save primary evidence before a fallback replaces the attempt trail.
 // This never grants a retry. Only the next turn can make a fresh pick.
 func recordSessionRefusal(ctx *schemas.BifrostContext, poolSize int, err *schemas.BifrostError) {
-	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 || cannotReplay(ctx, err) || cancelledByCaller(err) {
+	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 || hasWorkToPreserve(ctx, err) || cancelledByCaller(err) {
 		return
 	}
 	r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
@@ -307,12 +307,12 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	// A real refusal on B can retire the cross-model suggestion, never
 	// A's working key. A late failure cannot clear a newer success.
 	if resolved.borrowed && resolved.keyID != "" && outcome.Served == nil {
-		if !cannotReplay(ctx, outcome.Err) && (resolved.reselectKey || historyRefused(outcome.Err)) {
+		if !hasWorkToPreserve(ctx, outcome.Err) && (resolved.reselectKey || historyRefused(outcome.Err)) {
 			a.forget(resolved.lastModelKey, resolved.lastModelVersion, "prior model")
 		}
 		return
 	}
-	if outcome.Served == nil && resolved.scope != portableInput && (!resolved.reselectKey || outcome.Err == nil || cannotReplay(ctx, outcome.Err)) {
+	if outcome.Served == nil && resolved.scope != portableInput && (!resolved.reselectKey || outcome.Err == nil || hasWorkToPreserve(ctx, outcome.Err)) {
 		return
 	}
 	if resolved.referenceKey != "" && !outcome.DirectKey {

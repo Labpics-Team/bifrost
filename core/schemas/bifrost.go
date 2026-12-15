@@ -2445,6 +2445,12 @@ func (e *BifrostError) EffectiveHTTPStatus() int {
 	if e == nil {
 		return http.StatusInternalServerError
 	}
+	// The provider status still informs routing and billing. On the
+	// wire, clients must not interpret a partial result as a retryable
+	// rejection (not all SDKs honor x-should-retry).
+	if e.ExtraFields.UnsafeToReplay {
+		return http.StatusFailedDependency
+	}
 	if e.StatusCode != nil {
 		return NormalizeJSONErrorStatus(*e.StatusCode)
 	}
@@ -2603,7 +2609,8 @@ type FallbackAttempt struct {
 
 // BifrostErrorExtraFields contains additional fields in an error response.
 type BifrostErrorExtraFields struct {
-	RoutingInfo RoutingInfo `json:"routing_info"`
+	UnsafeToReplay bool        `json:"-"` // the upstream returned work with its error
+	RoutingInfo    RoutingInfo `json:"routing_info"`
 	// Deprecated: use RoutingInfo.Provider. Still populated for backward
 	// compatibility; new consumers should read from RoutingInfo.
 	Provider ModelProvider `json:"provider,omitempty"`

@@ -18,6 +18,8 @@
     "github.com/maximhq/bifrost/core/providers/openai": [
       "TestResponsesStreamError_CarriesGatewayStatus",
       "TestNativeResponsesReplayStatus",
+      "TestHTTPFailurePreservesCommittedWork",
+      "TestResponsesStreamFailurePreservesReceipts",
       "TestOpenAIResponsesRequest_PersistentReasoning",
       "TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID",
       "TestToOpenAIResponsesRequest_NamedOutputCallIDVariants",
@@ -83,6 +85,11 @@
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestResponsesWSRespectsSessionHeaders",
       "TestResponsesWSFollowsCurrentPool",
+      "TestResponsesWSKeepsLiveReferenceAfterRefusal",
+      "TestResponsesWSUnboundContinuation",
+      "TestResponsesWSStoredReplyKeepsItsProvider",
+      "TestResponsesWSPrewarmReleasesAdmission",
+      "TestResponsesWSTypedParametersHaveOneSource",
       "TestResponsesWSRoutesBeforeChoosingTransport",
       "TestResponsesWSLocalAnswer",
       "TestResponsesWSHonorsPostHooks",
@@ -116,6 +123,7 @@
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations": [
       "TestStreamErrorEventFramingPerRoute",
+      "TestGenAIStreamDistinguishesFailedGenerationFromBlockedPrompt",
       "Test_handleStreamingInterceptionErrorIsSanitized",
       "TestRateLimitFeedbackHTTP",
       "TestRateLimitFeedbackPreservesProviderHeader",
@@ -171,9 +179,11 @@
       "TestAdmittedMCPMixedStream",
       "TestAdmittedMCPStreamPreservesCustomCall",
       "TestAdmittedMCPInterruptedStream",
+      "TestInjectedResponsesStreamWholeAnswer",
       "TestAdmittedMCPStreamShellOwnership",
       "TestReasoningRecoveryKeepsFallbackHistory",
       "TestReasoningRecoveryDoesNotChangeNextCredentialsHistory",
+      "TestReasoningRecoveryWaitsForOriginalHistory",
       "TestTemporaryRateLimitPreservesResponsesSession",
       "TestAgentLoopContinuationStaysOnServingFallback",
       "TestFallbackStopsAfterInjectedToolRan",
@@ -263,6 +273,7 @@
     ],
     "github.com/maximhq/bifrost/core/providers/gemini": [
       "TestGeminiResponsesRejectsStoredConversation",
+      "TestGeminiResponsesStreamPromptBlockedReportsFailed",
       "TestGeminiResponsesPreviousResponseIDUsesInteractions"
     ],
     "github.com/maximhq/bifrost/core/providers/anthropic": [

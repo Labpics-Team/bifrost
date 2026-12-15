@@ -877,7 +877,7 @@ func TestResponsesWSLocalAnswer(t *testing.T) {
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.LLMPlugins = []schemas.LLMPlugin{rule}
 	})
-	session.SetResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, schemas.Ptr("key-a"), nil, "")
+	session.RefuseResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, "key-a", nil)
 	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
 	for _, event := range []string{"response.created", "response.output_item.added", "response.content_part.added", "response.content_part.done", "response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"} {
 		select {
@@ -940,8 +940,12 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 			]}`
 			turns := []string{first}
 			if !bridge {
-				// Only the continuation needs the old primary. No session header is needed.
-				turns = append(turns, `{"type":"response.create","model":"alias","store":false,"input":"continue","previous_response_id":"resp_ws_0"}`, `{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`, first)
+				// Neither store:false nor a request to store without a shared
+				// placement should lose the live connection to the last response.
+				turns = append(turns,
+					`{"type":"response.create","model":"alias","store":true,"input":"continue","previous_response_id":"resp_ws_0"}`,
+					`{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`,
+					first)
 			}
 			for _, turn := range turns {
 				h.handleResponseCreate(session, headers, []byte(turn))
@@ -1098,6 +1102,56 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	defer fake.mu.Unlock()
 	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a", "Bearer sk-a"}, fake.wsAuth)
 	require.Empty(t, fake.httpBodies)
+}
+
+func TestResponsesWSUnboundContinuation(t *testing.T) {
+	for _, affinity := range []string{"off", ""} {
+		for _, storage := range []string{"true", "false", "null"} {
+			t.Run("affinity="+affinity+"/store="+storage, func(t *testing.T) {
+				fake := &fakeOpenAIResponses{replies: []string{
+					`{"type":"response.completed","response":{"id":"resp_first","store":` + storage + `}}`,
+					`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+					`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Rejected"}}`,
+					`{"type":"response.completed","response":{"id":"resp_next"}}`,
+				}}
+				h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+					cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+						return keys[0], nil
+					}
+				})
+				headers := &sessionHeaders{}
+				if affinity != "" {
+					headers.headers = map[string][]string{"x-bf-session-id": {"example"}, "x-bf-session-affinity": {affinity}}
+				}
+				const next = `{"type":"response.create","model":"openai/shared","previous_response_id":"resp_first","input":"more"}`
+				for i, frame := range []string{`{"type":"response.create","model":"openai/shared","input":"start"}`, next, next, next} {
+					h.handleResponseCreate(session, headers, []byte(frame))
+					require.Contains(t, awaitTerminalWSMessage(t, relayed), []string{"response.completed", "rate_limit_exceeded", "Rejected", "response.completed"}[i])
+				}
+				afterRefusal := "Bearer sk-a"
+				if storage == "true" {
+					afterRefusal = "Bearer sk-b"
+				}
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", afterRefusal, "Bearer sk-a"}, fake.wsAuth)
+				require.Empty(t, fake.httpBodies)
+			})
+		}
+	}
+}
+
+func TestResponsesWSStoredReplyKeepsItsProvider(t *testing.T) {
+	session := bfws.NewSession(nil)
+	id := "resp_shared"
+	owner := schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "original"}
+	session.SetResponsesTurn(owner, &id, "alias", true)
+	session.RefuseResponsesTurn(schemas.Route{Provider: "another", Model: "shared", KeyID: "other"}, "", &id)
+	for _, provider := range []schemas.ModelProvider{"", owner.Provider} {
+		pref := session.ResponsesPreference(provider, "alias", &id)
+		require.Equal(t, &owner, pref.SocketOnly)
+		require.Nil(t, pref.RefusedOn)
+	}
 }
 
 func TestResponsesWSPrewarmReleasesAdmission(t *testing.T) {

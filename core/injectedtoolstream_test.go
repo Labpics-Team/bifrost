@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -271,6 +272,31 @@ func feedResponses(s *injectedResponsesStream, events ...*schemas.BifrostRespons
 		out = append(out, s.onEvent(e, i == len(events)-1)...)
 	}
 	return out
+}
+
+func TestInjectedResponsesStreamWholeAnswer(t *testing.T) {
+	for _, name := range []string{"get_weather", "web_search"} {
+		for _, status := range []string{"completed", "failed", "incomplete"} {
+			s := newInjectedResponsesStream(testInjectedSet(t))
+			result := &schemas.BifrostResponsesResponse{
+				ID: schemas.Ptr("resp_1"), Status: &status,
+				Output: []schemas.ResponsesMessage{
+					{ID: schemas.Ptr("rs_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("opaque")}},
+					responsesFunctionCall("c1", name),
+				},
+			}
+			events := providerUtils.ResponsesEvents(result)
+			var out []responsesEmit
+			for i := range events {
+				out = append(out, s.onEvent(&events[i], i == len(events)-1)...)
+			}
+			assert.Equal(t, name == "web_search" && status == "completed", s.continues(), name+" "+status)
+			if name == "get_weather" && status == "completed" {
+				require.NotEmpty(t, out)
+				require.Equal(t, result.Output, out[len(out)-1].event.Response.Output)
+			}
+		}
+	}
 }
 
 func TestInjectedResponsesStream_TwoTurnsBecomeOneResponse(t *testing.T) {

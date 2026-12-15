@@ -264,9 +264,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	defer cancel()
 	// Resolve a connection-local continuation before a rule can move
 	// the primary and close the only socket that knows this response.
-	if bifrostReq.Provider == "" && bifrostReq.Params != nil && bifrostReq.Params.PreviousResponseID != nil &&
-		bifrostCtx.Value(schemas.BifrostContextKeySessionAffinity) != false {
-		if pref := session.ResponsesPreference("", bifrostReq.Model, bifrostReq.Params.PreviousResponseID); pref.SocketOnly != nil {
+	if bifrostReq.Params != nil && bifrostReq.Params.PreviousResponseID != nil {
+		if pref := session.ResponsesPreference(bifrostReq.Provider, bifrostReq.Model, bifrostReq.Params.PreviousResponseID); pref.SocketOnly != nil {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
 		}
 	}
@@ -322,11 +321,11 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		disableStore = providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore
 	}
 
+	var previous *string
+	if req.Params != nil {
+		previous = req.Params.PreviousResponseID
+	}
 	if enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); !configured || enabled {
-		var previous *string
-		if req.Params != nil {
-			previous = req.Params.PreviousResponseID
-		}
 		pref := session.ResponsesPreference(req.Provider, req.Model, previous)
 		ctx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
 	}
@@ -615,16 +614,20 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			route := schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID}
 			if served {
 				var local string
+				stored := false
 				if reply := streamResp.Response; reply != nil && reply.ID != nil {
 					session.SetLastResponseID(*reply.ID)
-					if reply.Store != nil && !*reply.Store || !*store {
+					// An explicit reference belongs to this connection even
+					// without a session ID or confirmation of durable storage.
+					stored = reply.Store != nil && *reply.Store && *store
+					if !stored || !schemas.IsSessionAffinityActive(ctx) {
 						local = *reply.ID
 					}
 				}
 				requested, _ := ctx.Value(schemas.BifrostContextKeyRequestedModel).(string)
-				session.SetResponsesTurn(route, nil, &local, requested)
+				session.SetResponsesTurn(route, &local, requested, stored)
 			} else if refused {
-				session.SetResponsesTurn(route, schemas.Ptr(hooks.ReferenceKey), nil, "")
+				session.RefuseResponsesTurn(route, hooks.ReferenceKey, previous)
 			}
 			return true
 		}
@@ -1029,7 +1032,7 @@ func relayResponsesStream(session *bfws.Session, ctx *schemas.BifrostContext, re
 				if ri.Provider == "" {
 					ri.Provider, ri.Model = req.Provider, req.Model
 				}
-				session.SetResponsesTurn(schemas.Route{Provider: ri.Provider, Model: ri.Model, KeyID: keyID}, nil, nil, "")
+				session.SetResponsesTurn(schemas.Route{Provider: ri.Provider, Model: ri.Model, KeyID: keyID}, nil, "", false)
 			}
 		}
 	}

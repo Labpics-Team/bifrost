@@ -297,7 +297,8 @@ test('a removed credential hands off intact history only before the answer start
     expect(await recovered.reply.text()).toContain('continued safely')
   }
   const unknown = await send(['unknown'], inline, backups)
-  expect(unknown.reply.status()).toBe(502)
+  expect(unknown.reply.status()).toBe(424)
+  expect(unknown.reply.headers()['x-should-retry']).toBe('false')
   expect(await unknown.reply.text()).toContain('before resubmitting')
   const job = await send(['background'], { stream: true, background: true, store: true })
   const pending = await job.reply.text()

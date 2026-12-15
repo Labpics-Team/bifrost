@@ -19,12 +19,81 @@ type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
 // apparently empty stream, eligible for another POST on a different route.
 func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	result := gjson.ParseBytes(data)
-	for _, payload := range []gjson.Result{result.Get("response"), result} {
-		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
+	for _, payload := range []gjson.Result{result.Get("response"), result.Get("result"), result} {
+		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("output_text").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
 			return providerUtils.UnreadableGenerationResult(id.Str)
 		}
 	}
 	return nil
+}
+
+// Partial output must not be replayed. A terminal job without output
+// already stops this request; let affinity select a new key next turn.
+func interruptedHTTPResponse(ctx *schemas.BifrostContext, failure *schemas.BifrostError) *schemas.BifrostResponsesResponse {
+	result := interruptedResponsesResult(failure)
+	if result.HasCommittedOutput() {
+		failure.ExtraFields.RawResponse = nil
+		ctx.SetValue(providerUtils.PartialGenerationError, failure)
+	}
+	return result
+}
+
+// A failed HTTP request can still return a completed call or a running
+// background job. Deliver it through the same terminal path as an in-band
+// failure, including post-hooks. Never turn a malformed receipt into success.
+func interruptedResponsesResult(failure *schemas.BifrostError) *schemas.BifrostResponsesResponse {
+	body := providerUtils.InterruptedGeneration(failure)
+	if body == nil {
+		return nil
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil
+	}
+	r := &schemas.BifrostResponsesResponse{}
+	if json.Unmarshal(raw, r) != nil {
+		return nil
+	}
+	if !providerUtils.IsTerminalResponsesJob(body) {
+		if !r.HasCommittedOutput() {
+			return nil
+		}
+		r.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+	}
+	r.ExtraFields = schemas.BifrostResponseExtraFields{}
+	if r.Error == nil {
+		r.Error = &schemas.ResponsesResponseError{}
+	}
+	if failure.Error != nil {
+		if r.Error.Message == "" {
+			r.Error.Message = failure.Error.Message
+		}
+		if r.Error.Code == "" && failure.Error.Code != nil {
+			r.Error.Code = *failure.Error.Code
+		}
+		if r.Error.Type == "" && failure.Error.Type != nil {
+			r.Error.Type = *failure.Error.Type
+		}
+	}
+	return r
+}
+
+// BufferedResponseFailure records a failed whole reply with no returned
+// work. It ends the current stream without pinning the next turn.
+const BufferedResponseFailure schemas.BifrostContextKey = "bifrost-buffered-response-failure"
+
+func bufferedResponseEvents(ctx *schemas.BifrostContext, r *schemas.BifrostResponsesResponse) []schemas.BifrostResponsesStreamResponse {
+	// The provider has already answered. Projecting it through post-hooks
+	// must not turn a first-token timeout into another provider call.
+	providerUtils.AttemptAbortFromContext(ctx).Disarm()
+	if failure := ResponsesFailure(r); failure != nil {
+		if r.HasCommittedOutput() {
+			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+		} else {
+			ctx.SetValue(BufferedResponseFailure, failure)
+		}
+	}
+	return providerUtils.ResponsesEvents(r)
 }
 
 // ResponsesFailure normalizes an unsuccessful Responses object for observers.

@@ -497,7 +497,8 @@ func TestExecuteRequestWithRetries_FailSoftAttemptCountsTowardRotationAccounting
 		keysSeen = append(keysSeen, key.ID)
 		switch callCount {
 		case 1:
-			return "", encryptedContentError()
+			// A model-wide field refusal earns immediate same-key recovery.
+			return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Message: "This model does not support encrypted_content."}}
 		case 2:
 			return "", &schemas.BifrostError{
 				StatusCode: schemas.Ptr(429),
@@ -4010,9 +4011,18 @@ func TestStripReasoningRetainsOpaqueCompaction(t *testing.T) {
 
 func TestReasoningRecoveryDoesNotChangeNextCredentialsHistory(t *testing.T) {
 	const encrypted = "gAAAAABfixture+/ig=="
+	const unsupported = `{"error":{"type":"invalid_request_error","message":"This model does not support encrypted_content."}}`
 	for _, mode := range []string{"unary", "sse"} {
-		for _, raw := range []bool{false, true} {
-			t.Run(mode+"/raw="+strconv.FormatBool(raw), func(t *testing.T) {
+		for _, tc := range []struct {
+			raw     bool
+			refusal string
+		}{
+			{false, azureRefusalBody}, {true, azureRefusalBody},
+			{false, unsupported}, {true, unsupported},
+		} {
+			raw, refusal := tc.raw, tc.refusal
+			tryOriginal := refusal == azureRefusalBody
+			t.Run(mode+"/raw="+strconv.FormatBool(raw)+"/account="+strconv.FormatBool(tryOriginal), func(t *testing.T) {
 				type attempt struct{ key, ciphertext, itemID string }
 				var mu sync.Mutex
 				var hits []attempt
@@ -4030,10 +4040,10 @@ func TestReasoningRecoveryDoesNotChangeNextCredentialsHistory(t *testing.T) {
 					mu.Unlock()
 					switch key {
 					case "b":
-						// This credential does not own the opaque history. Its one
-						// stripped retry is rate-limited, so native retries select a.
+						// An ownership refusal can change with the credential. An
+						// unsupported field still gets native recovery on this key.
 						if ciphertext != "" {
-							writeJSON(w, http.StatusBadRequest, azureRefusalBody)
+							writeJSON(w, http.StatusBadRequest, refusal)
 						} else {
 							writeJSON(w, http.StatusTooManyRequests, azureRateLimitBody)
 						}
@@ -4107,16 +4117,80 @@ func TestReasoningRecoveryDoesNotChangeNextCredentialsHistory(t *testing.T) {
 				mu.Lock()
 				observed := slices.Clone(hits)
 				mu.Unlock()
-				if len(observed) != 3 || observed[0].key != "b" || observed[0].ciphertext != encrypted ||
-					observed[1].key != "b" || observed[1].ciphertext != "" ||
-					observed[2] != (attempt{"a", encrypted, "rs_067d4968"}) ||
-					requestErr != nil || !success {
-					t.Fatalf("need B/original -> B/recovered -> A/original; got %+v, completed=%v, error=%v", observed, success, requestErr)
+				want := []attempt{{"b", encrypted, "rs_067d4968"}}
+				if !tryOriginal {
+					want = append(want, attempt{"b", "", ""})
+				}
+				want = append(want, attempt{"a", encrypted, "rs_067d4968"})
+				if !slices.Equal(observed, want) || requestErr != nil || !success {
+					t.Fatalf("want %+v, got %+v, completed=%v, error=%v", want, observed, success, requestErr)
 				}
 				if original := req.Input[1].ResponsesReasoning.EncryptedContent; original == nil || *original != encrypted {
 					t.Fatal("native retry changed the caller's history")
 				}
 			})
 		}
+	}
+}
+
+func TestReasoningRecoveryWaitsForOriginalHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		status, retries int
+		after           int64
+	}{
+		{"filtered", 0, 0, 0},
+		{"invalid key", 401, 0, 0},
+		{"rate limit", 429, 0, 0},
+		{"unavailable", 503, 0, 0},
+		{"cannot wait for quota", 429, 1, 120000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			client := &Bifrost{
+				keyPoolFilter: func(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string, keys []schemas.Key) ([]schemas.Key, error) {
+					if tc.status == 0 {
+						keys = slices.DeleteFunc(keys, func(k schemas.Key) bool { return k.ID == "b" })
+					}
+					return keys, nil
+				},
+				keySelector: func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+					return keys[0], nil
+				},
+			}
+			pick := func(used, dead map[string]bool) (schemas.Key, error) {
+				return client.pickFromRotatingPool(ctx, []schemas.Key{{ID: "a"}, {ID: "b"}}, schemas.OpenAI, "m", used, dead)
+			}
+			req := newEncryptedReasoningRequest("signed")
+			var seen []string
+			handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+				item := req.ResponsesRequest.Input[1]
+				signed := item.EncryptedContent != nil && *item.EncryptedContent == "signed"
+				seen = append(seen, k.ID+"/"+strconv.FormatBool(signed))
+				if k.ID == "b" {
+					return "", &schemas.BifrostError{StatusCode: &tc.status, Error: &schemas.ErrorField{Message: tc.name},
+						ExtraFields: schemas.BifrostErrorExtraFields{RetryAfter: tc.after}}
+				}
+				if signed {
+					return "", encryptedContentError()
+				}
+				return item.Summary[0].Text, nil
+			}
+			cfg := createTestConfig(tc.retries, time.Millisecond, time.Millisecond)
+			got, err := executeRequestWithRetries(ctx, cfg, handler, pick, schemas.ResponsesRequest, schemas.OpenAI, "m", req, NewDefaultLogger(schemas.LogLevelError))
+			want := []string{"a/true", "b/true", "a/false"}
+			if tc.status == 0 {
+				want = []string{"a/true", "a/false"}
+			}
+			if err != nil || got != "planning the run" || !slices.Equal(seen, want) {
+				t.Fatalf("want %v and the summary, got %v, %q, error %v", want, seen, got, err)
+			}
+			trail := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
+			if len(trail) != len(want) || trail[0].TriggeredRotation != (tc.status != 0) || tc.status != 0 && !trail[1].TriggeredRotation {
+				t.Fatalf("wrong rotation trail %+v", trail)
+			}
+		})
 	}
 }
