@@ -7,6 +7,7 @@ No production configuration is read, and only this process's child is restarted.
 """
 
 import argparse
+import itertools
 import json
 import os
 import signal
@@ -33,6 +34,7 @@ class Fixture:
         self.generation = 0
         self.failure = 429
         self.requests = deque(maxlen=100)
+        self.turns = itertools.count(1)
         self.outcomes = deque()
         self.lock = threading.Lock()
         upstream = f"http://127.0.0.1:{args.upstream_port}"
@@ -99,6 +101,32 @@ class Fixture:
             self.start()
 
 
+def response_events(result):
+    events = [{"type": "response.created", "response": {**result, "output": [], "status": "in_progress", "usage": None}}]
+    for i, piece in enumerate(result["output"]):
+        partial = {**piece, "status": "in_progress"}
+        partial.pop("encrypted_content", None)
+        if "arguments" in piece:
+            partial["arguments"] = ""
+        if "content" in piece:
+            partial["content"] = []
+        events.append({"type": "response.output_item.added", "output_index": i, "item": partial})
+        index = {"output_index": i, "item_id": piece["id"]}
+        if "arguments" in piece:
+            events.append({"type": "response.function_call_arguments.delta", **index, "delta": piece["arguments"]})
+            events.append({"type": "response.function_call_arguments.done", **index, "arguments": piece["arguments"]})
+        for j, part in enumerate(piece.get("content", [])):
+            part_index = {**index, "content_index": j}
+            events.append({"type": "response.content_part.added", **part_index, "part": {**part, "text": ""}})
+            events.append({"type": "response.output_text.delta", **part_index, "delta": part["text"]})
+            events.append({"type": "response.output_text.done", **part_index, "text": part["text"]})
+            events.append({"type": "response.content_part.done", **part_index, "part": part})
+        events.append({"type": "response.output_item.done", "output_index": i, "item": piece})
+    events.append({"type": "response.completed", "response": result})
+    for i, event in enumerate(events):
+        yield {**event, "sequence_number": i}
+
+
 def handler_for(fixture):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -123,7 +151,21 @@ def handler_for(fixture):
                 return self.send_json({"test-model": {"provider": "openai", "mode": "chat", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002, "max_input_tokens": 4096, "max_output_tokens": 256}})
             self.send_json({})
 
-        def serve_responses(self, key, body):
+        def send_turn(self, reply):
+            self.send_events(response_events(reply))
+
+        def send_events(self, events):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in events:
+                if isinstance(event, dict) and "type" in event:
+                    self.wfile.write(f"event: {event['type']}\n".encode())
+                data = event if isinstance(event, str) else json.dumps(event)
+                self.wfile.write(f"data: {data}\n\n".encode())
+                self.wfile.flush()
+
+        def serve_responses(self, key, body, text="continued safely"):
             outcome = fixture.outcomes.popleft() if fixture.outcomes else "success"
             fixture.requests.append({"key": key, "outcome": outcome, "body": body})
             error = {"code": "invalid_encrypted_content", "message": "History belongs to another project"}
@@ -139,8 +181,7 @@ def handler_for(fixture):
                 return self.send_json({"result": {"id": "job_1", "status": "queued"}})
             if outcome == "error":
                 return self.send_json({"error": {"code": "server_error", "message": "Overloaded"}, "request_id": "req_fixture"})
-            text = "continued safely"
-            turn = len(fixture.requests)
+            turn = next(fixture.turns)
             reply = {"id": f"resp_{turn}", "object": "response", "model": body["model"], "created_at": int(time.time()),
                      "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1024}, "output_tokens": 2, "total_tokens": 1202},
                      "status": "completed", "output": [{"id": f"msg_{turn}", "type": "message", "role": "assistant", "status": "completed",
@@ -154,6 +195,8 @@ def handler_for(fixture):
                              usage={"input_tokens": "unknown"}, output=[item] if outcome == "receipt" else True)
             if not body.get("stream"):
                 return self.send_json(reply)
+            if outcome in ("success", "transformed"):
+                return self.send_turn(reply)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -176,9 +219,7 @@ def handler_for(fixture):
                 send("response.created", 0, response={"id": "resp_fail", "object": "response", "status": "in_progress", "background": False})
             else:
                 send("response.output_text.delta", 0, output_index=0, content_index=0, item_id=f"msg_{turn}", delta=text)
-            if outcome == "success":
-                send("response.completed", 1, response=reply)
-            elif outcome == "partial":
+            if outcome == "partial":
                 send("response.failed", 1, response={**reply, "status": "failed", "error": error})
             elif outcome == "missing":
                 send("response.failed", 1, response={"id": "resp_fail", "status": "failed", "object": "response",

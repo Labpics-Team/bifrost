@@ -350,3 +350,39 @@ The dedicated configuration has no shared authentication setup or saved session.
 It uses an isolated native SQLite database and a controlled provider to check
 refusal, incident/request-log links, crash/restart, recovery and streaming
 fallbacks without mocked APIs. The normal E2E configuration excludes this spec.
+
+For release comparisons use the same local build command on both revisions.
+The following checks start their own gateways on loopback. The Python standard
+library is enough for the first four commands. The SDK runs install pinned test
+packages with uv or npm, and the CLI run uses a temporary home and a local
+`printf` command.
+
+```sh
+lab=tests/e2e/features/adaptive-routing
+bin=tmp/bifrost-http
+python3 "$lab/formats.py" --binary "$bin" --seed 17 --examples 1000
+python3 "$lab/traffic.py" --binary "$bin" --compare-static --trials 8 --verbose
+python3 "$lab/traffic.py" --binary "$bin" --baseline tmp/previous --steady --rpm 0 --clients 8 --prefix 457000 --trials 8
+python3 "$lab/traffic.py" --binary "$bin" --stream-idle 120
+uv run --script "$lab/clients.py" --binary "$bin"
+uv run --script "$lab/clients.py" --binary "$bin" --javascript
+uv run --script "$lab/clients.py" --binary "$bin" --baseline tmp/previous --trials 8
+python3 "$lab/resume.py" --binary "$bin" --cli codex
+```
+
+`formats.py` corrupts captured requests and replies to check that the tests
+detect missing context, incorrect tool links and incomplete output.
+`resume.py --recover-from tmp/previous` starts with a release that rejects a
+continuation before dispatch, then upgrades the same database and client thread.
+
+`traffic.py` schedules arrivals independently of completion or saturates a
+healthy pool with `--rpm 0`. Capacity comes from the simulated quotas. A useful
+turn needs intact history, the expected answer and cache accounting, and a
+complete response. Compare the number of attempts per useful turn, recovery
+after refusal, throughput by phase and p95 from scheduled arrival. The SDK
+benchmark measures multiple open WebSockets with the same amount of text
+split into 10 or 800 messages. Runs alternate order. The paired sign test
+reports regressions separately from comparisons with too few non-tied pairs.
+Seeds reproduce workloads. Gateway draws and timing vary. A fixture can catch
+lost context or changed model options. It cannot measure a model's reasoning
+quality, actual provider cache hits or real quota.
