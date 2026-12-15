@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -117,6 +118,77 @@ func TestAdaptiveSustainedCapacityThroughRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Compare identical work to a stratified, health-blind split. Each virtual
+// completion updates the real selector. Do not compare CI wall clock times.
+func TestAdaptiveUsefulThroughput(t *testing.T) {
+	for _, size := range []int{1, 2, 3, 5} {
+		keys := make([]schemas.Key, size)
+		for i := range keys {
+			keys[i] = schemas.Key{ID: string(rune('a' + i)), Weight: 1}
+		}
+		for _, slow := range []bool{false, true} {
+			rng := rand.New(rand.NewPCG(42, uint64(size)))
+			c, now := testController()
+			// A window has enough capacity on one key alone. During a
+			// slowdown the others still serve, but take longer to do it.
+			const demand = 120
+			var earlyLoss, lateLoss int
+			for window := range size * 2 {
+				good := keys[window%size].ID
+				useful := 0
+				start := *now
+				for i, x := range rng.Perm(demand) {
+					c.draw = func() float64 { return (float64(x) + 0.5) / demand }
+					ctx := testContext()
+					key, err := c.SelectKey(ctx, keys, "p", "m")
+					if err != nil {
+						t.Fatal(err)
+					}
+					a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", Key: key, KeyID: key.ID})
+					latency := time.Millisecond
+					if key.ID != good && slow {
+						latency *= 8
+					}
+					*now = now.Add(latency)
+					if key.ID == good || slow {
+						useful++
+						a.Observe(&schemas.BifrostResponse{}, nil)
+					} else {
+						if i < demand/3 {
+							earlyLoss++
+						}
+						if i >= demand*2/3 {
+							lateLoss++
+						}
+						a.Observe(nil, responseError(429))
+					}
+					a.End()
+					ctx.Cancel()
+				}
+				even := demand / size
+				elapsed := now.Sub(start)
+				evenTime := time.Duration(even+8*(demand-even)) * time.Millisecond
+				t.Logf("%d keys slow=%t best=%s: %d/%d served in %s, even split %d first choices", size, slow, good, useful, demand, elapsed, even)
+				switch {
+				case size == 1:
+					if useful != demand || elapsed != evenTime {
+						t.Fatal("the sole healthy key lost capacity")
+					}
+				case slow:
+					if useful != demand || elapsed >= evenTime {
+						t.Fatalf("healthy capacity or latency advantage lost (even split %s)", evenTime)
+					}
+				case useful <= even:
+					t.Fatalf("did not recover capacity after %s became available", good)
+				}
+			}
+			if lateLoss > 0 && lateLoss >= earlyLoss {
+				t.Fatalf("%d keys: lost %d requests early and %d late after capacity changes", size, earlyLoss, lateLoss)
+			}
+		}
 	}
 }
 

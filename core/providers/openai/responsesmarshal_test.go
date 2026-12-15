@@ -101,6 +101,72 @@ func TestOpenAIResponsesRequest_PersistentReasoning(t *testing.T) {
 	}
 }
 
+// Converting a branch must not rewrite the history used by the next adapter.
+// Run the seed corpus in normal tests; -fuzz varies text, turns and order.
+func FuzzResponsesHistoryProjection(f *testing.F) {
+	for i, text := range []string{"ok", "путь \"α\" 🍋\n", " \t{}\\", "<end>\u2028", "a\x00b", ""} {
+		f.Add(text, uint8(i))
+	}
+	f.Fuzz(func(t *testing.T, text string, n uint8) {
+		if len(text) > 4096 {
+			t.Skip()
+		}
+		var receipts []string
+		input := []map[string]any{{"role": "user", "type": "message", "content": "start"}}
+		for i := range 1 + int(n%6) {
+			id := fmt.Sprint(i)
+			args, err := json.Marshal(map[string]string{"path": text + id})
+			require.NoError(t, err)
+			receipts = append(receipts, "receipt_"+id+"="+text)
+			input = append(input,
+				map[string]any{"type": "reasoning", "id": "rs_" + id, "summary": []string{}, "status": "completed", "encrypted_content": "opaque_" + id},
+				map[string]any{"type": "function_call", "id": "fc_" + id, "status": "completed", "name": "lookup", "call_id": "call_" + id, "arguments": string(args)},
+				map[string]any{"type": "function_call_output", "call_id": "call_" + id, "output": receipts[i]})
+		}
+		wire, err := json.Marshal(map[string]any{
+			"model": "future-model", "input": input, "instructions": "policy=" + text,
+			"prompt_cache_key": "prefix", "tools": []any{map[string]string{"type": "clock"}},
+			"include":   []string{"reasoning.encrypted_content"},
+			"reasoning": json.RawMessage(`{"experimental":{"persistent":{"deadline":"24h"}}}`),
+		})
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		var request OpenAIResponsesRequest
+		require.NoError(t, sonic.Unmarshal(wire, &request))
+		req := request.ToBifrostResponsesRequest(ctx)
+		req.Provider = schemas.OpenAI
+		check := func() {
+			t.Helper()
+			got, err := sonic.Marshal(ToOpenAIResponsesRequest(ctx, req))
+			require.NoError(t, err)
+			for _, path := range []string{"input", "instructions", "include", "prompt_cache_key", "tools", "reasoning"} {
+				require.JSONEq(t, gjson.GetBytes(wire, path).Raw, gjson.GetBytes(got, path).Raw, path)
+			}
+		}
+		check()
+		want, err := json.Marshal(receipts)
+		require.NoError(t, err)
+		for i := range 2 {
+			path := `input.#(role=="tool")#.content`
+			var branch any
+			if (int(n)+i)%2 == 0 {
+				path = `messages.#.content|@flatten|#(type=="tool_result")#.content`
+				req.Provider = schemas.Anthropic
+				branch, err = anthropic.ToAnthropicResponsesRequest(ctx, req)
+				require.NoError(t, err)
+			} else {
+				branch = req.ToChatRequest()
+			}
+			projected, err := json.Marshal(branch)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), gjson.GetBytes(projected, path).Raw, path)
+			req.Provider = schemas.OpenAI
+			check()
+		}
+	})
+}
+
 func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.T) {
 	tests := []struct {
 		name        string

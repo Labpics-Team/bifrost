@@ -287,6 +287,7 @@
       "TestAdaptiveLatencyCountsOnce",
       "TestAdaptiveRateLimitsKeepNativeAttemptsEligible",
       "TestAdaptiveSustainedCapacityThroughRecovery",
+      "TestAdaptiveUsefulThroughput",
       "TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess",
       "TestAdaptiveProviderWeightUsesLiveModelLoad",
       "TestAdaptiveRateLimitsPreserveCapacityThroughCore",
