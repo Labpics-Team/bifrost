@@ -86,6 +86,7 @@
       "TestResponsesWSRespectsSessionHeaders",
       "TestResponsesWSFollowsCurrentPool",
       "TestResponsesWSKeepsLiveReferenceAfterRefusal",
+      "TestResponsesWSUnboundContinuation",
       "TestResponsesWSPrewarmReleasesAdmission",
       "TestResponsesWSTypedParametersHaveOneSource",
       "TestResponsesWSRoutesBeforeChoosingTransport",

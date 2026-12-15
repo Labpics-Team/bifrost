@@ -41,6 +41,7 @@ type Session struct {
 	responsesRefused *string
 	localResponseID  string // last response without a shared placement on this connection
 	localResponse    schemas.WebSocketKeyPreference
+	localStored      bool // the provider confirmed storage, but there is no shared session
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
@@ -231,7 +232,7 @@ func (s *Session) SetUpstream(conn *UpstreamConn) {
 	if s.upstream != nil && s.upstream != conn {
 		s.upstream.Close()
 	}
-	if s.upstream != conn {
+	if s.upstream != conn && !s.localStored {
 		s.localResponseID = ""
 	}
 	s.upstream = conn
@@ -280,19 +281,28 @@ func (s *Session) MarkResponsesTurnCompleted() {
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
-	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, nil, "")
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, "", false)
 }
 
-// SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
-func (s *Session) SetResponsesTurn(route schemas.Route, refusedOn, localID *string, requestedModel string) {
+// SetResponsesTurn remembers the serving key and any connection-local reference.
+func (s *Session) SetResponsesTurn(route schemas.Route, localID *string, requestedModel string, stored bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.responsesRoute, s.responsesRefused = route, refusedOn
+	s.responsesRoute, s.responsesRefused = route, nil
 	if localID != nil {
-		s.localResponseID = *localID
-		if *localID != "" {
-			s.localResponse = schemas.WebSocketKeyPreference{KeyID: route.KeyID, SocketOnly: &route, RequestedModel: requestedModel}
-		}
+		s.localResponseID, s.localStored = *localID, stored
+		s.localResponse = schemas.WebSocketKeyPreference{KeyID: route.KeyID, SocketOnly: &route, RequestedModel: requestedModel}
+	}
+}
+
+// RefuseResponsesTurn releases only a confirmed stored reference that was
+// actually refused. A different branch cannot move the live continuation.
+func (s *Session) RefuseResponsesTurn(route schemas.Route, reference string, previous *string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.responsesRoute, s.responsesRefused = route, &reference
+	if s.localStored && previous != nil && *previous != "" && *previous == s.localResponseID {
+		s.localResponse.KeyID, s.localResponse.SocketOnly, s.localResponse.RefusedOn = route.KeyID, &route, &reference
 	}
 }
 
@@ -303,7 +313,7 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 	// Moving a socket-only response after a temporary refusal would close
 	// the only connection that can continue it. Admission still wins.
 	if previous != nil && *previous != "" && *previous == s.localResponseID &&
-		s.upstream != nil && !s.upstream.IsClosed() && (provider == "" || s.upstream.Provider() == provider) {
+		(s.localStored || s.upstream != nil && !s.upstream.IsClosed()) && (provider == "" || s.localResponse.SocketOnly.Provider == provider) {
 		return s.localResponse
 	}
 	r := s.responsesRoute

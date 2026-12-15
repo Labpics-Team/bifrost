@@ -877,7 +877,7 @@ func TestResponsesWSLocalAnswer(t *testing.T) {
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.LLMPlugins = []schemas.LLMPlugin{rule}
 	})
-	session.SetResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, schemas.Ptr("key-a"), nil, "")
+	session.RefuseResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, "key-a", nil)
 	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
 	for _, event := range []string{"response.created", "response.output_item.added", "response.content_part.added", "response.content_part.done", "response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"} {
 		select {
@@ -1102,6 +1102,42 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	defer fake.mu.Unlock()
 	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a", "Bearer sk-a"}, fake.wsAuth)
 	require.Empty(t, fake.httpBodies)
+}
+
+func TestResponsesWSUnboundContinuation(t *testing.T) {
+	for _, affinity := range []string{"off", ""} {
+		for _, storage := range []string{"true", "false", "null"} {
+			t.Run("affinity="+affinity+"/store="+storage, func(t *testing.T) {
+				fake := &fakeOpenAIResponses{replies: []string{
+					`{"type":"response.completed","response":{"id":"resp_first","store":` + storage + `}}`,
+					`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+					`{"type":"response.completed","response":{"id":"resp_next"}}`,
+				}}
+				h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+					cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+						return keys[0], nil
+					}
+				})
+				headers := &sessionHeaders{}
+				if affinity != "" {
+					headers.headers = map[string][]string{"x-bf-session-id": {"example"}, "x-bf-session-affinity": {affinity}}
+				}
+				const next = `{"type":"response.create","model":"openai/shared","previous_response_id":"resp_first","input":"more"}`
+				for i, frame := range []string{`{"type":"response.create","model":"openai/shared","input":"start"}`, next, next} {
+					h.handleResponseCreate(session, headers, []byte(frame))
+					require.Contains(t, awaitTerminalWSMessage(t, relayed), []string{"response.completed", "rate_limit_exceeded", "response.completed"}[i])
+				}
+				last := "Bearer sk-a"
+				if storage == "true" {
+					last = "Bearer sk-b"
+				}
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", last}, fake.wsAuth)
+				require.Empty(t, fake.httpBodies)
+			})
+		}
+	}
 }
 
 func TestResponsesWSPrewarmReleasesAdmission(t *testing.T) {
