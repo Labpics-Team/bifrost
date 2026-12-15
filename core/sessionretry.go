@@ -3,46 +3,10 @@ package bifrost
 import (
 	"bytes"
 	"strings"
-	"time"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
-
-// Only native affinity is a soft preference. Explicit pins and custom policies
-// keep their contract. Raw streams and opaque replay keep their existing key:
-// accepting a request on another credential does not prove state portability.
-func sessionRetryKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, req *schemas.BifrostRequest) string {
-	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 {
-		return ""
-	}
-	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	if resolved.keyID == "" || resolved.keyRoute != (schemas.Route{Provider: provider, Model: model}) || req == nil {
-		return ""
-	}
-	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); raw {
-		return ""
-	}
-	if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
-		return ""
-	}
-	switch {
-	case req.ChatRequest != nil:
-		if len(req.ChatRequest.RawRequestBody) != 0 {
-			return ""
-		}
-	case req.ResponsesRequest != nil:
-		if len(req.ResponsesRequest.RawRequestBody) != 0 {
-			return ""
-		}
-	default:
-		return ""
-	}
-	if resolved.scope != portableInput {
-		return ""
-	}
-	return resolved.keyID
-}
 
 // A provider extension of unknown meaning is not proof of a reference. Keep
 // its key preference, but only actual state constrains the whole route.
@@ -237,16 +201,4 @@ func (bifrost *Bifrost) resolvePinnedFallbackKey(ctx *schemas.BifrostContext, pr
 	if index > 0 && schemas.IsSessionAffinityActive(ctx) {
 		bifrost.sessionAffinity.ResolveKey(ctx, provider, model, []schemas.Key{key})
 	}
-}
-
-// Bounded rent uses the gateway's existing pause and request
-// budgets. It grants no additional attempt and invents no recovery deadline.
-func sessionRetryWaitFits(ctx *schemas.BifrostContext, pause, maximum time.Duration) bool {
-	if ctx.Err() != nil || pause > maximum {
-		return false
-	}
-	if deadline, ok := ctx.Deadline(); ok && pause >= time.Until(deadline) {
-		return false
-	}
-	return true
 }

@@ -39,6 +39,13 @@ type ProviderConfigurationObserver interface {
 }
 
 type ProviderAttemptInfo struct {
+	// Candidates are the native pool for this attempt after access and
+	// placement checks. Read only during BeginProviderAttempt.
+	Candidates  []Key
+	HasFallback bool
+	// Bindings actually followed by this attempt, excluding fallback snapshots.
+	SessionRoute     bool
+	SessionKey       bool
 	Provider         ModelProvider
 	ProviderRevision string
 	Model            string

@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "A recuperação aguarda tráfego real."
 		},
 		"actions": {
-			"held": "A chave permanece retida até que uma solicitação real a verifique.",
+			"noAlternative": "Nenhuma alternativa disponível",
+			"held": "Chave retida",
 			"check_credentials": "Verifique a credencial ou a cota nas configurações do provedor, ou libere a chave para verificá-la agora.",
 			"recovering": "Solicitações reais bem-sucedidas restauram sua parcela de tráfego.",
-			"failed": "Alternativas saudáveis recebem o tráfego enquanto esta rota é verificada.",
-			"degraded": "Sua parcela de tráfego é reduzida até que as observações melhorem."
+			"failed": "Fora da rotação",
+			"degraded": "Prioridade reduzida"
 		},
 		"eventMessages": {
 			"configuration_changed": "A configuração mudou; a rota anterior não é mais observada.",
@@ -44,7 +45,7 @@
 		"history": "Registrar histórico de roteamento",
 		"historyHelp": "Registrar eventos de incidentes. O histórico sobrevive a reinícios; os logs de solicitações têm retenção separada.",
 		"retention": "Retenção do histórico (dias)",
-		"retentionHelp": "Manter incidentes encerrados por 1 a 30 dias. Incidentes abertos são preservados.",
+		"retentionHelp": "Manter incidentes encerrados por 1 a 30 dias. Incidentes abertos são preservados. As alterações entram em vigor após a reinicialização.",
 		"snapshot": "Salvar estado de roteamento a cada (segundos)",
 		"snapshotHelp": "Salvar estatísticas limitadas de saúde a cada 5 a 86.400 segundos. Retenções e transições são salvas imediatamente.",
 		"saved": "Configurações de roteamento salvas e aplicadas.",
@@ -148,7 +149,8 @@
 			"newest": "Mais recentes primeiro",
 			"oldest": "Mais antigos primeiro",
 			"attention": "Atenção primeiro",
-			"longest": "Mais longos primeiro"
+			"longest": "Mais longos primeiro",
+			"shortest": "Mais curtos primeiro"
 		},
 		"filterFields": {
 			"provider": "Provedor",
@@ -173,7 +175,15 @@
 			"unknown": "Falha desconhecida",
 			"timeout": "Tempo de espera esgotado",
 			"cancelled": "Solicitação cancelada"
-		}
+		},
+		"releaseAll": "Liberar todas",
+		"releaseAllHelp": "Liberar todas as chaves de todos os modelos? Uma nova recusa pode reter a chave novamente.",
+		"heldHelp": "Uma retenção específica de um modelo não afeta os outros modelos da chave.",
+		"noHolds": "Nenhuma chave retida",
+		"incidents": "Incidentes",
+		"needsAttention": "Requerem atenção",
+		"medianResolution": "Mediana do tempo de resolução",
+		"longestOngoing": "Mais longo em andamento"
 	},
 	"labels": {
 		"total": "Total",

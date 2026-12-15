@@ -31,7 +31,7 @@ export const adaptiveRoutingApi = baseApi.enhanceEndpoints({ addTagTypes: ["Adap
 			providesTags: ["LoadBalancerHistory"],
 		}),
 		clearAdaptiveRoutingCondition: builder.mutation<void, ClearAdaptiveRoutingCondition>({
-			query: (body) => ({ url: "/adaptive-routing/conditions/clear", method: "POST", body }),
+			query: (body) => ({ url: "/adaptive-routing/conditions/clear", method: "POST", body: "all" in body ? {} : body }),
 			invalidatesTags: ["AdaptiveRoutingStatus", "LoadBalancerHistory"],
 		}),
 	}),

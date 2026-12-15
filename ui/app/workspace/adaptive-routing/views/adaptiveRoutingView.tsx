@@ -19,7 +19,7 @@ import { useTranslation } from "react-i18next";
 import { AdaptiveIncidentHistory, historyRanges } from "./adaptiveIncidentHistory";
 import { IncidentDetail } from "./incidentDetail";
 import { IncidentCause } from "./incidentDisplay";
-import { ReleaseHoldButton } from "./releaseHoldButton";
+import { HeldKeys, ReleaseHoldButton } from "./releaseHoldButton";
 import { RoutingQueryState } from "./routingQueryState";
 
 const stateTones: Record<RouteState, PageTagTone> = {
@@ -49,7 +49,17 @@ function logsHref(row: AdaptiveRouteStatus) {
 	);
 }
 
-function RouteKey({ row, now, openIncident }: { row: AdaptiveRouteStatus; now: number; openIncident: (id: string) => void }) {
+function RouteKey({
+	row,
+	now,
+	openIncident,
+	openHolds,
+}: {
+	row: AdaptiveRouteStatus;
+	now: number;
+	openHolds: () => void;
+	openIncident: (id: string) => void;
+}) {
 	const { t } = useTranslation("observability");
 	const locale = useLocale();
 	const observed = row.samples > 0;
@@ -88,7 +98,20 @@ function RouteKey({ row, now, openIncident }: { row: AdaptiveRouteStatus; now: n
 					<span className="truncate text-sm font-medium" title={row.key_id || undefined}>
 						{label}
 					</span>
-					<PageTagBadge tag={{ label: status, tone: row.check_in_progress ? "info" : stateTones[row.state] }} />
+					{isHeld ? (
+						<button
+							type="button"
+							className="text-destructive cursor-pointer text-xs underline-offset-2 hover:underline"
+							onClick={openHolds}
+						>
+							{status}
+							{!row.check_in_progress &&
+								dueAt > now &&
+								` · ${new Intl.NumberFormat(locale, { style: "unit", unit: "second", unitDisplay: "short" }).format(Math.ceil((dueAt - now) / 1000))}`}
+						</button>
+					) : (
+						<PageTagBadge tag={{ label: status, tone: row.check_in_progress ? "info" : stateTones[row.state] }} />
+					)}
 				</div>
 				{(row.failure_class || hold) && (
 					<div className="text-muted-foreground mt-1 flex flex-wrap gap-x-2 text-xs">
@@ -139,12 +162,14 @@ function RouteGroup({
 	expanded,
 	now,
 	toggle,
+	openHolds,
 	openIncident,
 }: {
 	rows: AdaptiveRouteStatus[];
 	expanded: boolean;
 	now: number;
 	toggle: () => void;
+	openHolds: () => void;
 	openIncident: (id: string) => void;
 }) {
 	const { t } = useTranslation("observability");
@@ -156,52 +181,63 @@ function RouteGroup({
 	const keyed = rows.filter((row) => row.key_id).length;
 	return (
 		<li>
-			<button
-				type="button"
-				aria-expanded={expanded}
-				aria-controls={region}
-				onClick={toggle}
-				data-testid="adaptive-routing-group"
-				className="hover:bg-muted/35 focus-visible:ring-ring grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1 p-3 text-left focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center"
-			>
-				{expanded ? (
-					<ChevronDown className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
-				) : (
-					<ChevronRight className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
-				)}
-				<span className="grid min-w-0 gap-y-0.5 text-sm sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-2">
-					<span className="flex min-w-0 items-center gap-1.5 font-medium" title={first.provider}>
-						<RenderProviderIcon provider={first.provider as ProviderIconType} size="xs" className="size-4 shrink-0" />
-						<span className="truncate">{getProviderLabel(first.provider)}</span>
-					</span>
-					<span className="text-muted-foreground truncate" title={first.model || undefined}>
-						{first.model || t("labels.allModels")}
-					</span>
-				</span>
-				<span className="col-start-2 flex flex-wrap items-center gap-1.5 sm:col-start-3 sm:justify-end">
-					{keyed > 0 && (
-						<span className="text-muted-foreground me-1 text-xs">
-							{t("adaptiveRouting.observedKeyCount", { formatted: keyed.toLocaleString(locale) })}
-						</span>
+			<div className="flex items-center">
+				<button
+					type="button"
+					aria-expanded={expanded}
+					aria-controls={region}
+					onClick={toggle}
+					data-testid="adaptive-routing-group"
+					className="hover:bg-muted/35 focus-visible:ring-ring grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1 p-3 text-left focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center"
+				>
+					{expanded ? (
+						<ChevronDown className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
+					) : (
+						<ChevronRight className="text-muted-foreground mt-0.5 size-4 sm:mt-0" />
 					)}
-					{groupStates.flatMap((state) => {
-						const count = states.get(state);
-						return count
-							? [
-									<PageTagBadge
-										key={state}
-										tag={{
-											label: `${count.toLocaleString(locale)} ${state === "unknown" ? t("adaptiveRouting.unobserved") : t(`adaptiveRouting.states.${state}`)}`,
-											tone: stateTones[state],
-										}}
-									/>,
-								]
-							: [];
-					})}
-				</span>
-			</button>
+					<span className="grid min-w-0 gap-y-0.5 text-sm sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-2">
+						<span className="flex min-w-0 items-center gap-1.5 font-medium" title={first.provider}>
+							<RenderProviderIcon provider={first.provider as ProviderIconType} size="xs" className="size-4 shrink-0" />
+							<span className="truncate">{getProviderLabel(first.provider)}</span>
+						</span>
+						<span className="text-muted-foreground truncate" title={first.model || undefined}>
+							{first.model || t("labels.allModels")}
+						</span>
+					</span>
+					<span className="col-start-2 flex flex-wrap items-center gap-1.5 sm:col-start-3 sm:justify-end">
+						{keyed > 0 && (
+							<span className="text-muted-foreground me-1 text-xs">
+								{t("adaptiveRouting.observedKeyCount", { formatted: keyed.toLocaleString(locale) })}
+							</span>
+						)}
+						{groupStates.flatMap((state) => {
+							const count = state !== "held" && states.get(state);
+							return count
+								? [
+										<PageTagBadge
+											key={state}
+											tag={{
+												label: `${count.toLocaleString(locale)} ${state === "unknown" ? t("adaptiveRouting.unobserved") : t(`adaptiveRouting.states.${state}`)}`,
+												tone: stateTones[state],
+											}}
+										/>,
+									]
+								: [];
+						})}
+					</span>
+				</button>
+				{states.has("held") && (
+					<button
+						type="button"
+						onClick={openHolds}
+						className="text-destructive me-3 shrink-0 cursor-pointer text-xs font-medium underline-offset-2 hover:underline"
+					>
+						{t("adaptiveRouting.heldKeys")} · {states.get("held")}
+					</button>
+				)}
+			</div>
 			<ul id={region} hidden={!expanded} className="bg-muted/20 divide-y border-t px-3 ps-6 sm:ps-9">
-				{expanded && rows.map((row) => <RouteKey key={row.key_id} row={row} now={now} openIncident={openIncident} />)}
+				{expanded && rows.map((row) => <RouteKey key={row.key_id} row={row} now={now} openHolds={openHolds} openIncident={openIncident} />)}
 			</ul>
 		</li>
 	);
@@ -222,10 +258,11 @@ export default function AdaptiveRoutingView() {
 	const [loadedAt] = useState(Date.now);
 	const [historyAnchor, setHistoryAnchor] = useState(loadedAt);
 	const [routePage, setRoutePage] = useState(0);
+	const [showHolds, setShowHolds] = useState(false);
 	const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 	const [incidentTrigger, setIncidentTrigger] = useState<HTMLElement | null>(null);
 	const status = useGetAdaptiveRoutingStatusQuery(undefined, {
-		pollingInterval: filters.live ? 5000 : 0,
+		pollingInterval: filters.live ? 60_000 : 0,
 		skipPollingIfUnfocused: true,
 	});
 
@@ -314,7 +351,11 @@ export default function AdaptiveRoutingView() {
 						{shell("nav.adaptiveRoutingSettings")}
 					</Link>
 				</Button>
-				<div className="ms-auto flex items-center gap-2">
+				<div className="ms-auto flex flex-wrap items-center gap-2">
+					<Button variant="outline" size="sm" onClick={() => setShowHolds(true)} data-testid="adaptive-open-holds">
+						{t("adaptiveRouting.heldKeys")} · {new Set(routes.map((row) => row.condition_id).filter(Boolean)).size}
+					</Button>
+					{showHolds && <HeldKeys routes={routes} now={now} close={() => setShowHolds(false)} />}
 					<Button variant="outline" size="sm" onClick={refresh} disabled={status.isFetching}>
 						<RefreshCw className="size-4" />
 						{t("labels.refresh")}
@@ -405,6 +446,7 @@ export default function AdaptiveRoutingView() {
 										key={id}
 										rows={rows}
 										expanded={expanded.has(id)}
+										openHolds={() => setShowHolds(true)}
 										toggle={() =>
 											setExpanded((previous) => {
 												const next = new Set(previous);

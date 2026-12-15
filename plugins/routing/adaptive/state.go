@@ -328,6 +328,14 @@ func setIncidentLifecycleState(i *Incident, state string, now time.Time) {
 	}
 }
 
+func (a *attempt) setIncidentState(i *Incident, state string, now time.Time, request string) {
+	setIncidentState(i, state, now, request)
+	if a.noAlternative && (state == "failed" || state == "held") && i.Status != "needs_attention" {
+		i.Status = "needs_attention"
+		i.Action = "No other usable key or fallback was available for this request."
+	}
+}
+
 func (c *Controller) reserveCondition(ctx *schemas.BifrostContext, id routeID) bool {
 	// A lease is disposable admission state, not a durable lifecycle transition.
 	// Skip an optional check while a transition is in progress; healthy traffic
@@ -434,7 +442,10 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 		t := transition{}
 		request := requestID(a.ctx)
 		if h != nil {
-			if failure != "" && h.HoldUntil.After(a.start) && a.probeID == 0 {
+			// An ordinary retry cannot extend a hold. A different refusal
+			// replaces its scope, even when it arrives before the deadline.
+			changed := failure.IsPerKey() && failure != h.HoldClass
+			if failure != "" && !changed && h.HoldUntil.After(a.start) && a.probeID == 0 {
 				return transition{}
 			}
 			i := t.incidentLocked(c, h.routeID)
@@ -443,9 +454,9 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 			}
 			i.Checks++
 			t.events = append(t.events, incidentEvent(i, "check_started", request, "A real request checked the held key; its outcome is recorded in this transition.", a.start))
-			if failure == "" || failure.IsPerKey() && failure != h.HoldClass {
+			if failure == "" || changed {
 				t.remove = append(t.remove, h)
-				setIncidentState(i, "recovering", now, request)
+				a.setIncidentState(i, "recovering", now, request)
 				t.events = append(t.events, incidentEvent(i, "hold_released", request, "The check showed the previous refusal no longer applies.", now))
 				t.publish = func() {
 					c.rememberReleasedLocked(h, now)
@@ -466,16 +477,14 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 				}
 				copy.HoldUntil = now.Add(holdDuration(copy.HoldClass, copy.Rung, retryAfter))
 				copy.HeldAt = now
-				setIncidentState(i, "held", now, request)
+				a.setIncidentState(i, "held", now, request)
 				t.remove = append(t.remove, h)
 				t.upsert = append(t.upsert, &copy)
 				t.events = append(t.events, incidentEvent(i, "held_again", request, "The check did not establish recovery; the key remains held.", now))
 				return followAttemptTransition(t, a)
 			}
 		}
-		// A rate limit is backpressure on this attempt, not a durable refusal
-		// of the credential. Core owns its retry delay and retry budget.
-		if failure.IsPermanentPerKey() {
+		if failure.IsPerKey() {
 			id := r.routeID
 			if failure.CoversAllModels() {
 				id.Model = ""
@@ -486,7 +495,7 @@ func (c *Controller) completeConditions(a *attempt, failure schemas.FailureClass
 				t.incidents = append(t.incidents, i)
 			}
 			i.FailureClass = string(failure)
-			setIncidentState(i, "held", now, request)
+			a.setIncidentState(i, "held", now, request)
 			// A broader hold may mask an older model hold. Replacing that scope
 			// deletes its prior identity in the same transaction as the new refusal.
 			if previous := c.conditions[id]; previous != nil && previous != h {
@@ -553,7 +562,7 @@ func (c *Controller) updateHealthIncident(a *attempt, request string, now time.T
 			if i.FailureClass == "" {
 				i.FailureClass = string(r.FailureClass)
 			}
-			setIncidentState(i, scopeState, now, request)
+			a.setIncidentState(i, scopeState, now, request)
 			t.incidents = append(t.incidents, i)
 			t.events = append(t.events, incidentEvent(i, "state_changed", request, fmt.Sprintf("Observed route state changed to %s.", scopeState), now))
 		}
@@ -611,7 +620,7 @@ func (c *Controller) updateProviderIncident(a *attempt, request string, now time
 		if i == nil {
 			i = c.newIncidentLocked(id, "", now, request)
 		}
-		setIncidentState(i, state, now, request)
+		a.setIncidentState(i, state, now, request)
 		return transition{incidents: []*Incident{i}, events: []IncidentEvent{incidentEvent(i, "state_changed", request, fmt.Sprintf("Provider health for this model changed to %s.", state), now)}}
 	})
 	if err != nil || retry {

@@ -3,19 +3,27 @@ title: "Adaptive routing in the Labpics fork"
 description: "Choose providers and managed keys from real traffic without another gateway."
 ---
 
-The fork implements adaptive routing in the existing routing plugin and key
-selector. It follows Bifrost's [routing order and settings](https://docs.getbifrost.ai/enterprise/adaptive-routing/overview).
-The fork distributes new requests across usable providers using errors,
-first-response latency and active attempts. An eligible session binding
-keeps precedence over this choice.
+Use [Bifrost's routing rules](/enterprise/adaptive-routing/how-it-works)
+and [settings reference](/enterprise/adaptive-routing/overview#settings)
+to understand provider selection, key selection and holds. This page covers the
+Labpics implementation and its limits. The upstream scoring coefficients are
+private. The fork updates error and first-response latency estimates per sample.
+It does not reproduce the Enterprise token-aware calculation or its periodic
+weight updates. The same traffic can produce different weights and choices.
 
 ## Enable and operate
 
-Open **Adaptive Routing > Settings** and save the settings. Saving creates the
-profile and applies it immediately. On an existing installation with neither a
-saved profile nor a `load_balancer_config` section, requests continue through the
-original provider and weighted-key selection. Opening the settings page alone
-does not enable anything.
+With the routing plugin and config store present, provider selection, key
+selection and history default to on. An existing saved profile takes precedence,
+including explicit off values. Settings take effect on save, except for history
+retention, which is read at startup.
+
+- Turning off provider selection keeps the incoming provider and fallback chain.
+- Turning off key selection uses configured weights. Refused keys are still
+  skipped when another eligible key is available.
+- Health and incidents remain visible with both switches off. Check the actual
+  request's routing decisions and the **Held keys** list before releasing a key.
+  A red or amber incident by itself does not establish that a request was held.
 
 For the first boot, `config.json` can supply the same native settings:
 
@@ -35,189 +43,53 @@ For the first boot, `config.json` can supply the same native settings:
 }
 ```
 
-Only listed file settings override defaults. A profile saved in the dashboard or
-API takes precedence over the file, as in the upstream adaptive routing API.
-`GET /api/adaptive-routing/config` reads the complete settings;
-`PUT /api/adaptive-routing/config` replaces them. Always send the full object:
-missing switches become false, and missing retention/interval values are invalid.
+Only listed file settings override defaults. Read the effective settings with
+`GET /api/adaptive-routing/config`. Send the complete object to
+`PUT /api/adaptive-routing/config`. Missing switches become false. Retention and
+the snapshot interval must be present.
 
-The dashboard shows observed provider/model/key health, first-response latency,
-in-flight attempts and held credentials. The displayed key score uses the same
-calculation as key selection against the observed usable peers for that model.
-A request can narrow its eligible pool, so its selection can use a different
-peer baseline. **Incidents** shows durable problems and their lifecycle: opening, holds, real
-checks, recovery, confirmed resolution and configuration changes. Each event
-can link to the native request log that supplied the observation. The existing LLM request logs
-retain provider decisions through Bifrost's normal logging policy.
+Use **Held keys** to see a refusal's scope, age and next check. Release the
+displayed condition to allow the next request through. This does not change the
+account or its quota at the provider. The API accepts a `condition_id` at
+`POST /api/adaptive-routing/conditions/clear`. A `provider` and `key_id` target a
+whole-key refusal. Include `model` for a model-only refusal. An empty object
+releases all current holds.
 
-Status separates `last_seen`, the latest route activity, from `last_observed`,
-the last accepted completed health sample. Starting an attempt or cancelling it
-does not make old health evidence fresh. A current degraded score does not
-describe the whole preceding time window; use incident intervals and request
-logs to inspect that history.
-
-`POST /api/adaptive-routing/conditions/clear` releases holds. Supply `provider`
-and `key_id` to release the whole key, add `model` for one model, or send `{}` to
-release all. A credential or billing refusal holds the whole key and therefore
-requires a release without `model`. Native provider/key edits also discard the
-old measurements and holds.
+In `GET /api/adaptive-routing/status`, `inflight` counts ongoing attempts and
+`last_seen` marks the latest activity. Only an accepted health sample advances
+`last_observed`. The request log normally persists a stream when it ends. An
+operator who opens Logs after the initial live event can miss a running stream.
 
 ## Request behavior
 
-CEL rules and virtual-key provider selection run first. A bare model name can
-then choose a healthy provider from the live model catalog and governance
-allowlist. Healthy alternatives follow the request's own fallbacks. Aliases use
-the same catalog as real model names; per-key alias resolution stays in core.
+Governance and the model catalog determine which providers and keys may serve
+the request. An explicit provider stays first unless redirecting is enabled.
+Caller key pins apply to the first provider. Rule pins travel with their route.
+The fork keeps a direct credential on its original destination.
 
-A provider already named by the caller, a rule or a virtual key remains selected
-by default. The optional append, redirect and prune settings adjust this policy.
-For a named provider, pruning applies only when appending alternatives is enabled
-or the request was actually redirected, following the native settings contract.
-A due held-key check on a named provider keeps healthy fallbacks even when
-appending alternatives to ordinary named traffic is off. A named recovering
-provider keeps its requests; adding alternatives still follows the append setting. If every explicitly configured
-fallback is failing, redirecting can use the healthy compatible, allowed global
-pool. A managed provider without an eligible key is excluded; native keyless
-providers remain supported.
-If the key catalog cannot be read, health is unknown: that lookup failure alone
-does not prune an explicit fallback or redirect a named provider.
-Explicit caller/rule key pins and direct credentials retain their native
-precedence. Core owns the retry budget and native SessionAffinity owns binding
-updates. Its adaptive decorator
-rejects a binding only for a confirmed credential or model refusal, or an
-ineligible grant. Temporary failures from other traffic do not displace a
-session before its own attempt. Generated fallback chains retain its eligible
-route so native affinity can select it. A known portable typed request can retry
-its bound key once after a temporary rate limit when the wait fits, then release
-the preference if the limit persists. An active session with signed or encrypted history or a
-reference to stored state keeps its placement. Its own request can recheck
-the bound key once a hold is due. A failed continuation neither moves nor
-refreshes the binding. See [session affinity](/providers/session-affinity#key-level).
-Adaptive routing adds no second retry loop.
-An unused recovery reservation is released for other traffic. Explicit pins
-remain a separate native choice.
+- Rate limits hold the key for the affected model. A rejected credential or
+  account-wide quota refusal holds the key for every model. Timeouts and
+  transient stream failures affect health without creating a hold.
+- A hold's deadline is the earliest normal check time. If every eligible key
+  is held, a real request goes through anyway. Its answer can clear the hold
+  before the deadline. The controller sends no synthetic requests.
+- [Session affinity](/providers/session-affinity#health-and-eligibility) runs
+  before ordinary key selection. A self-contained turn may use another
+  eligible key when its preferred key is held or failed. Stored or signed
+  history stays on its authorized placement. Only core controls the retry
+  budget and provider wait hints.
 
-With adaptive key selection on, errors have the strongest influence, then
-first-response latency relative to eligible peers and current load. Static key
-weights apply when adaptive key selection is off; transient health alone does
-not override that mode. An eligible native session binding can be followed in
-either mode, ahead of ordinary key selection. Both
-modes normally skip held managed keys. A due hold can reserve a real checking
-request. Rate limits do not create holds: native retries own backpressure for
-the current request, including the selected key's explicit Retry-After.
-When every eligible key has a confirmed refusal, core's native last-resort
-attempt retains the earliest-check choice without admitting another checking
-lease. In a mixed pool, temporarily unhealthy keys without a hold can receive
-fallback traffic before any held key is checked early. Cancellation and caller
-faults do not reduce key health. Long successful streams measure the first
-response, not the duration of generation.
-
-When the caller, rules and virtual key leave the provider open, the router
-chooses the primary by weight. A slightly slower provider can still serve new
-sessions. First-response latency is compared across providers for the requested
-model. Each provider contributes the average health of its usable keys.
-Held keys stay out of this average. A partial failure remains visible in incidents.
-Adaptive key selection also excludes keys in cooldown. With static key
-selection, the average follows configured weights because a key in cooldown
-can still receive traffic. If all unheld weights are zero, each unheld key
-has equal weight.
-
-The router counts active attempts across those keys for the provider and model.
-A busy provider gets a smaller share, with a bounded adjustment so that a fast
-refusal cannot outweigh healthy streams on load alone. Keyless providers use
-their own active attempts. A larger key count implies no extra quota.
-The request's own fallbacks keep their order and generated alternatives
-follow in descending health order. Key selection runs within the chosen provider.
-
-When all eligible directions have zero ordinary weight, an unnamed request
-still has a native primary attempt. Its last-resort selection uses the same
-distinction between possible capacity and confirmed refusals as key selection.
-The effective native key-pool policy (including configured-weight mode) still
-applies inside each provider. Due checks keep their priority. The all-failed
-choice does not generate additional failing fallbacks or redirect an explicitly
-named request. No additional request, worker pool, concurrency limit or user
-setting is introduced.
-Routing evaluates the grant and key pool for the actual provider and model of
-each direction. The model catalog resolves provider-specific names for inferred
-routes. A redirect keeps a compatible explicit fallback on its own model and
-places the former primary after its alternatives. An explicit key or direct
-credential remains bound to the originating provider.
-
-A transient failure excludes a key for a short cooldown. When that wait ends,
-the key returns to Recovering with a reduced ordinary traffic share, without
-counting a success or changing its observed metrics. Held keys remain excluded
-until a real check or an explicit release resolves the hold.
-
-A due hold gets a single real checking request when native session affinity
-has not chosen a healthy route and key. A healthy binding is not sacrificed
-for an optional check; recovery can wait for suitable traffic.
-A degraded or recovering route with no accepted health sample for 30 seconds
-can use the same lease for one fresh observation. A missing `last_observed` is
-unknown age and also permits that check. This priority lease does not exclude
-ordinary traffic from a recovering key. The next accepted health sample resets
-the interval; starting requests and cancellations do not. Elapsed time alone
-does not improve the score or certify recovery.
-
-Recovery uses the route's observed latency and clean-response progress instead
-of multiplying that progress by the preceding failure episode's error penalty.
-On the fifth clean recovery outcome, the old error estimate is reset; incident
-history remains available. A new failure still affects health. One active
-admission lease limits priority checks; healthy fallbacks remain available.
-
-The router measures attempts and outcomes. It does not infer a requests-per-minute
-or token quota from them. Actual traffic shares also depend on session reuse,
-explicit routing choices, retries and fallbacks.
-
-After five minutes an unreported check can be replaced. Its old physical request
-may still be running. Its late outcome releases only the in-flight count;
-health measurements, the hold and incident evidence belong to the newer
-check. Ordinary requests keep contributing their own outcomes.
-
-When adaptive key selection is off, a non-held recovery check reserves only the
-provider and model. Configured weights and native key affinity still choose the
-key. Only the key that actually serves the request receives a health observation;
-a successful response on another key does not establish recovery for an untried
-key.
-
-One such provider check is admitted at a time, with a 30-second interval
-after completion. Held-key checks retain their specific credential in both modes.
-
-Ordinary parsed requests remain adaptive regardless of body size, including
-requests above 10 MiB and requests with streaming responses. The native OSS
-application does not register the upstream large-payload passthrough extension.
-If an external integration activates `LargePayloadMode`, that request retains
-upstream routing and key selection and does not enter adaptive observation.
-
-Holds use core's existing `FailureClass` and the refusal's scope.
-Credential and quota refusals hold the whole key; model access, retired models
-and region refusals hold one model. Rate limits are observations, not durable
-credential refusals; [native retries](/features/retries-and-fallbacks#provider-retry-hints)
-handle their explicit wait hints. A due key receives a single real
-checking request. Successful checks release it into recovery; no synthetic probe
-traffic is sent. Transient failures and timeouts affect health but do not create
-credential holds. For the same scope, refusal and credential revision, a hold
-recurring within ten minutes of an automatic release resumes its previous
-ladder rung. Operator release and configuration edits reset the ladder.
-Active holds are durable. Recent automatic releases retain at most 8,192 entries
-for ten minutes, evicting the oldest first at capacity; this node-local window
-is not restored after process loss. A stream failure is observed per attempt, including failed
-startup attempts that core retries before response plugins see them.
-An explicit key pin is explained by core in the same routing log; it is not
-reported as an adaptive selection.
+**Incidents** shows duration, worst state and checks. The summary uses the
+whole filtered result, independently of pagination. Median resolution time
+counts confirmed recoveries. A configuration change can end an observation
+without proving recovery. Use the event links to inspect actual attempts and
+their `bifrost_alb_*` metadata in the native request logs.
 
 ## State and maintenance
 
 The native `config.db` holds conditions, lifecycle incidents and their events.
-On startup, legacy rate-limit holds and their recovery penalties are retired.
-Their incidents close as no longer observed, without claiming provider recovery.
-A condition's next-check time is an admission time, never an expiry time. Due
-conditions survive restart, telemetry eviction and idle cleanup until a real
-check, an operator action or a configuration change resolves them. Reading
-`/api/adaptive-routing/status` does not mutate any routing state. Non-held
-transient cooldowns become usable immediately at their deadline. Existing
-maintenance records the corresponding `state_changed` incident transition and its cooldown reason
-without adding a request, a success, a sample, or a new `last_observed` time.
-A timer can return an incident to Recovering, but cannot mark it resolved.
+Holds survive restart, telemetry eviction and idle cleanup. A timed transition
+back to Recovering is not evidence that a provider served a request.
 
 Each attempt captures the actual selected key's configuration fingerprint, the
 provider worker's configuration revision and its condition/probe generations.
@@ -231,105 +103,23 @@ unchanged requests compare that snapshot without rebuilding its digest.
 Omitted key flags and their explicit native defaults have the same identity,
 so reading a file-supplied key back from SQLite does not release its hold.
 
-One lifecycle writer commits a condition and its incident events atomically,
-then publishes that state to routing. It releases the shared reader mutex during
-SQLite IO. The existing configuration database uses WAL with `synchronous=FULL`;
-normal health samples do not write to the database. Health diagnostics that
-need a lifecycle write while the writer is busy are coalesced by route and
-reconciled by the existing maintenance loop; they never block an unrelated
-healthy request behind that writer. This reconciles current health rather than
-queuing every intermediate state: a brief degradation that recovers before the
-flush may be absent from optional history. Active holds and their lifecycle
-events still commit synchronously.
-Observation-only updates,
-including a new healthy model or a previously unused key, skip the writer queue.
-A failed manual release
-returns an error and leaves the committed hold in force. Storage errors are
-visible in the status response and native routing logs. Startup fails if durable
-state cannot be read instead of silently starting with empty restrictions.
-Provider/key edits and removal finish their native operation even if adaptive
-cleanup fails. Maintenance retries that cleanup, and startup compares persisted
-incident/condition identity against the live configuration. An endpoint edit
-followed by process loss therefore closes the old observations as **No longer
-observed**, without claiming recovery or applying the old endpoint's hold.
+A single writer commits each condition and its events in the same SQLite
+transaction before publishing the change. A failed manual release leaves the
+committed hold in force. A failed startup read stops startup. Health samples
+run in memory. Optional diagnostic changes can be coalesced during contention.
+When history is off, required hold transitions and request logs still work.
 
-The routing telemetry cache retains at most 8,192 key/model records. Maintenance
-removes idle telemetry after 24 hours; it never deletes unresolved conditions.
-The configured snapshot interval saves the most recent telemetry, at most 2,048
-records and 1 MiB, including `last_observed`. Older snapshots without that field
-have unknown observation age, not fresh or healthy evidence. Idle cleanup uses
-`last_seen` activity independently. The snapshot carries the lifecycle revision and cannot cross
-a later key rotation or state transition. In-flight attempts and probe leases
-are not restored: after restart a due condition can receive a fresh real check.
-Probe admission only reserves an in-memory lease; it never writes SQLite.
-Provider-only admission is kept separately from key health, bounded to 8,192
-provider/model entries, and never evicts a live lease to admit another check.
-Expired entries are removed by maintenance. A check that never reaches an
-attempt expires after five minutes; cancellation, a different dispatched route
-and observation rejection release its own lease without inventing a health sample.
-While a lifecycle writer is busy, optional checks yield to healthy alternatives.
-**Completed checks** counts checks whose outcomes were durably recorded. The
-actual start time and result are committed together when the attempt finishes.
-Cancellation frees the lease without reducing health or counting a completed
-check. A process lost mid-check leaves the existing durable hold unchanged.
+The telemetry cache holds up to 8,192 routes. Idle records expire after 24 hours.
+A checkpoint keeps up to 2,048 records or 1 MiB. In-flight attempts and check
+reservations are never restored. Editing or removing credentials invalidates
+old observations. A late outcome cannot release a newer hold.
 
-Incidents use server-side filters, ordering and cursor pagination through
-`GET /api/adaptive-routing/incidents` and `GET /api/adaptive-routing/incidents/{id}`.
-The dashboard shows an incident's actual interval, clipped to its selected time
-window. Use `overlap=true` with `from` and `to` to include incidents open during
-any part of the window. The default filter uses opening time. Cursors bind the
-mode and its filters. Current observations are grouped by provider and model.
-An active key or hold probe lease appears as a check in progress. Provider
-probes in static key mode do not identify a key before dispatch. A due hold
-without a lease remains eligible for a real check. The dashboard releases the
-specific `condition_id` it displays. The API returns 409 if that condition
-has since changed, and other holds on the same key remain in effect.
-A one-hour gap in recovery traffic is **Waiting for traffic**, not a recovery.
-Key/provider removal ends the old observation as **No longer observed**;
-`closed_at` records that end, while `resolved_at` is set only for confirmed
-recovery. Maintenance deletes closed incidents and their events after the
-configured retention, in batches of at most 1,000. Incidents that have held a key
-remain open until recovery or a configuration change ends that observation.
-Optional health observations close as **No longer observed** when their telemetry
-is evicted or becomes idle; disabling history also closes only these optional
-observations. New optional observations stop when 16,384 open incidents already
-exist. Required hold history is never dropped to meet that limit. Maintenance
-does not rewrite unchanged incidents or invalidate an unchanged checkpoint.
-The incident retains its recorded refusal cause after recovery; showing that
-cause does not depend on retaining the request log or loading a particular event page.
-If a model refusal changes into a whole-key refusal, or the reverse, successful
-requests advance all related open incidents together. A configuration edit
-still ends the old observation without claiming recovery. Incident identity
-survives independently of telemetry checkpoints, so an unchanged credential
-continues recovery after restart. Duration pagination keeps the first page's
-reference time even when an incident closes while later pages are loaded.
+This fork requires one active process. It stores history in the configuration
+database and has no cluster-wide propagation or leader election. The Labpics
+deployment uses one replica with `Recreate` and a ReadWriteOnce volume. Include
+`config.db` in backups.
 
-**Record Routing History** controls optional health diagnostics. Required
-condition lifecycle records remain durable while it is off, and native request
-log explanations remain available. A timer is not evidence of recovery.
-
-This implementation has one active process and one local SQLite writer. The
-Labpics deployment uses one replica, `Recreate`, a ReadWriteOnce data volume and
-a 120-second termination allowance. Its existing `config.db` backup covers the
-adaptive lifecycle. It does not implement Enterprise cluster replication or
-leader election; independently active replicas must not share this runtime.
-
-A local Linux measurement on an i9-12900K measured a condition/incident/event
-transaction at 3.29 ms with FULL durability (0.38 ms with NORMAL). This is the
-cost of a lifecycle transition, not a per-request write. With two providers and
-four managed keys, local runs measured 3.78–5.17 microseconds and
-2,296 bytes per request; key selection measured 2.21–2.94 microseconds and attempt
-observation 1.08–1.48 microseconds. Timing varies with other work on this host;
-allocation counts remained 22, 11 and 3 respectively. Explicit-provider and unconfigured paths retain
-zero allocations. The contention test
-checks warmed and first-use healthy requests while a release is waiting for
-SQLite's writer lock.
-
-The integration consists of the routing plugin, existing `KeySelector`, a small
-optional core attempt-observation hook and the existing HTTP administration
-routes. No separate engine, gateway or process is required. When upstream ships
-this behavior in the open-source path, remove the local controller while keeping
-the externally observable routing and streaming regression tests.
+## Verification
 
 Focused checks after preparing the local Go workspace:
 

@@ -35,10 +35,21 @@ type IncidentQuery struct {
 	Overlap                                                     bool `json:",omitempty"` // Match the incident lifetime against the complete window.
 }
 
+type IncidentSummary struct {
+	Total            int64  `json:"total"`
+	NeedsAttention   int64  `json:"needs_attention"`
+	Ongoing          int64  `json:"ongoing"`
+	OldestOpenNS     *int64 `json:"-"`
+	LongestOngoingMS *int64 `json:"longest_ongoing_ms"`
+	MedianResolvedMS *int64 `json:"median_resolved_ms"`
+	Resolved         int64  `json:"resolved"`
+}
+
 type IncidentPage struct {
-	Incidents  []Incident `json:"incidents"`
-	NextCursor string     `json:"next_cursor,omitempty"`
-	Total      int64      `json:"total"`
+	Incidents  []Incident      `json:"incidents"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+	Total      int64           `json:"total"`
+	Summary    IncidentSummary `json:"summary"`
 }
 
 type IncidentDetail struct {
@@ -287,7 +298,7 @@ func normalizeIncidentQuery(q IncidentQuery) (IncidentQuery, error) {
 		q.Sort = "newest"
 	}
 	switch q.Sort {
-	case "newest", "oldest", "attention", "longest":
+	case "newest", "oldest", "attention", "longest", "shortest":
 	default:
 		return q, ErrInvalidIncidentQuery
 	}
@@ -310,6 +321,10 @@ func incidentQueryFingerprint(q IncidentQuery) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func incidentFilters(db *gorm.DB, q IncidentQuery) *gorm.DB {
+	if q.Status == "ongoing" {
+		db = db.Where("closed_ns IS NULL")
+		q.Status = ""
+	}
 	for _, f := range [][2]string{{"provider", q.Provider}, {"model", q.Model}, {"key_id", q.KeyID}, {"status", q.Status}, {"scope", q.Scope}} {
 		if f[1] != "" {
 			db = db.Where(f[0]+" = ?", f[1])
@@ -347,22 +362,47 @@ func (s *AdaptiveRoutingStore) ListIncidents(ctx context.Context, q IncidentQuer
 		}
 	}
 	base := incidentFilters(s.store.DB().WithContext(ctx).Model(&Incident{}), q)
-	if err := base.Session(&gorm.Session{}).Count(&page.Total).Error; err != nil {
+	// Figures refer to the full filtered window. Fetch at most two
+	// durations for the median, even on a large incident history.
+	summary := &page.Summary
+	if err := base.Session(&gorm.Session{}).Select(`COUNT(*) AS total,
+		COUNT(CASE WHEN status = 'needs_attention' THEN 1 END) AS needs_attention,
+		COUNT(CASE WHEN closed_ns IS NULL THEN 1 END) AS ongoing,
+		MIN(CASE WHEN closed_ns IS NULL THEN opened_ns END) AS oldest_open_ns,
+		COUNT(CASE WHEN status = 'resolved' AND closed_ns IS NOT NULL THEN 1 END) AS resolved`).Scan(summary).Error; err != nil {
 		return page, err
+	}
+	page.Total = summary.Total
+	if start := summary.OldestOpenNS; start != nil {
+		elapsed := time.Duration(max(0, c.AsOf-*start)).Milliseconds()
+		summary.LongestOngoingMS = &elapsed
+	}
+	if n := int(summary.Resolved); n != 0 {
+		var durations []int64
+		if err := base.Session(&gorm.Session{}).Where("status = ? AND closed_ns IS NOT NULL", "resolved").
+			Select("closed_ns - opened_ns").Order("closed_ns - opened_ns ASC").
+			Offset((n - 1) / 2).Limit(2 - n%2).Scan(&durations).Error; err != nil {
+			return page, err
+		}
+		if len(durations) > 0 {
+			mid := durations[0] + (durations[len(durations)-1]-durations[0])/2
+			ms := time.Duration(mid).Milliseconds()
+			summary.MedianResolvedMS = &ms
+		}
 	}
 	db := base.Session(&gorm.Session{})
 	expr := "opened_ns"
 	dir := "DESC"
 	op := "<"
-	if q.Sort == "oldest" {
+	if q.Sort == "oldest" || q.Sort == "shortest" {
 		dir = "ASC"
 		op = ">"
 	}
-	if q.Sort == "longest" {
+	if q.Sort == "longest" || q.Sort == "shortest" {
 		expr = fmt.Sprintf("(CASE WHEN closed_ns IS NULL OR closed_ns > %d THEN %d ELSE closed_ns END - opened_ns)", c.AsOf, c.AsOf)
 	}
 	if q.Sort == "attention" {
-		rank := "CASE WHEN closed_ns IS NULL THEN 0 ELSE 1 END"
+		rank := "CASE WHEN status = 'needs_attention' THEN 0 WHEN closed_ns IS NULL THEN 1 ELSE 2 END"
 		if q.Cursor != "" {
 			db = db.Where("("+rank+") > ? OR (("+rank+") = ? AND (opened_ns < ? OR (opened_ns = ? AND id < ?)))", c.Rank, c.Rank, c.Value, c.Value, c.ID)
 		}
@@ -380,9 +420,11 @@ func (s *AdaptiveRoutingStore) ListIncidents(ctx context.Context, q IncidentQuer
 		c.Value = last.OpenedNS
 		c.Rank = 0
 		if last.ClosedNS != nil {
+			c.Rank = 2
+		} else if last.Status != "needs_attention" {
 			c.Rank = 1
 		}
-		if q.Sort == "longest" {
+		if q.Sort == "longest" || q.Sort == "shortest" {
 			end := c.AsOf
 			if last.ClosedNS != nil && *last.ClosedNS < end {
 				end = *last.ClosedNS

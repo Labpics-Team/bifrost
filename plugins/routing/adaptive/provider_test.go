@@ -82,8 +82,38 @@ func TestAdaptiveProviderRedirectAndFallbackPin(t *testing.T) {
 	r = routeRequest("p1")
 	c.Route(ctx, r)
 	p, _, _ = r.GetRequestFields()
-	if p != "p1" {
-		t.Fatal("explicit credential moved providers")
+	if p != "p2" || ctx.Value(schemas.BifrostContextKeyAPIKeyID) != "a" {
+		t.Fatal("caller pin did not follow the first provider")
+	}
+	meta, _ := ctx.Value(schemas.BifrostContextKeyLoadBalancerAttempt).(map[string]string)
+	if meta[alb+"decision"] != "pinned_rerouted" || meta[alb+"rerouted"] != "true" || meta[alb+"requested_provider"] != "p1" {
+		t.Fatalf("redirect was not recorded: %+v", meta)
+	}
+	ctx = testContext()
+	ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "a")
+	r = routeRequest("p1")
+	c.Route(ctx, r)
+	p, _, f = r.GetRequestFields()
+	if p != "p2" || len(f) != 1 || f[0].KeyID != "a" || ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID) != "" {
+		t.Fatalf("rule pin did not stay with its provider: %v %v", p, f)
+	}
+	cfg.RerouteFailedDirections, cfg.AppendFallbacksToPinned = false, true
+	c.Apply(cfg)
+	pinned := schemas.Fallback{Provider: "p2", Model: "m", KeyID: "a"}
+	unpinned := schemas.Fallback{Provider: "p2", Model: "m"}
+	ctx = testContext()
+	ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "a")
+	r = routeRequest("p2", pinned, unpinned)
+	c.Route(ctx, r)
+	if _, _, chain := r.GetRequestFields(); !slices.Equal(chain, []schemas.Fallback{unpinned}) {
+		t.Fatalf("explicit fallback lost its own key scope: %v", chain)
+	}
+	first := schemas.Fallback{Provider: "p2", Model: "m", KeyID: "a"}
+	second := schemas.Fallback{Provider: "p2", Model: "m", KeyID: "b"}
+	r = routeRequest("p1", first, second, first)
+	c.Route(testContext(), r)
+	if _, _, chain := r.GetRequestFields(); !slices.Equal(chain, []schemas.Fallback{first, second}) {
+		t.Fatalf("generated provider duplicated a configured fallback: %v", chain)
 	}
 }
 
@@ -1104,5 +1134,36 @@ func TestAdaptiveProviderRecoveryCapacityPreservesLiveChecks(t *testing.T) {
 	}
 	if len(c.providerChecks) != 0 {
 		t.Fatal("expired provider admissions were retained without further traffic")
+	}
+}
+
+func TestAdaptivePinnedRequestChecksOnlyItsKey(t *testing.T) {
+	for field, pin := range map[schemas.BifrostContextKey]string{
+		schemas.BifrostContextKeyAPIKeyID:              "a",
+		schemas.BifrostContextKeyAPIKeyName:            "A",
+		schemas.BifrostContextKeyRoutingPinnedAPIKeyID: "a",
+	} {
+		c, now := providerController()
+		cfg := c.Config()
+		cfg.RerouteFailedDirections = true
+		c.Apply(cfg)
+		observe(c, "p1", "m", "b", responseError(429))
+		*now = now.Add(time.Minute)
+		observe(c, "p1", "m", "a", responseError(429))
+		ctx := testContext()
+		ctx.SetValue(field, pin)
+		req := routeRequest("p1")
+		c.Route(ctx, req)
+		if p, _, _ := req.GetRequestFields(); p != "p2" || ctx.Value(probeContextKey{}) != nil {
+			t.Fatalf("%s diverted to an unreachable check on %s", field, p)
+		}
+		*now = now.Add(time.Minute)
+		ctx = testContext()
+		ctx.SetValue(field, pin)
+		req = routeRequest("p1")
+		c.Route(ctx, req)
+		if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); !ok || lease.KeyID != "a" {
+			t.Fatalf("%s lost its own check: %+v", field, lease)
+		}
 	}
 }

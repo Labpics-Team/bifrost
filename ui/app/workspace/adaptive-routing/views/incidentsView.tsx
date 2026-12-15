@@ -14,13 +14,12 @@ import {
 	useGetAdaptiveRoutingStatusQuery,
 } from "@/lib/store/apis/adaptiveRoutingApi";
 import { type AdaptiveRoutingIncidentQuery, INCIDENT_SCOPES, INCIDENT_SORTS, INCIDENT_STATUSES } from "@/lib/types/adaptiveRouting";
-import { Link } from "@tanstack/react-router";
-import { Activity, ChevronLeft, ChevronRight, PanelRightOpen, RefreshCw } from "lucide-react";
+import { Activity, ChevronLeft, ChevronRight, PanelRightOpen, RefreshCw, ListFilter } from "lucide-react";
 import { parseAsBoolean, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { IncidentDetail } from "./incidentDetail";
-import { IncidentAction, IncidentCause, incidentDuration, IncidentStatus, IncidentSummary } from "./incidentDisplay";
+import { IncidentAction, IncidentCause, formatDuration, incidentDuration, IncidentStatus, IncidentSummary } from "./incidentDisplay";
 import { RoutingQueryState } from "./routingQueryState";
 
 // The cursor stack changes only on navigation. Polling refreshes the same page.
@@ -28,10 +27,12 @@ function IncidentTable({
 	filters,
 	live,
 	onSelect,
+	onFocusStatus,
 }: {
 	filters: AdaptiveRoutingIncidentQuery;
 	live: boolean;
 	onSelect: (id: string) => void;
+	onFocusStatus: (status: "needs_attention" | "ongoing" | "") => void;
 }) {
 	const { t } = useTranslation("observability");
 	const locale = useLocale();
@@ -39,11 +40,12 @@ function IncidentTable({
 	const query = useGetAdaptiveRoutingIncidentsQuery(
 		{ ...filters, limit: 25, cursor: cursors[cursors.length - 1] },
 		{
-			pollingInterval: live ? 5000 : 0,
+			pollingInterval: live ? 60_000 : 0,
 			skipPollingIfUnfocused: true,
 		},
 	);
 	const data = query.currentData;
+	const summary = data?.summary;
 	const date = (value: string) => new Date(value).toLocaleString(locale);
 	return (
 		<div className="space-y-3">
@@ -59,6 +61,42 @@ function IncidentTable({
 			<RoutingQueryState loading={!data && query.isFetching} error={query.error} retry={() => void query.refetch()} />
 			{data && (
 				<>
+					{summary && (
+						<div
+							className="grid grid-cols-2 divide-x rounded-sm border text-start text-xs md:grid-cols-4"
+							data-testid="adaptive-incident-figures"
+						>
+							{(
+								[
+									["incidents", data.total.toLocaleString(locale), ""],
+									["needsAttention", summary.needs_attention.toLocaleString(locale), "needs_attention"],
+									["medianResolution", formatDuration(summary.median_resolved_ms, locale), null],
+									["longestOngoing", formatDuration(summary.longest_ongoing_ms, locale), "ongoing"],
+								] as const
+							).map(([field, value, focus]) => {
+								const label = (
+									<>
+										<span className="text-muted-foreground">{t(`adaptiveRouting.${field}`)}</span>
+										<strong className="mt-1 block text-xl font-semibold tabular-nums">{value}</strong>
+									</>
+								);
+								return focus === null ? (
+									<div key={field} className="p-4">
+										{label}
+									</div>
+								) : (
+									<button
+										key={field}
+										type="button"
+										className="hover:bg-muted/40 cursor-pointer p-4 text-start"
+										onClick={() => onFocusStatus(focus)}
+									>
+										{label}
+									</button>
+								);
+							})}
+						</div>
+					)}
 					<div className="overflow-hidden rounded-sm border" data-testid="adaptive-incidents-table">
 						<Table>
 							<TableHeader>
@@ -84,31 +122,28 @@ function IncidentTable({
 										</TableCell>
 										<TableCell>
 											<button
-												className="max-w-72 cursor-pointer space-y-1 text-left hover:underline"
+												className="block max-w-72 cursor-pointer space-y-0.5 text-left hover:underline"
 												onClick={() => onSelect(incident.id)}
 												data-testid="adaptive-incident-open"
 											>
 												<div className="truncate font-medium">
 													{getProviderLabel(incident.provider)}
-													{incident.model ? ` · ${incident.model}` : ""}
+													{incident.model ? " · " + incident.model : ""}
+													{incident.key_name || incident.key_id ? " › " + (incident.key_name || incident.key_id) : ""}
 												</div>
-												{(incident.key_name || incident.key_id) && (
-													<div className="text-muted-foreground truncate text-xs" title={incident.key_id}>
-														{incident.key_name || incident.key_id}
-													</div>
-												)}
 												<div className="text-muted-foreground text-xs">{t(`adaptiveRouting.incidentScopes.${incident.scope}`)}</div>
 											</button>
 										</TableCell>
-										<TableCell className="max-w-64 text-sm whitespace-normal">
+										<TableCell className="max-w-64 truncate text-sm">
 											<div className="font-medium" data-testid="adaptive-incident-cause">
-												<IncidentCause cause={incident.failure_class} />
-											</div>
-											<div className="text-muted-foreground mt-1 text-xs">
-												<IncidentSummary incident={incident} />
+												{incident.failure_class ? (
+													<IncidentCause cause={incident.failure_class} />
+												) : (
+													<IncidentSummary incident={incident} />
+												)}
 											</div>
 										</TableCell>
-										<TableCell className="text-muted-foreground max-w-64 text-sm whitespace-normal">
+										<TableCell className="text-muted-foreground max-w-64 truncate text-sm">
 											<IncidentAction incident={incident} />
 										</TableCell>
 										<TableCell className={`bg-card sticky right-0 z-10 ${PIN_SHADOW_RIGHT}`}>
@@ -172,17 +207,29 @@ export default function IncidentsView() {
 		provider: parseAsSafeString.withDefault(""),
 		model: parseAsSafeString.withDefault(""),
 		key_id: parseAsSafeString.withDefault(""),
-		status: parseAsStringLiteral(["", ...INCIDENT_STATUSES]).withDefault(""),
+		status: parseAsStringLiteral(["", "ongoing", ...INCIDENT_STATUSES]).withDefault(""),
 		scope: parseAsStringLiteral(["", ...INCIDENT_SCOPES]).withDefault(""),
-		sort: parseAsStringLiteral(INCIDENT_SORTS).withDefault("newest"),
+		sort: parseAsStringLiteral(INCIDENT_SORTS).withDefault("attention"),
 		from: parseAsSafeString.withDefault(""),
 		to: parseAsSafeString.withDefault(""),
 		overlap: parseAsBoolean.withDefault(false),
 		live: parseAsBoolean.withDefault(true),
 		incident: parseAsSafeString.withDefault(""),
 	});
+	const [showFilters, setShowFilters] = useState(
+		Boolean(
+			filters.provider ||
+			filters.model ||
+			filters.key_id ||
+			filters.status ||
+			filters.scope ||
+			filters.from ||
+			filters.to ||
+			filters.overlap,
+		),
+	);
 	const config = useGetAdaptiveRoutingConfigQuery();
-	const status = useGetAdaptiveRoutingStatusQuery(undefined, { pollingInterval: filters.live ? 5000 : 0, skipPollingIfUnfocused: true });
+	const status = useGetAdaptiveRoutingStatusQuery(undefined, { pollingInterval: filters.live ? 60_000 : 0, skipPollingIfUnfocused: true });
 	const incompleteOverlap = filters.overlap && (!filters.from || !filters.to);
 	const queryFilters: AdaptiveRoutingIncidentQuery = {
 		q: filters.q || undefined,
@@ -239,11 +286,12 @@ export default function IncidentsView() {
 						))}
 					</SelectContent>
 				</Select>
-				<Button variant="outline" asChild>
-					<Link to="/workspace/adaptive-routing">{shell("nav.adaptiveRoutingDashboard")}</Link>
+				<Button variant="outline" aria-expanded={showFilters} aria-controls="incident-filters" onClick={() => setShowFilters(!showFilters)}>
+					<ListFilter className="size-4" />
+					{t("filters.filters")}
 				</Button>
 			</div>
-			<div className="flex flex-wrap gap-3 rounded-sm border p-3">
+			<div hidden={!showFilters} id="incident-filters" className="flex flex-wrap gap-3 rounded-sm border p-3">
 				{(["provider", "model", "key_id"] as const).map((key) => (
 					<label key={key} className="min-w-40 flex-1 space-y-1 text-xs">
 						<span className="text-muted-foreground">{t(`adaptiveRouting.filterFields.${key}`)}</span>
@@ -265,6 +313,7 @@ export default function IncidentsView() {
 						</SelectTrigger>
 						<SelectContent>
 							<SelectItem value="all">{t("adaptiveRouting.allStatuses")}</SelectItem>
+							<SelectItem value="ongoing">{t("adaptiveRouting.historyOpen")}</SelectItem>
 							{INCIDENT_STATUSES.map((value) => (
 								<SelectItem key={value} value={value}>
 									{t(`adaptiveRouting.incidentStatuses.${value}`)}
@@ -332,6 +381,10 @@ export default function IncidentsView() {
 					filters={queryFilters}
 					live={filters.live}
 					onSelect={(incident) => void setFilters({ incident })}
+					onFocusStatus={(status) => {
+						setShowFilters(true);
+						void setFilters({ status, sort: status === "ongoing" ? "longest" : "attention" });
+					}}
 				/>
 			)}
 			{filters.incident && (

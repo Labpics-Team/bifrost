@@ -140,7 +140,7 @@ export function AdaptiveIncidentHistory({
 	const to = anchor;
 	const history = useGetAdaptiveRoutingIncidentsQuery(
 		{ from: new Date(from).toISOString(), to: new Date(to).toISOString(), overlap: true, sort: "attention", limit: historyPageSize },
-		{ skip: !config.data, pollingInterval: live ? 10_000 : 0, skipPollingIfUnfocused: true },
+		{ skip: !config.data, pollingInterval: live ? 60_000 : 0, skipPollingIfUnfocused: true },
 	);
 	// Retain one successful page together with the bounds used to request it.
 	// Polling a new time window keeps the current rows and their focus mounted.

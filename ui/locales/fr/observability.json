@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "Le rétablissement attend du trafic réel."
 		},
 		"actions": {
-			"held": "La clé reste suspendue jusqu’à ce qu’une requête réelle la vérifie.",
+			"noAlternative": "Aucune autre route disponible",
+			"held": "Clé bloquée",
 			"check_credentials": "Vérifiez les identifiants ou le quota dans les paramètres du fournisseur, ou libérez la clé pour la vérifier maintenant.",
 			"recovering": "Les requêtes réelles réussies rétablissent sa part du trafic.",
-			"failed": "Les alternatives saines reçoivent le trafic pendant la vérification de cette route.",
-			"degraded": "Sa part du trafic est réduite jusqu’à l’amélioration des observations."
+			"failed": "Hors rotation",
+			"degraded": "Priorité réduite"
 		},
 		"eventMessages": {
 			"configuration_changed": "La configuration a changé ; l’ancienne route n’est plus observée.",
@@ -44,7 +45,7 @@
 		"history": "Enregistrer l'historique du routage",
 		"historyHelp": "Enregistrer les événements d’incident. L’historique survit aux redémarrages ; la conservation des requêtes est indépendante.",
 		"retention": "Conservation de l'historique (jours)",
-		"retentionHelp": "Conserver les incidents clos de 1 à 30 jours. Les incidents ouverts sont conservés.",
+		"retentionHelp": "Conserver les incidents clos de 1 à 30 jours. Les incidents ouverts sont conservés. Les modifications prennent effet au redémarrage.",
 		"snapshot": "Enregistrer l'état du routage toutes les (secondes)",
 		"snapshotHelp": "Enregistrer les statistiques limitées toutes les 5 à 86 400 secondes. Les suspensions et transitions sont enregistrées immédiatement.",
 		"saved": "Paramètres de routage enregistrés et appliqués.",
@@ -148,7 +149,8 @@
 			"newest": "Plus récents d’abord",
 			"oldest": "Plus anciens d’abord",
 			"attention": "Attention requise d’abord",
-			"longest": "Plus longs d’abord"
+			"longest": "Plus longs d’abord",
+			"shortest": "Les plus courts en premier"
 		},
 		"filterFields": {
 			"provider": "Fournisseur",
@@ -173,7 +175,15 @@
 			"unknown": "Erreur inconnue",
 			"timeout": "Délai dépassé",
 			"cancelled": "Requête annulée"
-		}
+		},
+		"releaseAll": "Tout libérer",
+		"releaseAllHelp": "Libérer toutes les clés pour tous les modèles ? Un nouveau refus peut bloquer à nouveau une clé.",
+		"heldHelp": "Si le blocage concerne un modèle, la clé reste disponible pour les autres.",
+		"noHolds": "Aucune clé bloquée",
+		"incidents": "Incidents",
+		"needsAttention": "À traiter",
+		"medianResolution": "Durée médiane de résolution",
+		"longestOngoing": "Le plus long en cours"
 	},
 	"labels": {
 		"total": "Total",

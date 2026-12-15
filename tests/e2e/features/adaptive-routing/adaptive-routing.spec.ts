@@ -93,7 +93,7 @@ test('resolved incidents retain visible causes independently of generic summarie
   } }))
   await page.goto('/workspace/adaptive-routing/incidents')
   await expect(page.getByTestId('adaptive-incident-cause')).toHaveText('Rate limit reached')
-  await expect(page.getByTestId('adaptive-incident-row')).toContainText('The route serves normally again.')
+  await expect(page.getByTestId('adaptive-incident-row')).toContainText('Resolved')
   await page.getByTestId('adaptive-incident-open').click()
   const detail = page.getByTestId('adaptive-incident-detail')
   await expect(detail.locator('dd').filter({ hasText: 'Rate limit reached' })).toBeVisible()
@@ -205,7 +205,7 @@ test('dashboard groups live keys and opens an overlapping incident on the select
   const overview = page.getByTestId('adaptive-routing-table')
   const group = overview.getByTestId('adaptive-routing-group').filter({ hasText: 'frontier-reasoning' })
   await expect(overview.getByTestId('adaptive-routing-group')).toHaveCount(2)
-  await expect(group).toContainText('2 Held')
+  await expect(overview.getByRole('button', { name: 'Held keys · 2' })).toBeVisible()
   await expect(group).toContainText('1 Failed')
   await expect(overview.getByTestId('adaptive-routing-key')).toHaveCount(0)
   await group.focus()
@@ -445,11 +445,13 @@ test('Russian incident text follows system codes and preserves provider text and
     ],
   } }))
   await page.goto('/workspace/adaptive-routing/incidents?live=false')
-  await expect(page.getByTestId('adaptive-incident-row')).toContainText('Маршрут больше не наблюдается. Восстановление не подтверждено.')
+  await expect(page.getByTestId('adaptive-incident-row')).toContainText('Больше не наблюдается')
   await page.getByTestId('adaptive-incident-open').click()
   const detail = page.getByTestId('adaptive-incident-detail')
   await expect(detail).toContainText('В течение часа реальный трафик не подтвердил восстановление.')
-  await expect(detail).toContainText('Наблюдаемое состояние маршрута изменилось:')
+  await expect(detail.getByTestId('adaptive-incident-events')).toContainText('Удержание')
+  await expect(detail.getByTestId('adaptive-incident-events')).not.toContainText('request-evidence')
+  await expect(detail.getByTestId('adaptive-incident-events').getByRole('link').first()).toHaveAttribute('href', /selected_log=request-evidence/)
   await expect(detail).toContainText('Provider diagnostic in original language')
   await expect(detail).not.toContainText('Untranslated system fallback')
   await expect(detail).not.toContainText('An old English')
@@ -480,4 +482,40 @@ test('release respects whole-key and model-scoped holds', async ({ page, dashboa
     { condition_id: 'active-whole-key-condition' },
     { condition_id: 'active-model-condition' },
   ])
+})
+
+test('held keys list releases each condition once and confirms clearing all scopes', async ({ page }) => {
+  const writes: unknown[] = []
+  const key = { provider: 'openai', key_id: 'key-1', key_name: 'Account key', state: 'held', hold_scope: 'key', condition_id: 'hold-1', failure_class: 'credential', score: 0, samples: 1, error_rate: 1, latency_ms: 10, inflight: 0, last_seen: new Date().toISOString() }
+  await page.route('**/api/adaptive-routing/status', route => route.fulfill({ json: {
+    enabled: true, routes: writes.length ? [] : ['first', 'second'].map(model => ({ ...key, model })),
+  } }))
+  await page.route('**/api/adaptive-routing/conditions/clear', route => {
+    writes.push(route.request().postDataJSON())
+    return route.fulfill({ json: {} })
+  })
+  await page.goto('/workspace/adaptive-routing?live=false')
+  await page.getByTestId('adaptive-open-holds').click()
+  const panel = page.getByTestId('adaptive-held-keys')
+  await expect(panel.getByRole('listitem')).toHaveCount(1)
+  await panel.getByTestId('adaptive-release-all').click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click()
+  expect(writes).toEqual([])
+  await panel.getByTestId('adaptive-release-all').click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Confirm' }).click()
+  await expect(panel).toContainText('No held keys')
+  expect(writes).toEqual([{}])
+})
+
+test('incident figures reflect the full result and open the longest ongoing incidents first', async ({ page }) => {
+  await page.route('**/api/adaptive-routing/incidents?*', route => route.fulfill({ json: {
+    incidents: [heldIncident], total: 278, summary: { needs_attention: 54, ongoing: 68, median_resolved_ms: 8000, longest_ongoing_ms: 75000, resolved: 210 },
+  } }))
+  await page.goto('/workspace/adaptive-routing/incidents?live=false')
+  const figures = page.getByTestId('adaptive-incident-figures')
+  await expect(figures).toContainText('278')
+  await expect(figures).toContainText('54')
+  await figures.getByRole('button', { name: /Longest ongoing/ }).click()
+  await expect.poll(() => new URL(page.url()).searchParams.get('status')).toBe('ongoing')
+  expect(new URL(page.url()).searchParams.get('sort')).toBe('longest')
 })

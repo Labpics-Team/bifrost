@@ -74,11 +74,12 @@ func TestPostLLMHookMergesLoadBalancerMetadata(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, map[string]string{
 		prefix + "decision":     "pinned_kept_failed",
 		prefix + "key_decision": "weighted",
+		prefix + "route_state":  "failed",
 	})
 
 	statusCode := 500
 	bifrostErr := &schemas.BifrostError{
-		IsBifrostError: true,
+		IsBifrostError: false,
 		StatusCode:     &statusCode,
 		Error:          &schemas.ErrorField{Message: "provider failed"},
 		ExtraFields: schemas.BifrostErrorExtraFields{
@@ -107,6 +108,9 @@ func TestPostLLMHookMergesLoadBalancerMetadata(t *testing.T) {
 	}
 	if got := logEntry.MetadataParsed[prefix+"key_decision"]; got != "weighted" {
 		t.Fatalf("expected the key decision on the row, got %#v", got)
+	}
+	if got := logEntry.MetadataParsed[prefix+"failure_class"]; got != "transient" {
+		t.Fatalf("expected the provider failure class on the row, got %#v", got)
 	}
 	if got := logEntry.MetadataParsed["tenant"]; got != "acme" {
 		t.Fatalf("expected caller metadata to survive the merge, got %#v", got)

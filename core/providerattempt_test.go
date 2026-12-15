@@ -98,7 +98,7 @@ func TestProviderAttemptObserverSeesEachRetryAndStreamingTeardown(t *testing.T) 
 				t.Fatalf("incorrect attempt observations: %+v", seen)
 			}
 			for _, a := range seen {
-				if a.info.ProviderRevision == "" || a.info.Key.ID != a.info.KeyID {
+				if a.info.ProviderRevision == "" || a.info.Key.ID != a.info.KeyID || len(a.info.Candidates) != 2 {
 					t.Fatalf("attempt lost actual provider/key configuration: %+v", a.info)
 				}
 			}
@@ -135,10 +135,10 @@ func TestProviderAttemptObserverSeesTTFTFailureBeforeHealthyFallback(t *testing.
 	if ctx.Err() != nil {
 		t.Fatalf("TTFT cancelled caller context: %v", ctx.Err())
 	}
-	if a := seen[schemas.OpenAI]; a == nil || a.failure != schemas.FailureClassTimeout {
+	if a := seen[schemas.OpenAI]; a == nil || a.failure != schemas.FailureClassTimeout || !a.info.HasFallback {
 		t.Fatalf("TTFT header refusal not observed as timeout: %+v", a)
 	}
-	if a := seen[schemas.Anthropic]; a == nil || !a.success || a.failure != "" {
+	if a := seen[schemas.Anthropic]; a == nil || !a.success || a.failure != "" || a.info.HasFallback {
 		t.Fatalf("healthy fallback not observed: %+v", a)
 	}
 }
@@ -194,7 +194,7 @@ func BenchmarkProviderAttemptObserverDisabled(b *testing.B) {
 	key := schemas.Key{ID: "key"}
 	b.ReportAllocs()
 	for b.Loop() {
-		client.beginProviderAttempt(ctx, schemas.OpenAI, "model", key, nil, "")
+		client.beginProviderAttempt(ctx, schemas.OpenAI, "model", key, nil, nil, "")
 	}
 }
 

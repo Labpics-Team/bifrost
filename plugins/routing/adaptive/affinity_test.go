@@ -464,13 +464,14 @@ func TestAdaptivePlacedReplayRechecksItsOwnKey(t *testing.T) {
 		}
 	}
 	hold("a")
-	request(schemas.OpenAI, true, "")   // Too early to recheck a.
 	request(schemas.OpenAI, false, "b") // A portable turn can use b.
+	request(schemas.OpenAI, true, "a")  // Only a can continue the stored response.
+	hold("a")
 	*now = now.Add(time.Minute)
 	request(schemas.OpenAI, true, "a") // A named provider skips adaptive route selection.
 	hold("a")
 	*now = now.Add(time.Minute)
-	request("", true, "a") // Adaptive routing has already reserved a.
+	request("", true, "a") // Native placement also wins for an unprefixed model.
 
 	hold("a")
 	hold("b")
@@ -480,9 +481,9 @@ func TestAdaptivePlacedReplayRechecksItsOwnKey(t *testing.T) {
 		t.Fatal("fixture could not reserve a")
 	}
 	lease := other.Value(probeContextKey{}).(probeReservation)
-	request("", true, "") // Cannot take another request's check or try b.
+	request("", true, "a") // Independent dispatch cannot steal an active check.
 	if !c.reservationCurrentLocked(lease, *now) || !c.reserveCondition(testContext(), routeID{schemas.OpenAI, "m", "b"}) {
-		t.Fatal("blocked continuation stole a or stranded b's unused check")
+		t.Fatal("continuation stole a or stranded b's unused check")
 	}
 }
 
@@ -579,7 +580,7 @@ func TestAdaptiveNativeAffinityKeepsWarmKeyBesideHeldSibling(t *testing.T) {
 	}
 }
 
-func TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures(t *testing.T) {
+func TestAdaptiveNativeAffinityDropsFailedDirections(t *testing.T) {
 	for _, status := range []int{429, 503} {
 		for _, adaptiveKeys := range []bool{false, true} {
 			c, _ := providerController()
@@ -610,7 +611,7 @@ func TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures(t *testing.T
 			if err := kv.SetWithTTL(keyBinding, "a", time.Hour); err != nil {
 				t.Fatal(err)
 			}
-			// Other traffic must not invalidate this session's last served route.
+			// On the next request, a failed direction no longer owns the session.
 			for range 3 {
 				for _, key := range testKeys {
 					observe(c, "p1", "m", key.ID, responseError(status))
@@ -625,17 +626,12 @@ func TestAdaptiveNativeAffinityUsesOwnOutcomeAfterTemporaryFailures(t *testing.T
 			for _, fallback := range fallbacks {
 				chain = append(chain, schemas.Route{Provider: fallback.Provider, Model: fallback.Model, KeyID: fallback.KeyID})
 			}
-			if got := affinity.ResolveRoute(ctx, requested, chain); got[0] != bound {
-				t.Fatalf("status=%d adaptive=%v: native continuation lost from generated chain: %v", status, adaptiveKeys, got)
+			if got := affinity.ResolveRoute(ctx, requested, chain); got[0].Provider != "p2" || len(got) != 1 {
+				t.Fatalf("status=%d adaptive=%v: failed provider still in chain: %v", status, adaptiveKeys, got)
 			}
-			if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
-				t.Fatalf("status=%d adaptive=%v: temporary health overrode the session", status, adaptiveKeys)
-			}
-			// A real unserved turn, including max_retries=0, must still let
-			// native affinity release the binding rather than pin a failed key forever.
-			affinity.Observe(ctx, requested, schemas.RouteOutcome{Err: responseError(status)})
-			if _, ok := affinity.ResolveKey(newContext(), "p1", "m", testKeys); ok {
-				t.Fatal("an actually failed session cannot select another key")
+			_, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys)
+			if ok != (!adaptiveKeys && status == 503) {
+				t.Fatalf("status=%d adaptive=%v: unexpected key binding %v", status, adaptiveKeys, ok)
 			}
 			if _, found := bifrost.SessionStateString(kv, routeBinding); found {
 				t.Fatal("actual failure did not release native route preference")

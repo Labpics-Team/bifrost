@@ -17,6 +17,7 @@ export interface AdaptiveRouteStatus {
 	latency_ms: number;
 	inflight: number;
 	last_seen: string;
+	held_at?: string;
 	hold_until?: string;
 	check_in_progress?: boolean;
 	incident_id?: string;
@@ -40,7 +41,7 @@ export const INCIDENT_STATUSES = [
 	"no_longer_observed",
 ] as const;
 export const INCIDENT_SCOPES = ["provider_model", "key_model", "key"] as const;
-export const INCIDENT_SORTS = ["newest", "oldest", "attention", "longest"] as const;
+export const INCIDENT_SORTS = ["newest", "oldest", "attention", "longest", "shortest"] as const;
 
 export interface AdaptiveRoutingIncident {
 	id: string;
@@ -82,7 +83,7 @@ export interface AdaptiveRoutingIncidentQuery {
 	provider?: string;
 	model?: string;
 	key_id?: string;
-	status?: AdaptiveRoutingIncident["status"];
+	status?: AdaptiveRoutingIncident["status"] | "ongoing";
 	scope?: AdaptiveRoutingIncident["scope"];
 	q?: string;
 	sort?: (typeof INCIDENT_SORTS)[number];
@@ -97,6 +98,13 @@ export interface AdaptiveRoutingIncidentPage {
 	incidents: AdaptiveRoutingIncident[];
 	next_cursor?: string;
 	total: number;
+	summary?: {
+		needs_attention: number;
+		ongoing: number;
+		median_resolved_ms: number | null;
+		longest_ongoing_ms: number | null;
+		resolved: number;
+	};
 }
 
 export interface AdaptiveRoutingIncidentDetail {
@@ -106,6 +114,4 @@ export interface AdaptiveRoutingIncidentDetail {
 	next_cursor?: string;
 }
 
-export interface ClearAdaptiveRoutingCondition {
-	condition_id: string;
-}
+export type ClearAdaptiveRoutingCondition = { condition_id: string } | { all: true };

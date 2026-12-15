@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "Die Wiederherstellung wartet auf echte Anfragen."
 		},
 		"actions": {
-			"held": "Der Schlüssel bleibt gesperrt, bis eine echte Anfrage ihn prüft.",
+			"noAlternative": "Keine Alternative verfügbar",
+			"held": "Schlüssel gesperrt",
 			"check_credentials": "Prüfen Sie Zugangsdaten oder Kontingent in den Anbietereinstellungen, oder geben Sie den Schlüssel zur sofortigen Prüfung frei.",
 			"recovering": "Erfolgreiche echte Anfragen stellen seinen Anteil wieder her.",
-			"failed": "Während diese Route geprüft wird, erhalten funktionierende Alternativen den Datenverkehr.",
-			"degraded": "Ihr Verkehrsanteil bleibt reduziert, bis sich die beobachteten Werte erholen."
+			"failed": "Aus der Rotation genommen",
+			"degraded": "Niedrigere Priorität"
 		},
 		"eventMessages": {
 			"configuration_changed": "Die Konfiguration wurde geändert; die bisherige Route wird nicht mehr beobachtet.",
@@ -44,7 +45,7 @@
 		"history": "Routing-Verlauf aufzeichnen",
 		"historyHelp": "Vorfallsereignisse aufzeichnen. Der Verlauf übersteht Neustarts; Anfrageprotokolle werden separat aufbewahrt.",
 		"retention": "Verlaufsaufbewahrung (Tage)",
-		"retentionHelp": "Geschlossene Vorfälle 1 bis 30 Tage aufbewahren. Offene Vorfälle bleiben erhalten.",
+		"retentionHelp": "Geschlossene Vorfälle 1 bis 30 Tage aufbewahren. Offene Vorfälle bleiben erhalten. Änderungen werden nach einem Neustart wirksam.",
 		"snapshot": "Routing-Zustand speichern alle (Sekunden)",
 		"snapshotHelp": "Begrenzte Zustandsstatistiken alle 5 bis 86.400 Sekunden speichern. Sperren und Vorfallsübergänge werden sofort gespeichert.",
 		"saved": "Routing-Einstellungen gespeichert und angewendet.",
@@ -148,7 +149,8 @@
 			"newest": "Neueste zuerst",
 			"oldest": "Älteste zuerst",
 			"attention": "Eingriff zuerst",
-			"longest": "Längste zuerst"
+			"longest": "Längste zuerst",
+			"shortest": "Kürzeste zuerst"
 		},
 		"filterFields": {
 			"provider": "Anbieter",
@@ -173,7 +175,15 @@
 			"unknown": "Unbekannter Fehler",
 			"timeout": "Zeitüberschreitung",
 			"cancelled": "Anfrage abgebrochen"
-		}
+		},
+		"releaseAll": "Alle freigeben",
+		"releaseAllHelp": "Alle Schlüssel für alle Modelle freigeben? Eine erneute Ablehnung kann wieder zur Sperre führen.",
+		"heldHelp": "Bei einer modellspezifischen Sperre bleibt der Schlüssel für andere Modelle verfügbar.",
+		"noHolds": "Keine gesperrten Schlüssel",
+		"incidents": "Vorfälle",
+		"needsAttention": "Handlungsbedarf",
+		"medianResolution": "Mittlere Lösungszeit (Median)",
+		"longestOngoing": "Längster offener Vorfall"
 	},
 	"labels": {
 		"total": "Gesamt",

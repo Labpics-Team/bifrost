@@ -28,7 +28,10 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 					t.Errorf("the complete Responses input did not reach the provider: %s %s", r.URL.Path, body)
 				}
 				if r.Header.Get("Authorization") == "Bearer sk-a" {
-					hitsA.Add(1)
+					if hitsA.Add(1) == 2 {
+						writeJSON(w, 401, `{"error":{"message":"Invalid API key","code":"invalid_api_key"}}`)
+						return
+					}
 					writeJSON(w, 429, `{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`)
 					return
 				}
@@ -109,18 +112,18 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 	}
 }
 
-func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
+func TestSessionRateLimitRetriesStayOnBoundKey(t *testing.T) {
 	for _, tc := range []struct {
-		name                            string
-		hint                            string
-		state                           string
-		failures, retries, wantA, wantB int
-		pin, opaque, stream, wantError  bool
+		name                           string
+		hint                           string
+		state                          string
+		failures, retries, wantA       int
+		pin, opaque, stream, wantError bool
 	}{
 		{name: "recovers on warm key", failures: 1, retries: 2, wantA: 2},
-		{name: "repeated refusal spills", failures: 10, retries: 4, wantA: 2, wantB: 1},
-		{name: "long hint spills", hint: "60", failures: 10, retries: 2, wantA: 1, wantB: 1},
-		{name: "rent respects budget", failures: 10, retries: 1, wantA: 2, wantError: true},
+		{name: "repeated rate limit stays bound", failures: 10, retries: 4, wantA: 5, wantError: true},
+		{name: "hint exceeds budget", hint: "60", failures: 10, retries: 2, wantA: 1, wantError: true},
+		{name: "one retry", failures: 10, retries: 1, wantA: 2, wantError: true},
 		{name: "zero retries", failures: 10, wantA: 1, wantError: true},
 		{name: "explicit pin", failures: 10, retries: 3, pin: true, wantA: 4, wantError: true},
 		{name: "opaque history", failures: 10, retries: 3, opaque: true, wantA: 4, wantError: true},
@@ -130,8 +133,8 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 		{name: "unknown extension", state: "extension", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
 		{name: "native tool", state: "tool", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
 		{name: "stream recovers on warm key", failures: 1, retries: 2, stream: true, wantA: 2},
-		{name: "stream refusal spills", failures: 10, retries: 4, stream: true, wantA: 2, wantB: 1},
-		{name: "stream long hint spills", hint: "60", failures: 10, retries: 2, stream: true, wantA: 1, wantB: 1},
+		{name: "stream rate limit stays bound", failures: 10, retries: 4, stream: true, wantA: 5, wantError: true},
+		{name: "stream hint exceeds budget", hint: "60", failures: 10, retries: 2, stream: true, wantA: 1, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := newScenarioUpstream(t)
@@ -139,7 +142,7 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 			account.configs[provA].NetworkConfig.MaxRetries = tc.retries
 			kv := newMockKVStore()
 			client := scenarioClient(t, account, nil, kv)
-			ctx := sessionCtx("rent")
+			ctx := sessionCtx("bound")
 			defer ctx.Cancel()
 			stateKey := SessionStateKey(ctx, SessionStateKindKey, string(provA), "m")
 			if err := kv.SetWithTTL(stateKey, "a", time.Hour); err != nil {
@@ -187,17 +190,13 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 			if (err != nil) != tc.wantError {
 				t.Fatalf("error = %v, wantError = %v", err, tc.wantError)
 			}
-			requireHits(t, u, map[string]int{"sk-a": tc.wantA, "sk-b": tc.wantB})
+			requireHits(t, u, map[string]int{"sk-a": tc.wantA, "sk-b": 0})
 			if tc.opaque {
 				if key, _ := SessionStateString(kv, stateKey); key != "a" {
 					t.Fatalf("temporary refusal lost opaque replay's binding: %q", key)
 				}
 			}
-			if tc.wantB > 0 {
-				if key, _ := SessionStateString(kv, stateKey); key != "b" {
-					t.Fatalf("successful spill binding = %q", key)
-				}
-			}
+
 		})
 	}
 }
