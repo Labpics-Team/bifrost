@@ -710,6 +710,11 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 		}
 	})
 	for i, want := range []string{"rate_limit_exceeded", "previous_response_not_found", "response.completed", "response.completed"} {
+		if i == 1 {
+			// A stale owner outside the admitted pool must not send us back to A.
+			require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, "response", "resp_1"),
+				`{"Provider":"openai","Model":"shared","KeyID":"removed"}`))
+		}
 		if i == 3 {
 			allowed.ids = []string{"key-b"}
 		}
@@ -749,10 +754,13 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	defer cancel()
 	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-b"))
 
+	const busy = `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
 	fake := &fakeOpenAIResponses{replies: []string{
 		`{"type":"response.completed","response":{"id":"resp_local","store":false}}`,
-		`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+		busy,
 		`{"type":"response.completed","response":{"id":"resp_saved","store":true}}`,
+		`{"type":"response.completed","response":{"id":"resp_other","store":true}}`,
+		busy, busy,
 	}}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.KVStore = store
@@ -761,21 +769,21 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 		}
 	})
 	const next = `{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":false,"input":"more"}`
-	for i, frame := range []string{
-		`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`,
-		next,
-		`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`,
-		`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`,
-		`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_saved","input":"return"}`,
+	const other = `{"type":"response.create","model":"openai/shared","previous_response_id":"resp_other","input":"retry"}`
+	for i, turn := range []struct{ frame, want string }{
+		{`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`, "response.completed"},
+		{next, "rate_limit_exceeded"},
+		{`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`, "response.completed"},
+		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`, "response.completed"},
+		{`{"type":"response.create","model":"openai/shared","input":"independent"}`, "rate_limit_exceeded"},
+		// Only a refusal of resp_other itself releases its preference for B.
+		{other, "rate_limit_exceeded"},
+		{other, "response.completed"},
+		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_saved","input":"return"}`, "response.completed"},
 	} {
 		before := session.Upstream()
-		h.handleResponseCreate(session, headers, []byte(frame))
-		msg := awaitTerminalWSMessage(t, relayed)
-		if i == 1 {
-			require.Contains(t, msg, "rate_limit_exceeded")
-		} else {
-			require.Contains(t, msg, "response.completed")
-		}
+		h.handleResponseCreate(session, headers, []byte(turn.frame))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), turn.want)
 		if i == 2 {
 			require.Same(t, before, session.Upstream())
 		}
@@ -784,7 +792,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	require.False(t, local, "a socket-only ID must not enter the shared store")
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a", "Bearer sk-a"}, fake.wsAuth)
 	require.Empty(t, fake.httpBodies)
 }
 

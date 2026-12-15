@@ -27,9 +27,11 @@ func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
 		// An egress hook removed a field and replaced the provider's text.
 		event.Item = nil
 		event.Error.Message = "after-hook"
+		event.ShellOutputDelta = &schemas.ResponsesShellCallOutputDelta{Stdout: schemas.Ptr("done")}
 		for _, reply := range []*schemas.BifrostResponsesStreamResponse{&event, event.WithDefaults()} {
 			wire, err := json.Marshal(reply)
 			require.NoError(t, err)
+			require.Equal(t, "done", gjson.GetBytes(wire, "delta.stdout").String())
 			require.Equal(t, "receipt", gjson.GetBytes(wire, "output.0.output").String())
 			require.Equal(t, "ext-1", gjson.GetBytes(wire, "new_receipt.id").String())
 			require.Equal(t, "after-hook", gjson.GetBytes(wire, "error.message").String())

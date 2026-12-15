@@ -5550,6 +5550,7 @@ func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvid
 // If ShortCircuitResponse is non-nil, a plugin short-circuited with a cached response —
 // the caller should write this response to the client and skip the upstream call.
 type WSStreamHooks struct {
+	ReferenceKey         string // opaque branch addressed by this turn, if any
 	PostHookRunner       schemas.PostHookRunner
 	Cleanup              func()
 	ShortCircuitResponse *schemas.BifrostResponse
@@ -5739,7 +5740,9 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 		return resp, nil
 	}
 
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	return &WSStreamHooks{
+		ReferenceKey:   resolved.referenceKey,
 		PostHookRunner: postHookRunner,
 		Cleanup:        cleanup,
 		Request:        preReq,
@@ -12245,15 +12248,21 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	if requestType == schemas.WebSocketResponsesRequest && len(supportedKeys) > 1 {
 		pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
 		resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-		if pref.Refused && (resolved.reference.KeyID == "" || resolved.reference.KeyID == pref.KeyID) {
-			key, err := bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{pref.KeyID: true}, nil)
-			if err != nil {
-				return nil, false, err
+		if pref.RefusedOn != nil {
+			// A refusal cannot dislodge a different branch's eligible owner.
+			// An owner outside the current pool cannot veto rotation either.
+			owner := resolved.reference.KeyID
+			same := owner == pref.KeyID && resolved.referenceKey == *pref.RefusedOn
+			if owner == "" || same || !slices.ContainsFunc(supportedKeys, func(k schemas.Key) bool { return k.ID == owner }) {
+				key, err := bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{pref.KeyID: true}, nil)
+				if err != nil {
+					return nil, false, err
+				}
+				return []schemas.Key{key}, false, nil
 			}
-			return []schemas.Key{key}, false, nil
 		}
 		for i := range supportedKeys {
-			if !pref.Refused && pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
+			if pref.RefusedOn == nil && pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
 				socketKey = &supportedKeys[i]
 				if pref.SocketOnly || !pref.OtherModel && resolved.reference.KeyID == "" {
 					return []schemas.Key{*socketKey}, false, nil

@@ -567,9 +567,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 						local = *reply.ID
 					}
 				}
-				session.SetResponsesTurn(route, false, local)
+				session.SetResponsesTurn(route, nil, local)
 			} else if wsTurnRefused(streamResp, data) {
-				session.SetResponsesTurn(route, true, "")
+				session.SetResponsesTurn(route, schemas.Ptr(hooks.ReferenceKey), "")
 			}
 			return true
 		}
@@ -966,7 +966,7 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 			}
 			if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" &&
 				isServedResponsesTurn(chunk.BifrostResponsesStreamResponse.Type) {
-				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: keyID}, false, "")
+				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: keyID}, nil, "")
 			}
 		}
 	}

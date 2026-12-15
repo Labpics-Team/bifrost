@@ -5030,7 +5030,9 @@ func (resp BifrostResponsesStreamResponse) MarshalJSON() ([]byte, error) {
 		if deltaErr != nil {
 			return nil, deltaErr
 		}
-		return sjson.SetRawBytes(encoded, "delta", deltaBytes)
+		if encoded, err = sjson.SetRawBytes(encoded, "delta", deltaBytes); err != nil {
+			return nil, err
+		}
 	}
 	if len(resp.ErrorPayload) != 0 && (resp.Type == ResponsesStreamResponseTypeFailed || resp.Type == ResponsesStreamResponseTypeError) {
 		out := maps.Clone(resp.ErrorPayload)

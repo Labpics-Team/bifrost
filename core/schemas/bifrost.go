@@ -788,7 +788,7 @@ const LoadBalancerMetadataPrefix = "bifrost_alb_"
 // Caller pins and the current eligible pool always take precedence.
 type WebSocketKeyPreference struct {
 	KeyID      string
-	Refused    bool
+	RefusedOn  *string // session reference of the refused turn, empty for an unplaced turn
 	OtherModel bool
 	SocketOnly bool // previous_response_id refers to this live connection
 }

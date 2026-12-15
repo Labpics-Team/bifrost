@@ -38,7 +38,7 @@ type Session struct {
 	providerSessionID string
 
 	responsesRoute   schemas.Route
-	responsesRefused bool
+	responsesRefused *string
 	localResponseID  string // store:false, valid only on the current upstream connection
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
@@ -274,15 +274,15 @@ func (s *Session) MarkResponsesTurnCompleted() {
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
-	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, false, "")
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, "")
 }
 
 // SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
-func (s *Session) SetResponsesTurn(route schemas.Route, refused bool, localID string) {
+func (s *Session) SetResponsesTurn(route schemas.Route, refusedOn *string, localID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.responsesRoute, s.responsesRefused = route, refused
-	if !refused {
+	s.responsesRoute, s.responsesRefused = route, refusedOn
+	if refusedOn == nil {
 		s.localResponseID = localID
 	}
 }
@@ -298,12 +298,12 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 		return schemas.WebSocketKeyPreference{KeyID: s.upstream.KeyID(), SocketOnly: true}
 	}
 	r := s.responsesRoute
-	if r.Provider != provider || s.responsesRefused && r.Model != model {
+	if r.Provider != provider || s.responsesRefused != nil && r.Model != model {
 		return schemas.WebSocketKeyPreference{}
 	}
-	if s.responsesRefused {
-		s.responsesRoute = schemas.Route{}
-		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, Refused: true}
+	if refused := s.responsesRefused; refused != nil {
+		s.responsesRoute, s.responsesRefused = schemas.Route{}, nil
+		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: refused}
 	}
 	return schemas.WebSocketKeyPreference{KeyID: r.KeyID, OtherModel: r.Model != "" && r.Model != model}
 }
@@ -313,7 +313,7 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 func (s *Session) ResponsesKey(provider schemas.ModelProvider) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.responsesRefused || s.responsesRoute.Provider != provider {
+	if s.responsesRefused != nil || s.responsesRoute.Provider != provider {
 		return ""
 	}
 	return s.responsesRoute.KeyID
