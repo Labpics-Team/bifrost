@@ -33,7 +33,7 @@ import {
 	Search,
 } from "lucide-react";
 import { parseAsBoolean, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { IncidentDetail } from "./incidentDetail";
 import { IncidentEffect, IncidentCause, formatDuration, incidentDuration, IncidentStatus } from "./incidentDisplay";
@@ -62,6 +62,11 @@ export default function IncidentsView() {
 	const status = useGetAdaptiveRoutingStatusQuery(undefined, { pollingInterval: filters.live ? 60_000 : 0, skipPollingIfUnfocused: true });
 	const incompleteOverlap = filters.overlap && (!filters.from || !filters.to);
 	const [showFilters, setShowFilters] = useState(false);
+	const search = useRef<HTMLInputElement>(null);
+	const closeFilters = () => {
+		setShowFilters(false);
+		search.current?.focus();
+	};
 	const filtered = [filters.provider, filters.model, filters.key_id, filters.scope, filters.status].filter(Boolean).length;
 	const custom = !!(filters.overlap || filters.from || filters.to);
 	const queryFilters: AdaptiveRoutingIncidentQuery = {
@@ -148,7 +153,12 @@ export default function IncidentsView() {
 				{t("adaptiveRouting.incidentsHelp")}
 			</PageTitle>
 			{showFilters ? (
-				<aside className="bg-card fixed inset-y-2 left-2 z-40 flex w-[calc(100vw-1rem)] max-w-72 shrink-0 flex-col rounded-md border shadow-xl md:static md:w-64 md:max-w-none md:shadow-none">
+				<aside
+					onKeyDown={(e) => {
+						if (e.key === "Escape" && !e.defaultPrevented) closeFilters();
+					}}
+					className="bg-card fixed inset-y-2 left-2 z-40 flex w-[calc(100vw-1rem)] max-w-72 shrink-0 flex-col rounded-md border shadow-xl md:static md:w-64 md:max-w-none md:shadow-none"
+				>
 					<div className="flex h-11 items-center gap-1 border-b pr-2 pl-4">
 						<span className="mr-auto text-sm font-semibold">{t("filters.filters")}</span>
 						{filtered > 0 && (
@@ -157,13 +167,7 @@ export default function IncidentsView() {
 								{t("connectors.reset")}
 							</Button>
 						)}
-						<Button
-							variant="ghost"
-							size="icon"
-							className="size-7"
-							aria-label={t("filters.hideFilters")}
-							onClick={() => setShowFilters(false)}
-						>
+						<Button variant="ghost" size="icon" className="size-7" aria-label={t("filters.hideFilters")} autoFocus onClick={closeFilters}>
 							<PanelLeftClose />
 						</Button>
 					</div>
@@ -251,6 +255,7 @@ export default function IncidentsView() {
 						<Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
 						<Input
 							className="h-8 pl-8"
+							ref={search}
 							value={filters.q}
 							onChange={(event) => void setFilters({ q: event.target.value })}
 							placeholder={t("adaptiveRouting.search")}
@@ -490,7 +495,8 @@ export default function IncidentsView() {
 					<div className="text-muted-foreground flex flex-wrap items-center justify-end gap-2 text-xs">
 						<span className="mr-auto tabular-nums" aria-live="polite">
 							{data &&
-								`${data.incidents.length ? 25 * (cursors.length - 1) + 1 : 0}–${25 * (cursors.length - 1) + data.incidents.length} ${t("adaptiveRouting.outOf")} ${data.total.toLocaleString(locale)}`}
+								data.incidents.length > 0 &&
+								`${25 * (cursors.length - 1) + 1}–${25 * (cursors.length - 1) + data.incidents.length} ${t("adaptiveRouting.outOf")} ${data.total.toLocaleString(locale)}`}
 						</span>
 						<Button
 							variant="ghost"

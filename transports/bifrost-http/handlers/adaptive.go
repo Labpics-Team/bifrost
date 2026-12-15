@@ -167,7 +167,7 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 		}
 	}
 	if period := string(args.Peek("period")); period != "" {
-		if !query.From.IsZero() || !query.To.IsZero() || query.Overlap {
+		if len(args.Peek("from")) > 0 || len(args.Peek("to")) > 0 || query.Overlap {
 			return query, errors.New("use either a period or explicit dates")
 		}
 		switch period {

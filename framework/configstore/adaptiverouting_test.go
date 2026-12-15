@@ -294,7 +294,8 @@ func TestAdaptiveStoreIncidentWindowUsesLifetime(t *testing.T) {
 func TestAdaptiveStoreIncidentSummary(t *testing.T) {
 	s, _ := adaptiveTestStore(t, filepath.Join(t.TempDir(), "config.db"))
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	s.store.DB().NowFunc = func() time.Time { return now }
 	m := AdaptiveMutation{Revision: 1}
 	for _, row := range []struct {
 		id, provider, status string
@@ -333,7 +334,7 @@ func TestAdaptiveStoreIncidentSummary(t *testing.T) {
 		require.EqualValues(t, 2, page.Summary.Ongoing)
 		require.EqualValues(t, 2, page.Summary.Resolved)
 		require.Equal(t, (3 * time.Minute).Milliseconds(), *page.Summary.MedianResolvedMS)
-		require.InDelta(t, (16 * time.Hour).Milliseconds(), *page.Summary.LongestOngoingMS, 10000)
+		require.Equal(t, (16 * time.Hour).Milliseconds(), *page.Summary.LongestOngoingMS)
 		q.Cursor = page.NextCursor
 		if q.Cursor == "" {
 			break

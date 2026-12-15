@@ -356,7 +356,7 @@ func (s *AdaptiveRoutingStore) ListIncidents(ctx context.Context, q IncidentQuer
 	if err != nil {
 		return page, err
 	}
-	c := incidentCursor{Version: 1, Filter: incidentQueryFingerprint(q), AsOf: time.Now().UnixNano()}
+	c := incidentCursor{Version: 1, Filter: incidentQueryFingerprint(q), AsOf: s.store.DB().NowFunc().UnixNano()}
 	if q.Cursor != "" {
 		c, err = decodeIncidentCursor(q.Cursor)
 		if err != nil || c.Filter != incidentQueryFingerprint(q) {
