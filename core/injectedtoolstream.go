@@ -938,14 +938,31 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 		turnUsage = ev.Response.Usage.ToBifrostLLMUsage()
 	}
 	s.usage = schemas.MergeBifrostLLMUsage(s.usage, turnUsage)
-	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 && !ev.Response.ToolCallsInterrupted() && s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
-		s.more = true
-		if s.set.callerAgentMode && s.sentCall {
-			s.pendingClient = ev
-		}
-		return nil
-	}
+	// The terminal frame can omit outputs already sent in output_item.done.
+	// An unfinished call in either place cannot authorize another turn.
 	s.more = false
+	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 {
+		done := schemas.BifrostResponsesResponse{Output: s.replay}
+		if ev.Response.ToolCallsInterrupted() || done.ToolCallsInterrupted() {
+			emits := s.finishTurn(ev, s.set.callerAgentMode && s.sentCall)
+			last := emits[len(emits)-1].event
+			if last.Response.Error != nil {
+				last.Type = schemas.ResponsesStreamResponseTypeFailed
+				last.Response.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+			} else {
+				last.Type = schemas.ResponsesStreamResponseTypeIncomplete
+				last.Response.Status = schemas.Ptr(schemas.ResponsesResponseStatusIncomplete)
+			}
+			return emits
+		}
+		if s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
+			s.more = true
+			if s.set.callerAgentMode && s.sentCall {
+				s.pendingClient = ev
+			}
+			return nil
+		}
+	}
 	return s.finishTurn(ev, s.set.callerAgentMode && s.sentCall)
 }
 

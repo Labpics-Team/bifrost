@@ -6476,8 +6476,18 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 			}
 			writeJSON(w, 200, `{"id":"c2","object":"chat.completion","model":"reserve","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
 		case "interrupted":
-			if interrupted.Add(1) > 2 {
+			if interrupted.Add(1) > 3 {
 				writeJSON(w, 503, `{"error":{"message":"unexpected turn"}}`)
+				return
+			}
+			if stream {
+				// Some relays do not repeat output_item.done in the terminal frame.
+				sseHandler(
+					`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc1","type":"function_call","status":"in_progress","call_id":"call_1","name":"increment","arguments":""}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc1","type":"function_call","status":"incomplete","call_id":"call_1","name":"increment","arguments":"{}"}}`,
+					`{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+				)(w, r)
 				return
 			}
 			if strings.Contains(r.URL.Path, "responses") {
@@ -6525,8 +6535,16 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 		require.Nil(t, err)
 		require.Equal(t, "failed", *response.Status)
 		require.Len(t, response.Output, 1)
-		require.Equal(t, int32(2), interrupted.Load())
+		chunks, err := client.ResponsesStreamRequest(ctx, req.ToResponsesRequest())
+		require.Nil(t, err, "attempts=%d actions=%d", interrupted.Load(), actions.Load())
+		var terminal *schemas.BifrostResponsesStreamResponse
+		for chunk := range chunks {
+			terminal = chunk.BifrostResponsesStreamResponse
+		}
+		require.Equal(t, int32(3), interrupted.Load())
 		require.Zero(t, actions.Load())
+		require.NotNil(t, terminal)
+		require.Equal(t, schemas.ResponsesStreamResponseTypeIncomplete, terminal.Type)
 		require.Zero(t, reserveHits.Load())
 	})
 
