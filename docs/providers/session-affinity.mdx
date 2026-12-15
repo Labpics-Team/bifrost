@@ -72,7 +72,7 @@ Plain text, ordinary function declarations and cache hints alone do not require 
 
 A local cache hit cannot bind or refresh a provider or key. A continuation requiring its placement skips local response caching, including similarity search.
 
-The gateway cannot replay a one-shot body or restart a request after an injected tool ran, a provider job started or the stream was handed to the client. Agent continuations keep the serving route and key.
+The gateway stops retrying after a one-shot upload, an executed tool, an acknowledged background job or the start of output. Even a first `response.failed` event can carry a completed tool result. Clients may send a new request independently. For actions with side effects, use the tool's own idempotency key and check its receipt before repeating the action.
 
 ## Lifecycle of a binding
 

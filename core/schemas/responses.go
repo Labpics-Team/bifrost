@@ -344,19 +344,58 @@ type CacheMissReason struct {
 	CacheMissedInputTokens *int   `json:"cache_missed_input_tokens,omitempty"`
 }
 
+// HasCommittedOutput reports work that must survive a failed or interrupted
+// stream. A foreground ID alone can be part of a pre-dispatch rejection.
+func (r *BifrostResponsesResponse) HasCommittedOutput() bool {
+	if r == nil {
+		return false
+	}
+	// Providers can include empty usage counters on every event.
+	usedTools := func(t *ToolUsage) bool {
+		return t != nil && (t.ImageGen.HasTokens() || t.WebSearch != nil && t.WebSearch.NumRequests > 0 || len(t.ContainerSessions) > 0)
+	}
+	u := r.Usage
+	if u != nil && (u.OutputTokens > 0 || usedTools(u.ToolUsage) ||
+		u.NumServerSideToolsUsed != nil && *u.NumServerSideToolsUsed > 0 ||
+		u.ServerSideToolUsageDetails != nil && *u.ServerSideToolUsageDetails != (ResponsesServerSideToolUsageDetails{})) {
+		return true
+	}
+	return len(r.Output) > 0 || len(r.SearchResults) > 0 || len(r.Videos) > 0 || len(r.Citations) > 0 ||
+		r.Background != nil && *r.Background && r.ID != nil && *r.ID != "" || usedTools(r.ToolUsage)
+}
+
 // UnmarshalJSON handles providers that return created_at/completed_at as floats (e.g. Bedrock mantle),
 // and mirrors the top-level tool_usage onto usage, where pricing and logging read it.
 func (r *BifrostResponsesResponse) UnmarshalJSON(data []byte) error {
 	type Alias BifrostResponsesResponse
-	aux := &struct {
+	type wire struct {
 		CreatedAt   float64  `json:"created_at"`
 		CompletedAt *float64 `json:"completed_at"`
 		*Alias
-	}{
-		Alias: (*Alias)(r),
 	}
+	aux := &wire{Alias: (*Alias)(r)}
 	if err := sonic.Unmarshal(data, aux); err != nil {
-		return err
+		// Bad accounting metadata must not discard an executed tool. Decode
+		// again from scratch, keeping the output and status just as strict.
+		var clean BifrostResponsesResponse
+		partial := struct {
+			*wire
+			Model json.RawMessage `json:"model"`
+			Usage json.RawMessage `json:"usage"`
+		}{wire: &wire{Alias: (*Alias)(&clean)}}
+		if sonic.Unmarshal(data, &partial) != nil {
+			return err
+		}
+		if sonic.Unmarshal(partial.Model, &clean.Model) != nil {
+			clean.Model = ""
+		}
+		if sonic.Unmarshal(partial.Usage, &clean.Usage) != nil {
+			clean.Usage = nil
+		}
+		if !clean.HasCommittedOutput() {
+			return err
+		}
+		*r, aux = clean, partial.wire
 	}
 	r.CreatedAt = int(aux.CreatedAt)
 	if aux.CompletedAt != nil {

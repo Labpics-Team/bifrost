@@ -304,6 +304,16 @@ test('a removed credential hands off intact history only before the answer start
   expect(pending).toContain('resp_running')
   expect(pending).not.toContain('response.completed')
 
+  for (const turn of [inline, { ...inline, stream: true }]) {
+    const receipt = await send(['receipt'], turn, backups)
+    const payload = await receipt.reply.text()
+    expect(payload).toContain('resp_17')
+    expect(payload).toContain('receipt-17')
+    expect(payload).toContain('server_error')
+    const unreadable = await send(['unreadable'], turn, backups)
+    expect(await unreadable.reply.text()).toContain('resp_17')
+  }
+
   const partial = await send(['partial'], { stream: true })
   const stream = await partial.reply.text()
   expect(stream).toContain('continued safely')

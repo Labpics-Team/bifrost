@@ -147,6 +147,11 @@ def handler_for(fixture):
                                                       "content": [{"type": "output_text", "text": text, "annotations": []}]}]}
             if outcome == "transformed":
                 reply["input_transformations"] = [{"type": "reasoning", "id": "rs_1", "action": "removed", "reason": "prefix_mismatch"}]
+            if outcome in ("receipt", "unreadable"):
+                item = {"type": "mcp_call", "id": "mcp_17", "name": "submit", "server_label": "local",
+                        "arguments": "{}", "status": "completed", "output": "receipt-17"}
+                reply.update(id="resp_17", status="failed", error={"code": "server_error", "message": "Interrupted"},
+                             usage={"input_tokens": "unknown"}, output=[item] if outcome == "receipt" else True)
             if not body.get("stream"):
                 return self.send_json(reply)
             self.send_response(200)
@@ -159,8 +164,10 @@ def handler_for(fixture):
                 self.wfile.flush()
 
             if outcome == "background":
-                send("response.created", 0, response={"id": "resp_running", "object": "response", "status": "queued", "background": True})
+                send("response.created", 0, response={"id": "resp_running", "object": "response", "status": "queued"})
                 return
+            if outcome in ("receipt", "unreadable"):
+                return send("response.failed", 0, response=reply)
             if outcome == "truncated":
                 send("response.created", 0, response={"id": "resp_unfinished", "status": "in_progress"})
                 self.wfile.write(b"data: [DONE]\n\n")

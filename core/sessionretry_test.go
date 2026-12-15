@@ -373,6 +373,52 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 			}
 		})
 	}
+	t.Run("first event contains completed work", func(t *testing.T) {
+		var posts atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			sseHandler(`{"type":"response.failed","response":{"id":"resp_started","status":"failed","error":{"code":"server_error","message":"interrupted"},"output":[{"type":"mcp_call","id":"mcp_17","name":"submit","arguments":"{}","server_label":"local","status":"completed","output":"receipt-17"}]}}`)(w, r)
+		}))
+		t.Cleanup(up.Close)
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
+		account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+		observer := &recordingProviderObserver{done: make(chan *recordedProviderAttempt, 8)}
+		client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, ProviderAttemptObserver: observer, Logger: NewDefaultLogger(schemas.LogLevelError)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Shutdown)
+		ctx := sessionCtx("committed")
+		defer ctx.Cancel()
+		req := scenarioRequest(schemas.OpenAI, "m", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "another"}}).ToResponsesRequest()
+		chunks, requestErr := client.ResponsesStreamRequest(ctx, req)
+		if requestErr != nil || chunks == nil {
+			t.Fatalf("lost the result after %d POSTs: %v", posts.Load(), requestErr)
+		}
+		var receipt string
+		for chunk := range chunks {
+			event := chunk.BifrostResponsesStreamResponse
+			if event != nil && event.Type == schemas.ResponsesStreamResponseTypeFailed && event.Response != nil {
+				data, _ := event.Response.MarshalJSON()
+				if gjson.GetBytes(data, "id").String() == "resp_started" {
+					receipt = gjson.GetBytes(data, "output.0.output").String()
+				}
+			}
+		}
+		if posts.Load() != 1 || receipt != "receipt-17" {
+			t.Fatalf("got %q after %d POSTs", receipt, posts.Load())
+		}
+		select {
+		case a := <-observer.done:
+			if a.failure != schemas.FailureClassTransient {
+				t.Fatalf("terminal failure was reported as %v", a.failure)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("terminal failure did not reach provider health")
+		}
+	})
 	t.Run("one-shot body", func(t *testing.T) {
 		const payload = `{"model":"m","input":"original user work"}`
 		var calls atomic.Int32

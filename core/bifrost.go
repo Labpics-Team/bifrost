@@ -6080,6 +6080,9 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 // the provider returned an HTTP error or a failed job in a valid response.
 func observedAttemptError(result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
 	if err == nil && result != nil {
+		if event := result.ResponsesStreamResponse; event != nil {
+			return openai.ResponsesFailure(event.Response)
+		}
 		return openai.ResponsesFailure(result.ResponsesResponse)
 	}
 	return err
@@ -8947,7 +8950,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				streamEnded.Store(false)
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					if attempt != nil {
-						attempt.Observe(result, err)
+						attempt.Observe(result, observedAttemptError(result, err))
 					}
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.

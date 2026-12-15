@@ -2183,6 +2183,11 @@ func HandleOpenAIResponsesRequest(
 	}
 
 	if bifrostErr != nil {
+		if bifrostErr.Error != nil && bifrostErr.Error.Message == schemas.ErrProviderResponseUnmarshal {
+			if failure := unreadableResponsesResult(body); failure != nil {
+				bifrostErr = failure
+			}
+		}
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
@@ -2199,9 +2204,7 @@ func HandleOpenAIResponsesRequest(
 			bifrostErr = providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderResponseEmpty, io.ErrUnexpectedEOF)
 		default:
 			// A nonstandard envelope may already acknowledge an action.
-			bifrostErr = providerUtils.NewBifrostOperationError("Unrecognized Responses result. Check the provider for completed work before resubmitting.", nil)
-			bifrostErr.StatusCode = schemas.Ptr(http.StatusBadGateway)
-			bifrostErr.AllowFallbacks = schemas.Ptr(false)
+			bifrostErr = unknownResponsesResult("")
 		}
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
@@ -2410,6 +2413,10 @@ func HandleOpenAIResponsesStreaming(
 	// Create response channel
 	responseChan := make(chan *schemas.BifrostStreamChunk, schemas.DefaultStreamBufferSize)
 
+	// Some relays omit the background flag on the acknowledgement. Read the
+	// submitted mode before the caller can release the request.
+	background := request.Params != nil && request.Params.Background != nil && *request.Params.Background
+
 	// Start streaming in a goroutine
 	go func() {
 		defer providerUtils.EnsureStreamFinalizerCalled(ctx, postHookSpanFinalizer)
@@ -2506,6 +2513,11 @@ func HandleOpenAIResponsesStreaming(
 				}
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
+					if failure := unreadableResponsesResult(data); failure != nil {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, failure, jsonBody, data, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
+						return
+					}
 					logger.Warn("Failed to parse stream response: %v", umErr)
 					continue
 				}
@@ -2529,28 +2541,21 @@ func HandleOpenAIResponsesStreaming(
 			}
 
 			if response.Response != nil {
+				if background && response.Response.Background == nil && response.Response.ID != nil {
+					response.Response.Background = schemas.Ptr(true)
+				}
 				response.Response.Usage.PreserveTokenCountZeros(data, "response.usage.input_tokens", "response.usage.output_tokens")
 			}
 
-			if response.Type == schemas.ResponsesStreamResponseTypeError {
-				bifrostErr := responsesStreamError(&response)
-
+			terminal, failure := responsesStreamOutcome(&response)
+			if failure != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
-				return
-			}
-
-			// Some providers (e.g. Fireworks) send response.failed on HTTP 200 streams
-			// instead of a pre-stream 4xx. Convert to BifrostError for consistent handling.
-			if response.Type == schemas.ResponsesStreamResponseTypeFailed {
-				bifrostErr := responsesStreamError(&response)
-				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, failure, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
 				return
 			}
 
 			response.ExtraFields.ChunkIndex = response.SequenceNumber
-			if response.Type == schemas.ResponsesStreamResponseTypeCompleted || response.Type == schemas.ResponsesStreamResponseTypeIncomplete {
+			if terminal {
 				recordResponsesServerToolUsage(response.Response, jsonBody)
 				// Set raw request if enabled
 				if sendBackRawRequest {

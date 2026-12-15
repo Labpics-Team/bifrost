@@ -6,11 +6,37 @@ import (
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
 // ErrorConverter is a function that converts provider-specific error responses to BifrostError.
 type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
+
+// A damaged result must not turn a provider acknowledgement into an
+// apparently empty stream, eligible for another POST on a different route.
+func unreadableResponsesResult(data []byte) *schemas.BifrostError {
+	result := gjson.ParseBytes(data)
+	if response := result.Get("response"); response.IsObject() {
+		result = response
+	}
+	id := result.Get("id")
+	if !id.Exists() && !result.Get("output").Exists() && !result.Get("item").Exists() && !result.Get("delta").Exists() {
+		return nil
+	}
+	return unknownResponsesResult(id.Str)
+}
+
+func unknownResponsesResult(id string) *schemas.BifrostError {
+	message := "Unrecognized Responses result. Check the provider for completed work before resubmitting."
+	if id != "" {
+		message = fmt.Sprintf("Could not read the provider result. Check response %q for completed work before resubmitting.", id)
+	}
+	err := providerUtils.NewBifrostOperationError(message, nil)
+	err.StatusCode = schemas.Ptr(fasthttp.StatusBadGateway)
+	err.AllowFallbacks = schemas.Ptr(false)
+	return err
+}
 
 // ResponsesFailure normalizes an unsuccessful Responses object for observers.
 // A reply with an ID may already represent work. Reporting the failure must
@@ -30,6 +56,22 @@ func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostE
 		failure.StatusCode = schemas.Ptr(fasthttp.StatusBadRequest)
 	}
 	return failure
+}
+
+// A provider may send a rejection or an already executed tool in the very
+// first response.failed event. Only the former is an ordinary startup error.
+func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse) (terminal bool, err *schemas.BifrostError) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if !event.Response.HasCommittedOutput() {
+			return true, responsesStreamError(event)
+		}
+		return true, nil
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 // responsesStreamError converts either Responses API error event shape into
