@@ -5478,8 +5478,19 @@ func (bifrost *Bifrost) GetProviderByKey(providerKey schemas.ModelProvider) sche
 // additionalModels narrows the pool to keys that also serve those models, for sessions where the
 // provider calls several models on one key (GPT Live's voice model and its Responses backend).
 func (bifrost *Bifrost) SelectKeyForProviderRequestType(ctx *schemas.BifrostContext, requestType schemas.RequestType, providerKey schemas.ModelProvider, model string, additionalModels ...string) (schemas.Key, error) {
+	return bifrost.SelectKeyForNextTurn(ctx, requestType, providerKey, model, "", additionalModels...)
+}
+
+// SelectKeyForNextTurn lets a live connection carry a refusal into the next
+// client's turn. Use the same rotation as HTTP, never a hidden retry.
+func (bifrost *Bifrost) SelectKeyForNextTurn(ctx *schemas.BifrostContext, requestType schemas.RequestType, providerKey schemas.ModelProvider, model, refusedKeyID string, additionalModels ...string) (schemas.Key, error) {
 	if ctx == nil {
 		ctx = bifrost.ctx
+	}
+	if refusedKeyID != "" {
+		// An older HTTP binding must not override this connection's refusal.
+		ctx = schemas.NewBifrostContextWithValue(ctx, time.Time{}, schemas.BifrostContextKeySessionAffinity, false)
+		defer ctx.Cancel()
 	}
 	baseProvider := bifrost.baseProviderType(providerKey)
 	supportedKeys, canRotate, err := bifrost.selectKeyFromProviderForModelWithPool(ctx, requestType, providerKey, model, baseProvider, additionalModels...)
@@ -5493,6 +5504,9 @@ func (bifrost *Bifrost) SelectKeyForProviderRequestType(ctx *schemas.BifrostCont
 	// its first key: the rest only matters to a request that can retry on another key.
 	if len(supportedKeys) == 1 || !canRotate {
 		return supportedKeys[0], nil
+	}
+	if refusedKeyID != "" {
+		return bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{refusedKeyID: true}, nil)
 	}
 	return bifrost.keySelector(ctx, supportedKeys, providerKey, model)
 }

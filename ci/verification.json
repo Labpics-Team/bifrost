@@ -81,6 +81,10 @@
       "TestLoadOIDCOnlyConfig"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
+      "TestResponsesWSRespectsSessionHeaders",
+      "TestResponsesWSFollowsCurrentPool",
+      "TestResponsesWSDoesNotRepeatAcceptedTurn",
+      "TestConvertEventToRequestKeepsAccessPrograms",
       "TestNativeBetaHeaders",
       "TestProviderKeyBatchManagement",
       "TestProviderKeyBatchRoutesUseManagementAuthorization",

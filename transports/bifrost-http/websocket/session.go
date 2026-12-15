@@ -37,6 +37,7 @@ type Session struct {
 	// providerSessionID tracks the upstream provider's session identifier when exposed.
 	providerSessionID string
 
+	responsesRefusal     schemas.Route         // last upstream refusal, scoped to this socket and model
 	responsesKeyProvider schemas.ModelProvider // provider of responsesKeyID
 	responsesKeyID       string                // key that served this session's last Responses turn
 
@@ -274,6 +275,25 @@ func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) 
 	defer s.mu.Unlock()
 	s.responsesKeyProvider = provider
 	s.responsesKeyID = keyID
+	s.responsesRefusal = schemas.Route{}
+}
+
+// RefuseResponsesKey releases only the preference on this connection.
+func (s *Session) RefuseResponsesKey(route schemas.Route) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.responsesKeyID = ""
+	s.responsesRefusal = route
+}
+
+// RefusedResponsesKey reports a refusal on the same provider and model.
+func (s *Session) RefusedResponsesKey(provider schemas.ModelProvider, model string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if r := s.responsesRefusal; r.Provider == provider && r.Model == model {
+		return r.KeyID
+	}
+	return ""
 }
 
 // ResponsesKey returns the key that served this session's last Responses WS turn on provider,

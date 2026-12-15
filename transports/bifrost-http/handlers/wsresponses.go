@@ -213,19 +213,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	if parentRequestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
 	}
-	internalPin := h.pinSessionKey(bifrostCtx, session, bifrostReq)
-
-	// Rewrite the raw event for upstream: strip provider/ prefix from model,
-	// apply store override. The original bytes contain the bifrost-format model
-	// (e.g. "openai/gpt-5.5") which upstream providers don't understand.
-	upstreamEvent, rewriteErr := rewriteUpstreamEvent(message, bifrostReq.Model, bifrostReq.Params.Store)
-	if rewriteErr != nil {
-		logger.Warn("failed to rewrite upstream event: %v, using original", rewriteErr)
-		upstreamEvent = message
-	}
-
 	// Try native WS upstream first
-	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
+	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, message) {
 		cancel()
 		return
 	}
@@ -237,37 +226,30 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		writeWSError(session, 400, "unsupported_transport", "Preparing a response without generation requires an upstream WebSocket.")
 		return
 	}
-	// Only the caller can constrain the HTTP key pool. Core resolves
-	// session affinity and compatible retries for the bridge.
-	if internalPin {
-		bifrostCtx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
-	}
 	h.executeHTTPBridge(session, bifrostCtx, cancel, bifrostReq)
 }
 
-// pinSessionKey keeps a Responses WS turn on the key that served the session's last turn.
-// OpenAI binds a reasoning item's encrypted_content to the organization of the key that minted
-// it. An explicit caller pin always wins. The return value identifies our temporary pin.
-func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) bool {
-	if enabled, ok := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); ok && !enabled {
-		return false
+// A socket inherits HTTP placement on its first turn. After an upstream
+// refusal, let the next turn choose again instead of reviving that placement.
+// Keep a socket preference local to selection, including on HTTP fallback.
+func (h *WSResponsesHandler) selectSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) (schemas.Key, error) {
+	pick := func(c *schemas.BifrostContext) (schemas.Key, error) {
+		return h.client.SelectKeyForProviderRequestType(c, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
 	}
-	keyID := session.ResponsesKey(req.Provider)
-	if keyID == "" {
-		return false
+	enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool)
+	id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
+	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
+	if (configured && !enabled) || strings.TrimSpace(id) != "" || strings.TrimSpace(name) != "" {
+		return pick(ctx)
 	}
-	if id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); strings.TrimSpace(id) != "" {
-		return false
+	if keyID := session.ResponsesKey(req.Provider); keyID != "" {
+		pinned := schemas.NewBifrostContextWithValue(ctx, time.Time{}, schemas.BifrostContextKeyAPIKeyID, keyID)
+		defer pinned.Cancel()
+		if key, err := pick(pinned); err == nil {
+			return key, nil
+		}
 	}
-	if name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string); strings.TrimSpace(name) != "" {
-		return false
-	}
-	ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
-	if _, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model); err != nil {
-		ctx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
-		return false
-	}
-	return true
+	return h.client.SelectKeyForNextTurn(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model, session.RefusedResponsesKey(req.Provider, req.Model))
 }
 
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.
@@ -316,9 +298,47 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		return false
 	}
 
-	key, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
+	// Admission supplies the eligible pool, including changes between turns.
+	requestedProvider := req.Provider
+	bifrostReq := &schemas.BifrostRequest{
+		RequestType:      schemas.WebSocketResponsesRequest,
+		ResponsesRequest: req,
+	}
+
+	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
+	if preErr != nil {
+		writeWSBifrostError(session, preErr)
+		return true
+	}
+	defer hooks.Cleanup()
+
+	// If a plugin short-circuited with a cached response, write it and skip upstream
+	if hooks.ShortCircuitResponse != nil {
+		writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
+		return true
+	}
+
+	if req.Provider != requestedProvider {
+		return false
+	}
+	key, err := h.selectSessionKey(ctx, session, req)
 	if err != nil {
 		writeWSError(session, 400, "invalid_request_error", err.Error())
+		return true
+	}
+
+	model := req.Model
+	if alias := key.Aliases.ResolveConfig(model); alias != nil {
+		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: alias})
+		model = alias.ModelID
+	}
+	var store *bool
+	if req.Params != nil {
+		store = req.Params.Store
+	}
+	rawEvent, err = rewriteUpstreamEvent(rawEvent, model, store)
+	if err != nil {
+		writeWSError(session, 400, "invalid_request_error", "Failed to prepare response.create event")
 		return true
 	}
 
@@ -353,24 +373,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		session.SetUpstream(upstream)
 	}
 
-	// Run plugin pre-hooks before forwarding to upstream
-	bifrostReq := &schemas.BifrostRequest{
-		RequestType:      schemas.WebSocketResponsesRequest,
-		ResponsesRequest: req,
-	}
-
-	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
-	if preErr != nil {
-		writeWSBifrostError(session, preErr)
-		return true
-	}
-	defer hooks.Cleanup()
-
-	// If a plugin short-circuited with a cached response, write it and skip upstream
-	if hooks.ShortCircuitResponse != nil {
-		writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
-		return true
-	}
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, key.ID)
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, key.Name)
 
 	// Retrieve tracer and traceID up front: they drive both chunk accumulation and
 	// the llm.call span this path is responsible for. Without an llm.call span,
@@ -543,7 +547,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			if isServedResponsesTurn(streamResp.Type) {
 				session.SetResponsesKey(req.Provider, key.ID)
 			} else if wsTurnRefused(streamResp, data) {
-				session.SetResponsesKey(req.Provider, "")
+				session.RefuseResponsesKey(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID})
 			}
 			return true
 		}
@@ -785,7 +789,11 @@ func decodeResponsesEvent(message []byte) (*schemas.BifrostResponsesRequest, boo
 	delete(extra, "type")
 	delete(extra, "generate")
 	delete(extra, "stream_id")
-	req, err := event.toBifrost(&requestBase{Provider: provider, ModelName: model, ExtraParams: extra})
+	fallbacks, err := parseFallbacks(event.Fallbacks)
+	if err != nil {
+		return nil, false, err
+	}
+	req, err := event.toBifrost(&requestBase{Provider: provider, ModelName: model, Fallbacks: fallbacks, ExtraParams: extra})
 	return req, prewarm, err
 }
 
@@ -1059,6 +1067,7 @@ func rewriteUpstreamEvent(rawEvent []byte, nativeModel string, store *bool) ([]b
 		return nil, err
 	}
 	m["model"] = json.RawMessage(modelBytes)
+	delete(m, "fallbacks")
 
 	if store != nil {
 		storeBytes, err := sonic.Marshal(*store)

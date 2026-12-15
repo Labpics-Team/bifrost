@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -470,14 +471,18 @@ func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error)
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
 }
 
-func (wsTwoKeyAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+func (wsTwoKeyAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
 	if p != schemas.OpenAI {
 		return nil, nil
 	}
-	return []schemas.Key{
+	keys := []schemas.Key{
 		{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1.0},
-		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1.0},
-	}, nil
+		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1.0, Aliases: schemas.KeyAliases{"shared": {ModelID: "deployed-b"}}},
+	}
+	if allowed, ok := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); ok {
+		keys = slices.DeleteFunc(keys, func(k schemas.Key) bool { return !slices.Contains(allowed, k.ID) })
+	}
+	return keys, nil
 }
 
 func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
@@ -524,8 +529,9 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
 			f.wsBodies = append(f.wsBodies, string(data))
+			first := len(f.wsBodies) == 1
 			f.mu.Unlock()
-			if f.firstReply != nil {
+			if first && f.firstReply != nil {
 				if *f.firstReply != "" {
 					_ = c.WriteMessage(websocket.TextMessage, []byte(*f.firstReply))
 				}
@@ -557,7 +563,7 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 
 // newTwoKeyWSResponsesHarness wires a WSResponsesHandler to fake over a two-key OpenAI account and
 // opens a client session whose relayed messages arrive on the returned channel.
-func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses, configure ...func(*schemas.BifrostConfig)) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
@@ -582,10 +588,14 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	}))
 	t.Cleanup(clientSrv.Close)
 
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+	cfg := schemas.BifrostConfig{
 		Account: wsTwoKeyAccount{baseURL: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
+	}
+	for _, apply := range configure {
+		apply(&cfg)
+	}
+	client, err := bifrost.Init(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
 
@@ -676,6 +686,42 @@ func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
 	require.Equal(t, []string{"Bearer sk-b", "Bearer sk-b"}, fake.wsAuth)
 }
 
+// A prior HTTP turn chose A. A refuses the first socket turn, B serves the
+// next, then the active policy limits this session to A again.
+func TestResponsesWSFollowsCurrentPool(t *testing.T) {
+	store, err := kvstore.New(kvstore.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"example"}}}
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, headers)
+	defer cancel()
+	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-a"))
+
+	refusal := `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
+	fake := &fakeOpenAIResponses{firstReply: &refusal}
+	allowed := &allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.KVStore = store
+		cfg.LLMPlugins = []schemas.LLMPlugin{allowed}
+		cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+			return keys[0], nil
+		}
+	})
+	for i, want := range []string{"rate_limit_exceeded", "response.completed", "response.completed"} {
+		if i == 2 {
+			allowed.ids = []string{"key-a"}
+		}
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello","fallbacks":["openai/alternate"]}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), want)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
+	require.Equal(t, []string{"key-a", "key-b", "key-a"}, *allowed.billed)
+	require.Contains(t, fake.wsBodies[1], `"model":"deployed-b"`)
+	require.NotContains(t, fake.wsBodies[1], "fallbacks")
+}
+
 func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 	for _, tc := range []struct{ name, reply, want string }{
 		{"disconnect", "", "upstream_connection_error"},
@@ -763,9 +809,10 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 // not model only survives as an extra param, which is not sent without the
 // passthrough flag.
 func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
-	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","access_programs":{"cyber":"daybreak_blue"},"prompt_cache_key":"prefix","include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`)
+	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","fallbacks":["openai/other"],"access_programs":{"cyber":"daybreak_blue"},"prompt_cache_key":"prefix","include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`)
 	req, _, err := decodeResponsesEvent(message)
 	require.NoError(t, err)
+	require.Equal(t, []schemas.Fallback{{Provider: schemas.OpenAI, Model: "other"}}, req.Fallbacks)
 	params, err := sonic.Marshal(req.Params)
 	if err != nil {
 		t.Fatal(err)
