@@ -83,8 +83,7 @@ func (r *BifrostResponsesRequest) UsesStoredContext() bool {
 	}
 	for i := range r.Input {
 		m := &r.Input[i]
-		if m.Type != nil && (*m.Type == ResponsesMessageTypeItemReference ||
-			m.Type.IsCompaction() && m.ResponsesReasoning != nil && m.EncryptedContent != nil && *m.EncryptedContent != "") {
+		if m.Type != nil && *m.Type == ResponsesMessageTypeItemReference || m.IsOpaqueHistoryItem() {
 			return true
 		}
 	}
@@ -1794,8 +1793,22 @@ type ResponsesMessage struct {
 	// or drop/mangle these items, we round-trip the original bytes unchanged.
 	// OpenAI's `configuration_update` item is preserved the same way: its
 	// `reasoning` object has no typed field and OpenAI requires it.
-	// Set by UnmarshalJSON, emitted by MarshalJSON; nil for every other type.
+	// Opaque history checkpoints also travel as a unit.
 	rawPreserved []byte
+}
+
+// IsOpaqueHistoryItem recognizes an encrypted state item with no independent
+// message or tool payload. Only understood signatures can be detached safely.
+func (m *ResponsesMessage) IsOpaqueHistoryItem() bool {
+	if m.Type == nil || *m.Type == "" || m.ResponsesReasoning == nil || m.EncryptedContent == nil || *m.EncryptedContent == "" {
+		return false
+	}
+	if m.Type.IsCompaction() {
+		return true
+	}
+	return *m.Type != ResponsesMessageTypeReasoning && *m.Type != ResponsesMessageTypeMessage &&
+		!isRawPreservedItem(string(*m.Type)) && m.Role == nil && m.Content == nil &&
+		m.ResponsesToolMessage == nil && len(m.Summary) == 0
 }
 
 // isRawPreservedItem reports whether t is an item type that Bifrost preserves
@@ -1909,8 +1922,7 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 	}
 
 	m.setToolArguments(aux.Arguments)
-	if m.Type != nil && m.Type.IsCompaction() && m.ResponsesReasoning != nil && m.EncryptedContent != nil {
-		// Native checkpoints travel as a unit, including opaque metadata.
+	if m.IsOpaqueHistoryItem() {
 		m.rawPreserved = append([]byte(nil), data...)
 	}
 
@@ -2474,8 +2486,7 @@ type ResponsesToolSearchCall struct {
 // ToolSearchExecutionClient marks a tool_search tool or item the caller runs itself.
 const ToolSearchExecutionClient = "client"
 
-// IsVerbatimItem reports whether m was decoded from an item Bifrost round-trips byte
-// for byte (an OpenAI tool_search_call, tool_search_output or additional_tools item).
+// IsVerbatimItem reports whether Bifrost round-trips the original bytes of this item.
 func (m *ResponsesMessage) IsVerbatimItem() bool {
 	return len(m.rawPreserved) > 0
 }

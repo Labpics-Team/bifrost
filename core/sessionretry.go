@@ -46,7 +46,7 @@ func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest
 	if input != nil {
 		for i := range *input {
 			m := &(*input)[i]
-			if m.Type != nil && (*m.Type == schemas.ResponsesMessageTypeItemReference || active && m.Type.IsCompaction()) {
+			if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeItemReference || active && m.IsOpaqueHistoryItem() {
 				return placedInput
 			}
 			if !active {

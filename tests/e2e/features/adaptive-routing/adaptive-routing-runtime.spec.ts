@@ -263,6 +263,8 @@ test('a removed credential hands off intact history only before the answer start
   const backups = ['backup/other-model']
   expect((await send(['reject', 'reject'], {}, backups)).reply.status()).toBe(400)
   const inline = { input: input.slice(1) }
+  const checkpoint = { type: 'future_state', id: 'opaque_1', encrypted_content: 'previous-window', metadata: { frame: [1, 2] } }
+  expect((await send(['reject', 'reject'], { input: [checkpoint, ...inline.input] }, backups)).reply.status()).toBe(400)
   const alternate = await send(['reject', 'reject', 'success'], inline, backups)
   expect(alternate.keys.at(-1)).toBe('backup')
   expect((await alternate.reply.json()).output[0].content[0].text).toBe('continued safely')
@@ -275,9 +277,12 @@ test('a removed credential hands off intact history only before the answer start
   expect((await status()).requests.at(-1).body.input).toEqual(inline.input)
   expect((await send(['success'], inline)).keys[0]).not.toBe('backup')
   for (const outcome of ['empty', 'error', 'truncated']) {
-    const recovered = await send([outcome, 'success'], { stream: outcome === 'truncated' })
+    const recovered = await send([outcome, 'success'], outcome === 'truncated' ? { stream: true } : {})
     expect(await recovered.reply.text()).toContain('continued safely')
   }
+  const unknown = await send(['unknown'], inline, backups)
+  expect(unknown.reply.status()).toBe(502)
+  expect(await unknown.reply.text()).toContain('before resubmitting')
   const job = await send(['background'], { stream: true, background: true, store: true })
   const pending = await job.reply.text()
   expect(pending).toContain('resp_running')

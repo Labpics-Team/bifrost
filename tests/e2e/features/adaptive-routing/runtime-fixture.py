@@ -135,8 +135,10 @@ def handler_for(fixture):
                 return self.send_json({"error": {"code": "invalid_request_error", "message": "Unsupported parameter", "param": "prompt_cache_key"}}, 400)
             if outcome == "empty":
                 return self.send_json({})
+            if outcome == "unknown":
+                return self.send_json({"result": {"id": "job_1", "status": "queued"}})
             if outcome == "error":
-                return self.send_json({"error": {"code": "server_error", "message": "Overloaded"}})
+                return self.send_json({"error": {"code": "server_error", "message": "Overloaded"}, "request_id": "req_fixture"})
             text = "continued safely"
             reply = {"id": "resp_ok", "object": "response", "model": body["model"], "created_at": int(time.time()),
                      "status": "completed", "output": [{"id": "msg_ok", "type": "message", "role": "assistant", "status": "completed",

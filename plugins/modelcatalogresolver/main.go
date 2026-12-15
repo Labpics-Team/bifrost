@@ -87,6 +87,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 	req.SetProvider(selected)
+	req.PrimaryInferred = !pinned
 
 	// The catalog had no usable provider and key selection is bypassed: the selection is the
 	// integration's own provider, not a catalog option, and it gets no catalog fallbacks.

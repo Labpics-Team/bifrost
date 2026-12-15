@@ -80,8 +80,8 @@ func TestAdaptiveNativeAffinityPrecedesSharedHealth(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, _, fallbacks := req.GetRequestFields()
-		if p != "p2" || len(fallbacks) != 0 {
-			t.Fatalf("held route scheduled for new work: %s %+v", p, fallbacks)
+		if p != "p2" || !req.PrimaryInferred || len(fallbacks) != 0 {
+			t.Fatalf("expected only an inferred primary for new work: %s inferred=%v %+v", p, req.PrimaryInferred, fallbacks)
 		}
 		got := affinity.ResolveRoute(caller, requested, []schemas.Route{p2})
 		if warm && (len(got) != 2 || got[0] != p1) || !warm && (len(got) != 1 || got[0] != p2) {

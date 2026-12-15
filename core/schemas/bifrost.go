@@ -902,6 +902,8 @@ type Fallback struct {
 // NOTE: Bifrost Request is submitted back to pool after every use so DO NOT keep references to this struct after use, especially in go routines.
 type BifrostRequest struct {
 	RequestType RequestType
+	// Like Fallback.Inferred, follows a catalog choice if affinity moves it behind another route.
+	PrimaryInferred bool `json:"-"`
 
 	ListModelsRequest            *BifrostListModelsRequest
 	ModelRetrieveRequest         *BifrostModelRetrieveRequest

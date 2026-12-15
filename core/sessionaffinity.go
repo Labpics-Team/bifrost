@@ -211,7 +211,8 @@ func markLocalAnswer(ctx *schemas.BifrostContext) {
 	}
 }
 
-// IsPlacedReplay reports whether affinity is resolving a stateful continuation.
+// IsPlacedReplay protects both signed input and references from history edits
+// and local answers. Only placedInput requires the original route.
 func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	return resolved.scope != portableInput
@@ -491,16 +492,22 @@ func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested
 	req.SetModel(resolved[0].Model)
 	// A demoted primary keeps its pin as a fallback pin, which the fallback loop re-applies
 	// after clearing the previous attempt's context; a promoted fallback brings its own.
+	// Only the exact targets named by the caller or configuration are
+	// explicit. This also covers a catalog choice listed as a backup.
+	explicit := make(map[schemas.Route]bool, len(chain))
+	if !req.PrimaryInferred {
+		explicit[chain[0]] = true
+	}
+	for i, fb := range fallbacks {
+		if !fb.Inferred {
+			explicit[chain[i+1]] = true
+		}
+	}
 	next := make([]schemas.Fallback, 0, len(resolved)-1)
 	for _, route := range resolved[1:] {
-		// In a mixed chain an implicit backup must not inherit the
-		// permission of a different, explicitly configured target.
-		inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
-		if i := slices.Index(chain, route); i > 0 {
-			inferred = fallbacks[i-1].Inferred
-		}
-		next = append(next, schemas.Fallback{Provider: route.Provider, Model: route.Model, KeyID: route.KeyID, Inferred: inferred})
+		next = append(next, schemas.Fallback{Provider: route.Provider, Model: route.Model, KeyID: route.KeyID, Inferred: !explicit[route]})
 	}
+	req.PrimaryInferred = !explicit[resolved[0]]
 	req.SetFallbacks(next)
 	if resolved[0].KeyID == primaryKeyPin {
 		return

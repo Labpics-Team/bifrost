@@ -3971,52 +3971,40 @@ func TestNativeReasoningRecoveryPreservesCompaction(t *testing.T) {
 // Raw and typed requests must preserve opaque compaction items, including their
 // native IDs, while removing only the incompatible reasoning.
 func TestStripReasoningRetainsOpaqueCompaction(t *testing.T) {
-	for _, raw := range []bool{false, true} {
-		t.Run(strconv.FormatBool(raw), func(t *testing.T) {
-			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			defer ctx.Cancel()
-			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
-			for _, withReasoning := range []bool{false, true} {
-				req := newEncryptedReasoningRequest("reasoning-cipher")
-				input := req.ResponsesRequest.Input
-				if !withReasoning {
-					input = input[:1]
-				}
-				req.ResponsesRequest.Input = append([]schemas.ResponsesMessage{{
-					Type:               schemas.Ptr(schemas.ResponsesMessageTypeCompaction),
-					ID:                 schemas.Ptr("cmp_1"),
-					ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("compacted-window")},
-				}}, input...)
-				body := `{"model":"gpt-6.2-astra","input":[{"type":"compaction","id":"cmp_1","encrypted_content":"compacted-window"},{"role":"user","content":"run the tests"}`
-				if withReasoning {
-					body += `,{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"reasoning-cipher"}`
-				}
-				req.ResponsesRequest.RawRequestBody = []byte(body + `]}`)
-				if changed := stripUnverifiableReasoning(ctx, req); changed != withReasoning {
-					t.Fatalf("changed=%v, want %v", changed, withReasoning)
-				}
-				if raw {
-					got := string(req.ResponsesRequest.RawRequestBody)
-					if gjson.Get(got, "input.0").Raw != gjson.Get(body+`]}`, "input.0").Raw || gjson.Get(got, "input.1.role").Str != "user" {
-						t.Fatal("opaque compaction or user history changed")
+	for _, kind := range []string{"compaction", "context_compaction", "future_state"} {
+		for _, raw := range []bool{false, true} {
+			t.Run(kind+"/raw="+strconv.FormatBool(raw), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+				checkpoint := `{"type":"` + kind + `","id":"cmp_1","encrypted_content":"compacted-window","metadata":{"opaque":[1,2.1,{"deep":true}]}}`
+				for _, withReasoning := range []bool{false, true} {
+					req := newEncryptedReasoningRequest("reasoning-cipher")
+					body := `{"model":"test-model","input":[` + checkpoint + `,{"role":"user","content":"run the tests"}`
+					if withReasoning {
+						body += `,{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"reasoning-cipher"}`
 					}
-					if strings.Contains(got, "reasoning-cipher") {
-						t.Fatal("reasoning survived strip")
+					req.ResponsesRequest.RawRequestBody = []byte(body + `]}`)
+					if err := schemas.Unmarshal([]byte(gjson.Get(body+`]}`, "input").Raw), &req.ResponsesRequest.Input); err != nil {
+						t.Fatal(err)
 					}
-				} else {
-					got := req.ResponsesRequest.Input
-					if got[0].Type == nil || *got[0].Type != schemas.ResponsesMessageTypeCompaction || got[0].ID == nil || *got[0].ID != "cmp_1" || got[0].EncryptedContent == nil || *got[0].EncryptedContent != "compacted-window" {
-						t.Fatal("opaque compaction changed")
+					if changed := stripUnverifiableReasoning(ctx, req); changed != withReasoning {
+						t.Fatalf("changed=%v, want %v", changed, withReasoning)
 					}
-					if got[1].Role == nil || *got[1].Role != schemas.ResponsesInputMessageRoleUser {
-						t.Fatal("user history changed")
+					items := gjson.GetBytes(req.ResponsesRequest.RawRequestBody, "input")
+					if !raw {
+						data, err := schemas.Marshal(req.ResponsesRequest.Input)
+						if err != nil {
+							t.Fatal(err)
+						}
+						items = gjson.ParseBytes(data)
 					}
-					if withReasoning && got[2].EncryptedContent != nil {
-						t.Fatal("reasoning survived strip")
+					if items.Get("0").Raw != checkpoint || items.Get("1.content").Str != "run the tests" || strings.Contains(items.Raw, "reasoning-cipher") {
+						t.Fatalf("incorrect recovery: %s", items.Raw)
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

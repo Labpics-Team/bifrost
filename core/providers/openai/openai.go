@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2188,10 +2189,19 @@ func HandleOpenAIResponsesRequest(
 	// Some relays return HTTP 200 with only an error or an empty envelope.
 	// A job ID, usage, status or output can already represent accepted work.
 	if response.ID == nil && response.Status == nil && response.Usage == nil && response.Output == nil {
-		if response.Error != nil {
+		var fields map[string]json.RawMessage
+		decodeErr := sonic.Unmarshal(body, &fields)
+		_, diagnostic := fields["request_id"]
+		switch {
+		case decodeErr == nil && response.Error != nil && (len(fields) == 1 || len(fields) == 2 && diagnostic):
 			bifrostErr = responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: response})
-		} else {
+		case decodeErr == nil && fields != nil && len(fields) == 0:
 			bifrostErr = providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderResponseEmpty, io.ErrUnexpectedEOF)
+		default:
+			// A nonstandard envelope may already acknowledge an action.
+			bifrostErr = providerUtils.NewBifrostOperationError("Unrecognized Responses result. Check the provider for completed work before resubmitting.", nil)
+			bifrostErr.StatusCode = schemas.Ptr(http.StatusBadGateway)
+			bifrostErr.AllowFallbacks = schemas.Ptr(false)
 		}
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}

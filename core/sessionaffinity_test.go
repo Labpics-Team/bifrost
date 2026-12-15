@@ -1180,6 +1180,7 @@ func TestResolveSessionRouteAppliesTheAnswer(t *testing.T) {
 	t.Run("a reordered inferred chain stays inferred", func(t *testing.T) {
 		client, _ := setup(t, reverse)
 		req := newRequest(schemas.OpenAI)
+		req.PrimaryInferred = true
 		req.SetFallbacks([]schemas.Fallback{{Provider: schemas.Azure, Model: "gpt-4o", Inferred: true}, {Provider: schemas.Groq, Model: "openai/gpt-4o", Inferred: true}})
 		client.resolveSessionRoute(sessionCtx("s"), routeOf("", "gpt-4o"), req)
 		_, _, fallbacks := req.GetRequestFields()

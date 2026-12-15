@@ -480,6 +480,9 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	req.SetProvider(selected.Provider)
 	req.SetModel(selected.Model)
+	req.PrimaryInferred = (redirected || !named) && !slices.ContainsFunc(fallbacks, func(fb schemas.Fallback) bool {
+		return !fb.Inferred && sameDirection(fb, selected)
+	})
 	req.SetFallbacks(chain)
 	if selected.KeyID != "" {
 		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, selected.KeyID)

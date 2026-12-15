@@ -6515,8 +6515,11 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// TTFT deadline: every attempt but the last gets it, so a slow provider hands
 	// over to the next fallback while the last one always runs to an answer.
 	firstTokenTimeout, _ := ctx.Value(schemas.BifrostContextKeyStreamFirstTokenTimeout).(time.Duration)
+	// Only the owner is known to have the referenced state. A spare key
+	// can take over on refusal, but it may have no access to that state.
+	resolution, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	attemptFirstTokenTimeout := func(hasLaterFallback bool) time.Duration {
-		if !hasLaterFallback || firstTokenTimeout <= 0 || isLargePayloadPassthrough(ctx) {
+		if !hasLaterFallback || firstTokenTimeout <= 0 || resolution.scope == placedInput || isLargePayloadPassthrough(ctx) {
 			return 0
 		}
 		return firstTokenTimeout
@@ -7508,7 +7511,7 @@ func executeRequestWithRetries[T any](
 		refusal *schemas.BifrostError
 	}
 	var retryHints map[string]retryHint
-	placed := IsPlacedReplay(ctx)
+	protectHistory := IsPlacedReplay(ctx)
 	// The class each dead key died of, so exhaustion can tell an account problem (every
 	// credential rejected) from a model or location problem (no key serves it) when
 	// choosing what to return, and the last error that was about the model or the
@@ -8080,7 +8083,7 @@ func executeRequestWithRetries[T any](
 		// Without a key provider there is nothing to rotate to, so the failure earns only
 		// the same-key retry it has always earned.
 		shouldRetry := class == schemas.FailureClassTransient || isPerKeyFailure
-		refusedHistory := placed && historyRefused(bifrostError)
+		refusedHistory := protectHistory && historyRefused(bifrostError)
 		if refusedHistory {
 			if !strings.HasSuffix(bifrostError.Error.Message, resumeHistory) {
 				bifrostError.Error.Message = strings.TrimSuffix(bifrostError.Error.Message, ".") + ". " + resumeHistory
@@ -8151,7 +8154,7 @@ func executeRequestWithRetries[T any](
 		lastWasEncryptedContentStrip = false
 		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
 		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
-		if !placed && !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
+		if !protectHistory && !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
 			original := *req
 			if stripUnverifiableReasoning(ctx, req) {
 				recovery = &reasoningRecovery{keyID: currentKey.ID, original: original, stripped: *req}
@@ -8171,7 +8174,7 @@ func executeRequestWithRetries[T any](
 		// thinking.block_binding "drop_block" (see shouldRetryThinkingWithDropBlock). The flag on
 		// the context is what the provider builders read, for this request only.
 		lastWasThinkingDropBlockRetry = false
-		if !placed && !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+		if !protectHistory && !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
 			thinkingBindingErr = bifrostError
 			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
 			lastWasThinkingDropBlockRetry = true
@@ -11719,6 +11722,7 @@ func (bifrost *Bifrost) releaseChannelMessage(msg *ChannelMessage) {
 // resetBifrostRequest resets a BifrostRequest instance for reuse
 func resetBifrostRequest(req *schemas.BifrostRequest) {
 	req.RequestType = ""
+	req.PrimaryInferred = false
 	req.ListModelsRequest = nil
 	req.ModelRetrieveRequest = nil
 	req.TextCompletionRequest = nil

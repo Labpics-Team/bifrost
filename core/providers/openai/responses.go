@@ -1047,9 +1047,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				message.ResponsesReasoning = &reasoningCopy
 				// Strip cross-provider encrypted content that non-reasoning models cannot decrypt.
 				// Reasoning models (o1/o3/o4/GPT-5) may use EncryptedContent for multi-turn state.
-				// Compaction items always carry encrypted_content and must never be stripped.
-				isCompactionMessage := message.Type != nil && message.Type.IsCompaction()
-				if !isReasoning && !isCompactionMessage {
+				if !isReasoning && !message.IsOpaqueHistoryItem() {
 					message.ResponsesReasoning.EncryptedContent = nil
 				}
 				// Only gpt-oss carries its reasoning in reasoning_text content blocks. Every

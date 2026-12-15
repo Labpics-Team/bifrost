@@ -784,6 +784,7 @@ func TestResponsesStoredContext(t *testing.T) {
 		{"compaction", "cmp_prev"},
 		{"context_compaction", "cmp_prev"},
 		{"compaction_summary", "cmp_prev"},
+		{"future_state", "state_prev"},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

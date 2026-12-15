@@ -222,19 +222,23 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 			schemas.Fallback{Provider: provA, Model: "m"},
 			schemas.Fallback{Provider: "unused", Model: "m", Inferred: true},
 		))
-		inline := newEncryptedReasoningRequest("synthetic-history")
-		inline.ResponsesRequest.Provider, inline.ResponsesRequest.Model = "", "m"
-		ctx := sessionCtx("s")
-		defer ctx.Cancel()
-		if err := router.PreRequestHook(ctx, inline); err != nil {
-			t.Fatal(err)
-		}
-		if err := client.resolveSessionRoute(ctx, schemas.Route{Model: "m"}, inline); err != nil {
-			t.Fatal(err)
-		}
-		provider, _, fallbacks := inline.GetRequestFields()
-		if provider != provA || len(fallbacks) != 1 || fallbacks[0].Provider != provB || fallbacks[0].Model != "another" {
-			t.Fatalf("signed input: primary %v backups %+v", provider, fallbacks)
+		for _, inferred := range []bool{false, true} {
+			inline := newEncryptedReasoningRequest("synthetic-history")
+			inline.ResponsesRequest.Provider, inline.ResponsesRequest.Model = "", "m"
+			ctx := sessionCtx("s")
+			defer ctx.Cancel()
+			if err := router.PreRequestHook(ctx, inline); err != nil {
+				t.Fatal(err)
+			}
+			inline.PrimaryInferred = inferred
+			if err := client.resolveSessionRoute(ctx, schemas.Route{Model: "m"}, inline); err != nil {
+				t.Fatal(err)
+			}
+			provider, _, fallbacks := inline.GetRequestFields()
+			if provider != provA || inferred && len(fallbacks) != 0 ||
+				!inferred && (len(fallbacks) != 1 || fallbacks[0].Provider != provB || fallbacks[0].Model != "another") {
+				t.Fatalf("signed input: inferred=%v primary %v backups %+v", inferred, provider, fallbacks)
+			}
 		}
 	})
 
