@@ -4980,6 +4980,10 @@ type BifrostResponsesStreamResponse struct {
 
 	EventID *string `json:"event_id,omitempty"` // Gemini Interactions: the cursor last_event_id resumes after
 
+	// Extensions carried beside an error, including non-shell output.
+	// Plugins can inspect or remove these before the event is encoded.
+	ErrorPayload map[string]json.RawMessage `json:"-"`
+
 	ExtraFields BifrostResponseExtraFields `json:"extra_fields"`
 
 	// SafeguardResults carries the Claude Code auto-mode classifier verdicts found
@@ -5027,6 +5031,13 @@ func (resp BifrostResponsesStreamResponse) MarshalJSON() ([]byte, error) {
 			return nil, deltaErr
 		}
 		return sjson.SetRawBytes(encoded, "delta", deltaBytes)
+	}
+	if len(resp.ErrorPayload) != 0 && (resp.Type == ResponsesStreamResponseTypeFailed || resp.Type == ResponsesStreamResponseTypeError) {
+		out := maps.Clone(resp.ErrorPayload)
+		if err := json.Unmarshal(encoded, &out); err != nil {
+			return nil, err
+		}
+		return Marshal(out)
 	}
 	return encoded, nil
 }
@@ -5114,6 +5125,7 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	result.PartialImageIndex = resp.PartialImageIndex
 	result.Annotation = resp.Annotation
 	result.AnnotationIndex = resp.AnnotationIndex
+	result.ErrorPayload = resp.ErrorPayload
 	result.Error = resp.Error
 	result.Code = resp.Code
 	result.Message = resp.Message

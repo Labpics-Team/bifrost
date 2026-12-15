@@ -5710,7 +5710,8 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 				keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 				served := schemas.Route{Provider: wsProvider, Model: wsModel, KeyID: keyID}
 				bifrost.rememberStoredResponse(ctx, reqModel, served, event.Response)
-				if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.referenceKey != "" {
+				pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
+				if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.referenceKey != "" && !pref.SocketOnly {
 					_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 					bifrost.observeSessionOutcome(ctx, requested, &served, false, direct, nil)
 				}
@@ -12243,7 +12244,8 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	var socketKey *schemas.Key
 	if requestType == schemas.WebSocketResponsesRequest && len(supportedKeys) > 1 {
 		pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
-		if pref.Refused {
+		resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+		if pref.Refused && (resolved.reference.KeyID == "" || resolved.reference.KeyID == pref.KeyID) {
 			key, err := bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{pref.KeyID: true}, nil)
 			if err != nil {
 				return nil, false, err
@@ -12251,10 +12253,9 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			return []schemas.Key{key}, false, nil
 		}
 		for i := range supportedKeys {
-			if pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
+			if !pref.Refused && pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
 				socketKey = &supportedKeys[i]
-				resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-				if !pref.OtherModel && resolved.reference.KeyID == "" {
+				if pref.SocketOnly || !pref.OtherModel && resolved.reference.KeyID == "" {
 					return []schemas.Key{*socketKey}, false, nil
 				}
 				break

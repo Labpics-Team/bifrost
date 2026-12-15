@@ -16,6 +16,29 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
+	for _, kind := range []string{"error", "response.failed"} {
+		raw := []byte(fmt.Sprintf(`{"type":%q,"error":{"code":"server_error","message":"interrupted"},"headers":{"x-id":"private-header"},"item":{"type":"message","content":"before-hook"},"output":[{"type":"mcp_call","output":"receipt"}],"new_receipt":{"id":"ext-1"}}`, kind))
+		var event schemas.BifrostResponsesStreamResponse
+		require.NoError(t, json.Unmarshal(raw, &event))
+		terminal, failure := responsesStreamOutcome(&event, raw)
+		require.True(t, terminal)
+		require.Nil(t, failure)
+		// An egress hook removed a field and replaced the provider's text.
+		event.Item = nil
+		event.Error.Message = "after-hook"
+		for _, reply := range []*schemas.BifrostResponsesStreamResponse{&event, event.WithDefaults()} {
+			wire, err := json.Marshal(reply)
+			require.NoError(t, err)
+			require.Equal(t, "receipt", gjson.GetBytes(wire, "output.0.output").String())
+			require.Equal(t, "ext-1", gjson.GetBytes(wire, "new_receipt.id").String())
+			require.Equal(t, "after-hook", gjson.GetBytes(wire, "error.message").String())
+			require.NotContains(t, string(wire), "before-hook")
+			require.NotContains(t, string(wire), "private-header")
+		}
+	}
+}
+
 // Keep the deadline and clock together when requested. Preserve an explicit
 // effort on clients that use it, without filling it in for other clients.
 func TestOpenAIResponsesRequest_PersistentReasoning(t *testing.T) {

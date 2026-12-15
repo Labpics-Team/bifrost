@@ -295,7 +295,7 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 	// the only connection that can continue it. Admission still wins.
 	if previous != nil && *previous != "" && *previous == s.localResponseID &&
 		s.upstream != nil && !s.upstream.IsClosed() && s.upstream.Provider() == provider {
-		return schemas.WebSocketKeyPreference{KeyID: s.upstream.KeyID()}
+		return schemas.WebSocketKeyPreference{KeyID: s.upstream.KeyID(), SocketOnly: true}
 	}
 	r := s.responsesRoute
 	if r.Provider != provider || s.responsesRefused && r.Model != model {

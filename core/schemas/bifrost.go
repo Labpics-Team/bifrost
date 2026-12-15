@@ -790,6 +790,7 @@ type WebSocketKeyPreference struct {
 	KeyID      string
 	Refused    bool
 	OtherModel bool
+	SocketOnly bool // previous_response_id refers to this live connection
 }
 
 // KeyAttemptRecord captures the outcome of a single request attempt within executeRequestWithRetries.

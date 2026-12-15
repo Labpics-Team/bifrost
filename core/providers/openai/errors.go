@@ -3,6 +3,7 @@ package openai
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -79,7 +80,7 @@ func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []by
 	bare := frame.IsObject()
 	frame.ForEach(func(name, value gjson.Result) bool {
 		switch name.Str {
-		case "type", "error", "response", "code", "message", "param", "status", "status_code", "headers", "sequence_number", "event_id", "request_id":
+		case "type", "error", "response", "code", "message", "param", "status", "status_code", "headers", "metadata", "sequence_number", "event_id", "request_id":
 		case "usage":
 			var usage schemas.ResponsesResponseUsage
 			bare = json.Unmarshal([]byte(value.Raw), &usage) == nil && !(&schemas.BifrostResponsesResponse{Usage: &usage}).HasCommittedOutput()
@@ -91,11 +92,35 @@ func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []by
 	return bare
 }
 
+// Keep only extensions. Reapplying the original frame after post-hooks
+// would resurrect fields a plugin edited or removed. On protocol errors
+// output may hold a receipt instead of the usual shell output structure.
+var responsesErrorKnownFields = func() map[string]bool {
+	fields := map[string]bool{"headers": true, "metadata": true, "request": true, "response_headers": true}
+	addJSONFieldNames(reflect.TypeOf(schemas.BifrostResponsesStreamResponse{}), fields)
+	delete(fields, "output")
+	return fields
+}()
+
 func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data []byte) (terminal bool, err *schemas.BifrostError) {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
 		if IsResponsesRefusal(event, data) {
 			return true, responsesStreamError(event)
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(data, &payload) == nil {
+			for key := range payload {
+				if responsesErrorKnownFields[strings.ToLower(key)] {
+					delete(payload, key)
+				}
+			}
+			if payload["output"] != nil {
+				event.Output = nil
+			}
+			if len(payload) != 0 {
+				event.ErrorPayload = payload
+			}
 		}
 		return true, nil
 	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:

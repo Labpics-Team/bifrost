@@ -780,6 +780,8 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 			require.Same(t, before, session.Upstream())
 		}
 	}
+	_, local := bifrost.SessionStateString(store, bifrost.SessionStateKey(ctx, "response", "resp_local"))
+	require.False(t, local, "a socket-only ID must not enter the shared store")
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)

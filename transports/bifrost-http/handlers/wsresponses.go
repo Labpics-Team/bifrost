@@ -311,6 +311,12 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		return true
 	}
 
+	if hooks.Request != nil && hooks.Request.ResponsesRequest != nil {
+		bifrostReq = hooks.Request
+		if updated := bifrostReq.ResponsesRequest; updated != req {
+			*req = *updated
+		}
+	}
 	if req.Provider != requestedProvider {
 		return false
 	}
