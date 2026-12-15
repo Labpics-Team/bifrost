@@ -100,6 +100,7 @@ type Controller struct {
 	mu                 sync.Mutex
 	routes             map[routeID]*route
 	now                func() time.Time
+	draw               func() float64
 	keys               func(context.Context, schemas.ModelProvider) ([]schemas.Key, error)
 	providers          func(string) []schemas.ModelProvider
 	refineModel        func(schemas.ModelProvider, string) (string, error)
@@ -108,6 +109,7 @@ type Controller struct {
 
 func New(config Config) *Controller {
 	c := &Controller{routes: make(map[routeID]*route), conditions: make(map[routeID]*condition), releasedHolds: make(map[routeID]releasedHold), keyStates: make(map[routeID]*keyState), incidents: make(map[routeID]*Incident), persistence: PersistenceStatus{Healthy: true}, now: time.Now}
+	c.draw = rand.Float64
 	c.providerRevisions = make(map[schemas.ModelProvider]string)
 	c.pendingResets = make(map[routeID]uint64)
 	c.resetWake = make(chan struct{}, 1)
@@ -185,6 +187,13 @@ func (c *Controller) weightLocked(id routeID, now time.Time) float64 {
 	return c.keyWeightLocked(id, now, 0)
 }
 
+func (c *Controller) configuredWeightLocked(id routeID, weight float64, now time.Time) float64 {
+	if weight > 0 && !math.IsInf(weight, 0) && c.holdLocked(id, now) == nil {
+		return weight
+	}
+	return 0
+}
+
 // SelectKey receives core's already filtered pool. Caller/rule pins keep
 // native precedence; the affinity decorator limits session preferences to
 // eligible keys; optional recovery checks run when native affinity does not choose.
@@ -256,23 +265,17 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	}
 	weight := func(key schemas.Key) float64 {
 		id := routeID{provider, model, key.ID}
-		if c.holdLocked(id, now) != nil {
-			return 0
-		}
 		if !adaptive {
-			if key.Weight > 0 && !math.IsInf(key.Weight, 0) && !math.IsNaN(key.Weight) {
-				return key.Weight
-			}
-			return 0
+			return c.configuredWeightLocked(id, key.Weight, now)
 		}
 		return c.keyWeightLocked(id, now, baseline)
 	}
-	selected := weightedIndex(keys, weight)
+	selected := weightedIndex(keys, weight, c.draw())
 	if selected < 0 && adaptive {
 		// If transient failures exhaust adaptive weight, try the configured
 		// weights without including a key that the provider refused.
 		adaptive = false
-		selected = weightedIndex(keys, weight)
+		selected = weightedIndex(keys, weight, c.draw())
 	}
 	if selected < 0 {
 		var earliest *condition
@@ -312,7 +315,7 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 
 // weightedIndex excludes zero-weight candidates even if a float draw rounds to
 // the end of the total. It returns -1 when no key has positive weight.
-func weightedIndex[T any](keys []T, weight func(T) float64) int {
+func weightedIndex[T any](keys []T, weight func(T) float64, draw float64) int {
 	total, maxWeight := 0.0, 0.0
 	for _, key := range keys {
 		w := weight(key)
@@ -330,7 +333,7 @@ func weightedIndex[T any](keys []T, weight func(T) float64) int {
 			total += weight(key) * scale
 		}
 	}
-	draw := rand.Float64() * total
+	draw *= total
 	selected := -1
 	for i, key := range keys {
 		w := weight(key) * scale

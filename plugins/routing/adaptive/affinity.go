@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -40,6 +41,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 	}
 	// Only restrict affinity, not the caller's fallback chain. Unknown health
 	// is not a failure and stays eligible.
+	placed := bifrost.IsPlacedReplay(ctx)
 	var eligible []schemas.Route
 	for i, route := range chain {
 		// Hooks own the primary. Filter only routes affinity could promote,
@@ -52,7 +54,9 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		if !excluded {
 			if adaptive {
 				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
-				excluded = d.denied || (d.known && d.lastResort == 0)
+				// A continuation may be the only traffic that can recheck
+				// its own key. ResolveKey still has to claim that exact check.
+				excluded = d.denied || (d.known && d.lastResort == 0 && !(placed && d.due != nil && route.KeyID == ""))
 			} else {
 				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
 				hasNoSelectableKey := restricted && len(keys) == 0 && (a.keyless == nil || !a.keyless(route.Provider))
@@ -100,16 +104,34 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 	a.syncKey(provider, key)
 	id := routeID{provider, model, key.ID}
 	now := a.now()
+	lease, checking := ctx.Value(probeContextKey{}).(probeReservation)
 	a.mu.Lock()
 	held := a.holdLocked(id, now) != nil
+	admitted := held && checking && lease.routeID == id && a.reservationCurrentLocked(lease, now)
 	a.mu.Unlock()
 	if held {
+		// A placed replay cannot enter SelectKey, which normally claims
+		// due checks. Respect an existing admission or claim this key only.
+		if bifrost.IsPlacedReplay(ctx) {
+			return key, admitted || a.reserveCondition(ctx, id)
+		}
 		// Native Observe will settle the binding from the actual outcome.
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Session preference for %s on %s/%s is unavailable; selecting an eligible key", key.Name, provider, model))
 		return schemas.Key{}, false
 	}
-	if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok && !lease.providerOnly && lease.routeID != id {
+	if checking && !lease.providerOnly && lease.routeID != id {
 		a.releaseUnusedProbe(ctx, lease)
 	}
 	return key, true
+}
+
+func (a *adaptiveAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
+	// Dispatch consumes its ticket. A continuation refused before dispatch
+	// must leave a sibling's unused check available for the next request.
+	if ctx != nil && outcome.Served == nil && bifrost.IsPlacedReplay(ctx) {
+		if lease, ok := ctx.Value(probeContextKey{}).(probeReservation); ok {
+			a.releaseUnusedProbe(ctx, lease)
+		}
+	}
+	a.SessionAffinity.Observe(ctx, requested, outcome)
 }

@@ -4041,9 +4041,14 @@ func TestAgentLoopContinuationStaysOnServingFallback(t *testing.T) {
 	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, fallback.URL)
 	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
 	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
-		{ID: "openai-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100},
+		{ID: "openai-key", Name: "first", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100},
+		{ID: "other", Name: "second", Value: *schemas.NewSecretVar("sk-other"), Models: schemas.WhiteList{"*"}, Weight: 100},
 	})
 	client := newAgentLoopClient(t, account)
+	var selections atomic.Int32
+	client.keySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+		return keys[int(selections.Add(1)-1)%len(keys)], nil
+	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 	defer ctx.Cancel()
@@ -4065,6 +4070,9 @@ func TestAgentLoopContinuationStaysOnServingFallback(t *testing.T) {
 		t.Fatalf("fallback upstream models = %v, want both turns on gpt-4o-mini", got)
 	}
 	info := resp.ExtraFields.RoutingInfo
+	if info.Key != "first" || selections.Load() != 1 {
+		t.Errorf("continuation reselected the fallback key: %s (%d selections)", info.Key, selections.Load())
+	}
 	if info.Provider != schemas.OpenAI || !info.IsFallback {
 		t.Errorf("final RoutingInfo = provider %q is_fallback %v, want the openai fallback", info.Provider, info.IsFallback)
 	}
@@ -4300,19 +4308,15 @@ func TestClearCtxForFallback_DropsCallerSuppliedKey(t *testing.T) {
 
 func TestShouldContinueWithFallbacksHandlesIncompleteBifrostError(t *testing.T) {
 	statusCode := http.StatusServiceUnavailable
-	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
-	fallback := schemas.Fallback{Provider: schemas.Anthropic}
 	fallbackErr := &schemas.BifrostError{StatusCode: &statusCode}
 
-	if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+	if !shouldContinueWithFallbacks(nil, fallbackErr) {
 		t.Fatal("incomplete plugin error should allow the next fallback")
 	}
 }
 
 func TestShouldContinueWithFallbacksStopsOnNilError(t *testing.T) {
-	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
-	fallback := schemas.Fallback{Provider: schemas.Anthropic}
-	if bifrost.shouldContinueWithFallbacks(fallback, nil) {
+	if shouldContinueWithFallbacks(nil, nil) {
 		t.Fatal("nil error should stop fallback processing")
 	}
 }
@@ -6451,6 +6455,89 @@ func TestExecuteRequestWithRetries_StopsAfterInjectedToolRan(t *testing.T) {
 	}
 	if callCount != 1 {
 		t.Fatalf("a retryable error after an injected tool ran ends the request: %d attempts", callCount)
+	}
+}
+
+// The first turn can run a tool without emitting any client-visible text.
+// A later failure must stop the chain even when that turn ran on a fallback.
+func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
+	var actions, reserveHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		stream := gjson.GetBytes(body, "stream").Bool()
+		switch gjson.GetBytes(body, "model").String() {
+		case "unavailable":
+			writeJSON(w, 429, azureRateLimitBody)
+		case "reserve":
+			reserveHits.Add(1)
+			if stream {
+				serveStream(w, "reserve")
+				return
+			}
+			writeJSON(w, 200, `{"id":"c2","object":"chat.completion","model":"reserve","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		case "action":
+			if gjson.GetBytes(body, `messages.#(role=="tool")`).Exists() {
+				writeJSON(w, 503, `{"error":{"message":"failed after action","type":"server_error"}}`)
+				return
+			}
+			if stream {
+				sseHandler(
+					`{"id":"c1","object":"chat.completion.chunk","model":"action","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"increment","arguments":"{}"}}]}}]}`,
+					`{"id":"c1","object":"chat.completion.chunk","model":"action","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+				)(w, r)
+				return
+			}
+			writeJSON(w, 200, `{"id":"c1","object":"chat.completion","model":"action","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"increment","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	configureUpstream(account, schemas.OpenAI, "key", server.URL, 0)
+	account.configs[schemas.OpenAI].InjectedTools = []schemas.InjectedTool{
+		{Name: "increment", MCPClientName: mcp.BifrostMCPClientKey, ToolName: "increment"},
+	}
+	client := newAgentLoopClient(t, account)
+	require.NoError(t, client.RegisterMCPTool("increment", "Increment a counter", func(any) (string, error) {
+		actions.Add(1)
+		return "done", nil
+	}, schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "increment"}}))
+
+	for _, stream := range []bool{false, true} {
+		for _, primary := range []string{"action", "unavailable"} {
+			t.Run(fmt.Sprintf("stream=%t/primary=%s", stream, primary), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				run := func(model string, fallbacks ...schemas.Fallback) *schemas.BifrostError {
+					req := scenarioRequest(schemas.OpenAI, model, fallbacks)
+					if !stream {
+						_, err := client.ChatCompletionRequest(ctx, req)
+						return err
+					}
+					chunks, err := client.ChatCompletionStreamRequest(ctx, req)
+					if chunks != nil {
+						for chunk := range chunks {
+							if chunk.BifrostError != nil {
+								err = chunk.BifrostError
+							}
+						}
+					}
+					return err
+				}
+				reserve := schemas.Fallback{Provider: schemas.OpenAI, Model: "reserve"}
+				chain := []schemas.Fallback{reserve}
+				if primary == "unavailable" {
+					chain = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "action"}, reserve}
+				}
+				before, hits := actions.Load(), reserveHits.Load()
+				requireStatus(t, run(primary, chain...), 503, "")
+				require.Equal(t, before+1, actions.Load())
+				require.Equal(t, hits, reserveHits.Load(), "the original request must not run again")
+
+				// Reusing the context starts a new operation with its own fallback rights.
+				require.Nil(t, run("unavailable", reserve))
+				require.Equal(t, hits+1, reserveHits.Load())
+			})
+		}
 	}
 }
 

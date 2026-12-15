@@ -1310,12 +1310,8 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 // Responses performs a responses request to the Vertex API.
 func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
-		response, err := provider.openAIChatCompletion(ctx, key, request.ToChatRequest(), endpoint)
-		if err != nil {
-			return nil, err
-		}
-		return response.ToBifrostResponsesResponse(), nil
+	if schemas.GetVertexEndpoint(ctx) != nil {
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
 	// downloaded for both families (Vertex's own crawler rejects forwarded URLs), while a
@@ -1610,21 +1606,14 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 	} else if isOpenAIPublisherModel(ctx, request.Model) {
 		return provider.openAIPublisherResponses(ctx, key, request)
 	} else {
-		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-		if err != nil {
-			return nil, err
-		}
-
-		response := chatResponse.ToBifrostResponsesResponse()
-		return response, nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 }
 
 // ResponsesStream performs a streaming responses request to the Vertex API.
 func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest(), endpoint)
+	if schemas.GetVertexEndpoint(ctx) != nil {
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
 	// downloaded for both families (Vertex's own crawler rejects forwarded URLs), while a
@@ -1828,14 +1817,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	} else if isOpenAIPublisherModel(ctx, request.Model) {
 		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	} else {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(
-			ctx,
-			postHookRunner,
-			postHookSpanFinalizer,
-			key,
-			request.ToChatRequest(),
-		)
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 }
 

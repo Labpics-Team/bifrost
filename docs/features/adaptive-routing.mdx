@@ -4,11 +4,10 @@ description: "Choose providers and managed keys from real traffic without anothe
 ---
 
 The fork implements adaptive routing in the existing routing plugin and key
-selector. It follows Bifrost's [documented routing order and settings](https://docs.getbifrost.ai/enterprise/adaptive-routing/overview).
-The Enterprise scoring formula is not public; this fork uses an internal
-error, first-response latency and in-flight-load calculation with the documented
-signal precedence and a per-key recent latency baseline. It does not load
-Enterprise binaries or reproduce a hidden implementation.
+selector. It follows Bifrost's [routing order and settings](https://docs.getbifrost.ai/enterprise/adaptive-routing/overview).
+The fork distributes new requests across usable providers using errors,
+first-response latency and active attempts. An eligible session binding
+keeps precedence over this choice.
 
 ## Enable and operate
 
@@ -90,12 +89,10 @@ ineligible grant. Temporary failures from other traffic do not displace a
 session before its own attempt. Generated fallback chains retain its eligible
 route so native affinity can select it. A known portable typed request can retry
 its bound key once after a temporary rate limit when the wait fits, then release
-the preference if the limit persists. Decoded continuity-sensitive state and
-unknown passthrough bodies retain their existing retry contract; see
-[session affinity](/providers/session-affinity#key-level). A failed outcome can
-retire only the binding version its request observed. A temporary limit on the
-followed primary key preserves that binding when the unchanged request has decoded
-continuity-sensitive state and no route serves, without refreshing its TTL.
+the preference if the limit persists. An active session with signed or encrypted history or a
+reference to stored state keeps its placement. Its own request can recheck
+the bound key once a hold is due. A failed continuation neither moves nor
+refreshes the binding. See [session affinity](/providers/session-affinity#key-level).
 Adaptive routing adds no second retry loop.
 An unused recovery reservation is released for other traffic. Explicit pins
 remain a separate native choice.
@@ -115,9 +112,23 @@ fallback traffic before any held key is checked early. Cancellation and caller
 faults do not reduce key health. Long successful streams measure the first
 response, not the duration of generation.
 
-For an unnamed request the highest-scored provider is selected, with usable
-alternatives ordered by score. Provider scoring does not include the key-level
-utilization adjustment. Keys within a provider are selected by weight.
+When the caller, rules and virtual key leave the provider open, the router
+chooses the primary by weight. A slightly slower provider can still serve new
+sessions. First-response latency is compared across providers for the requested
+model. Each provider contributes the average health of its usable keys.
+Held keys stay out of this average. A partial failure remains visible in incidents.
+Adaptive key selection also excludes keys in cooldown. With static key
+selection, the average follows configured weights because a key in cooldown
+can still receive traffic. If all unheld weights are zero, each unheld key
+has equal weight.
+
+The router counts active attempts across those keys for the provider and model.
+A busy provider gets a smaller share, with a bounded adjustment so that a fast
+refusal cannot outweigh healthy streams on load alone. Keyless providers use
+their own active attempts. A larger key count implies no extra quota.
+The request's own fallbacks keep their order and generated alternatives
+follow in descending health order. Key selection runs within the chosen provider.
+
 When all eligible directions have zero ordinary weight, an unnamed request
 still has a native primary attempt. Its last-resort selection uses the same
 distinction between possible capacity and confirmed refusals as key selection.
@@ -153,10 +164,9 @@ On the fifth clean recovery outcome, the old error estimate is reset; incident
 history remains available. A new failure still affects health. One active
 admission lease limits priority checks; healthy fallbacks remain available.
 
-The scoring is not token-normalized or a measured estimate of upstream
-capacity. Observations from real traffic are still the input to the existing
-first-response latency calculation. Improving scoring does not establish that
-a provider will increase its actual capacity under overload.
+The router measures attempts and outcomes. It does not infer a requests-per-minute
+or token quota from them. Actual traffic shares also depend on session reuse,
+explicit routing choices, retries and fallbacks.
 
 After five minutes an unreported check can be replaced. Its old physical request
 may still be running. Its late outcome releases only the in-flight count;

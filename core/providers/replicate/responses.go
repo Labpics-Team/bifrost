@@ -5,12 +5,16 @@ import (
 	"strings"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 func ToReplicateResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*ReplicatePredictionRequest, error) {
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
+	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
 	}
 
 	input := &ReplicatePredictionRequestInput{}

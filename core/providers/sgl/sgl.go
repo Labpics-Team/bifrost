@@ -333,14 +333,7 @@ func (provider *SGLProvider) Responses(ctx *schemas.BifrostContext, key schemas.
 		)
 	}
 
-	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-	if err != nil {
-		return nil, err
-	}
-
-	response := chatResponse.ToBifrostResponsesResponse()
-
-	return response, nil
+	return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 }
 
 // ResponsesStream performs a streaming responses request to the SGL API.
@@ -383,14 +376,7 @@ func (provider *SGLProvider) ResponsesStream(ctx *schemas.BifrostContext, postHo
 		)
 	}
 
-	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-	return provider.ChatCompletionStream(
-		ctx,
-		postHookRunner,
-		postHookSpanFinalizer,
-		key,
-		request.ToChatRequest(),
-	)
+	return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 }
 
 // Embedding performs an embedding request to the SGL API.

@@ -647,7 +647,7 @@ func TestAdaptiveRecoveryReplacementPreservesOrdinaryOutcomesAndProgress(t *test
 	beginCheck := func() schemas.ProviderAttempt {
 		t.Helper()
 		ctx := testContext()
-		requireRecoveryProvider(t, c, ctx, "p1")
+		requireRecoveryCheck(t, c, ctx, true)
 		key, err := c.SelectKey(ctx, keys, "p1", "m")
 		if err != nil || key.ID != "a" {
 			t.Fatalf("recovery key not selected: %s %v", key.ID, err)

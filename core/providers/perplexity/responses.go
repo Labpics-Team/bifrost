@@ -18,7 +18,7 @@ func isPerplexityResponsesSupported(model string) bool {
 
 // ToPerplexityResponsesRequest converts a BifrostResponsesRequest to PerplexityChatRequest
 func ToPerplexityResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) *PerplexityChatRequest {
-	if bifrostReq == nil {
+	if bifrostReq == nil || bifrostReq.UsesStoredContext() {
 		return nil
 	}
 

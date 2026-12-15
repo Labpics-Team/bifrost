@@ -202,17 +202,12 @@ func (provider *RunwareProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 // Responses serves the Responses API from the chat completions endpoint. Runware routes /v1/responses
 // but rejects every model on it, so the request is muxed through chat rather than sent natively.
 func (provider *RunwareProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	chatResponse, bifrostErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-	return chatResponse.ToBifrostResponsesResponse(), nil
+	return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 }
 
 // ResponsesStream streams the Responses API through chat completions (see Responses).
 func (provider *RunwareProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-	return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+	return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 }
 
 // Embedding is not supported by the Runware provider.

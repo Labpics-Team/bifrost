@@ -67,6 +67,12 @@ type BifrostResponsesRequest struct {
 	anthropicBillingHeader *anthropicBillingHeader
 }
 
+// UsesStoredContext reports a history pointer that a stateless conversion
+// cannot represent. Sending Input alone would start a different conversation.
+func (r *BifrostResponsesRequest) UsesStoredContext() bool {
+	return r != nil && r.Params != nil && (r.Params.PreviousResponseID != nil && *r.Params.PreviousResponseID != "" || r.Params.Conversation != nil)
+}
+
 func (r *BifrostResponsesRequest) GetRawRequestBody() []byte {
 	return r.RawRequestBody
 }

@@ -186,26 +186,12 @@ func (provider *NebiusProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 }
 
 func (provider *NebiusProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-	if err != nil {
-		return nil, err
-	}
-
-	response := chatResponse.ToBifrostResponsesResponse()
-
-	return response, nil
+	return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 }
 
 // ResponsesStream performs a streaming responses request to the Nebius API.
 func (provider *NebiusProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-	return provider.ChatCompletionStream(
-		ctx,
-		postHookRunner,
-		postHookSpanFinalizer,
-		key,
-		request.ToChatRequest(),
-	)
+	return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 }
 
 // Embedding generates embeddings for the given input text(s).

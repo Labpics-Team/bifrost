@@ -2008,11 +2008,10 @@ func HandleOpenAIChatCompletionStreaming(
 // Responses performs a responses request to the OpenAI API.
 func (provider *OpenAIProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	if provider.shouldFallbackResponsesToChat(schemas.ResponsesRequest, schemas.ChatCompletionRequest) {
-		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
+		responsesResponse, err := providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 		if err != nil {
 			return nil, err
 		}
-		responsesResponse := chatResponse.ToBifrostResponsesResponse()
 		// RawResponse is still the chat body; integrations must not echo it as Responses.
 		responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
 		return responsesResponse, nil
@@ -2209,8 +2208,7 @@ func HandleOpenAIResponsesRequest(
 // ResponsesStream performs a streaming responses request to the OpenAI API.
 func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if provider.shouldFallbackResponsesToChat(schemas.ResponsesStreamRequest, schemas.ChatCompletionStreamRequest) {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 
 	// Check if chat completion stream is allowed for this provider

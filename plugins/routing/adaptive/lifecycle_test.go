@@ -326,6 +326,7 @@ func TestAdaptiveTransientProviderCheckYieldsDuringSQLiteWrite(t *testing.T) {
 func adaptiveHealthyTrafficDuringSQLiteWait(t *testing.T, due, routeProvider bool, status int) {
 	t.Helper()
 	c, now := providerController()
+	c.draw = func() float64 { return 0 } // The healthy provider wins the ordinary draw.
 	s := newSettingsStore(t)
 	attachStore(t, c, s)
 	failKey := func(key string) {

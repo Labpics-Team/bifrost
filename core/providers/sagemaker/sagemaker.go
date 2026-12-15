@@ -180,17 +180,12 @@ func (provider *SageMakerProvider) ChatCompletionStream(ctx *schemas.BifrostCont
 
 // Responses converts the request to chat, since SageMaker routes only chat/completions.
 func (provider *SageMakerProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	chatResponse, bErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-	if bErr != nil {
-		return nil, bErr
-	}
-	return chatResponse.ToBifrostResponsesResponse(), nil
+	return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 }
 
 // ResponsesStream streams through chat, converting each chunk to Responses events.
 func (provider *SageMakerProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-	return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+	return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 }
 
 // TextCompletion is not supported: SageMaker returns 404 for /openai/v1/completions.

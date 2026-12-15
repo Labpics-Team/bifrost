@@ -1241,6 +1241,9 @@ func ToCohereResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*Coh
 	if bifrostReq == nil {
 		return nil, nil
 	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
+	}
 
 	cohereReq := &CohereChatRequest{
 		Model: bifrostReq.Model,

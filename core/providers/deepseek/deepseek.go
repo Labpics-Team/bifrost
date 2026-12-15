@@ -425,12 +425,11 @@ func (provider *DeepSeekProvider) Responses(ctx *schemas.BifrostContext, key sch
 		return resp, bifrostErr
 	}
 
-	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
+	response, err := providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	if err != nil {
 		return nil, err
 	}
 
-	response := chatResponse.ToBifrostResponsesResponse()
 	stampServedModel(&response.ExtraFields, nil, request.Model, response.Model)
 
 	return response, nil
@@ -472,14 +471,7 @@ func (provider *DeepSeekProvider) ResponsesStream(ctx *schemas.BifrostContext, p
 		)
 	}
 
-	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-	return provider.ChatCompletionStream(
-		ctx,
-		postHookRunner,
-		postHookSpanFinalizer,
-		key,
-		request.ToChatRequest(),
-	)
+	return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 }
 
 // Embedding is not supported by the DeepSeek provider.

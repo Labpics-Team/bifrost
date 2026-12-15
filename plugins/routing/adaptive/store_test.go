@@ -177,24 +177,12 @@ func TestAdaptiveCheckpointPreservesObservationAge(t *testing.T) {
 				t.Fatalf("restart invented a health observation: %+v", r)
 			}
 			if !legacy {
-				fresh := routeRequest("")
-				if err := loaded.Route(testContext(), fresh); err != nil {
-					t.Fatal(err)
-				}
-				if provider, _, _ := fresh.GetRequestFields(); provider != "p2" {
-					t.Fatalf("restart lost a known observation time: %s", provider)
-				}
+				requireRecoveryCheck(t, loaded, testContext(), false)
 				// The last sample was at t=0, activity at t=20. At t=31 the
 				// persisted observation is due even though activity is recent.
 				*loadedNow = loadedNow.Add(11 * time.Second)
 			}
-			req := routeRequest("")
-			if err := loaded.Route(testContext(), req); err != nil {
-				t.Fatal(err)
-			}
-			if provider, _, _ := req.GetRequestFields(); provider != "p1" {
-				t.Fatalf("checkpoint activity masked an old or undated sample: %s", provider)
-			}
+			requireRecoveryCheck(t, loaded, testContext(), true)
 		})
 	}
 }

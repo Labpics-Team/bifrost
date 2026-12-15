@@ -491,11 +491,7 @@ func (provider *DatabricksProvider) Embedding(ctx *schemas.BifrostContext, key s
 // completions; see emulateResponses for the rule.
 func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	emulate := func() (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-		chatResponse, bErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-		if bErr != nil {
-			return nil, bErr
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 	if provider.emulateResponses(ctx, key, request.Model) {
 		return emulate()
@@ -538,8 +534,7 @@ func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key s
 // rejects the surface, so retrying through chat is safe: nothing has reached the caller.
 func (provider *DatabricksProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	emulate := func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 	if provider.emulateResponses(ctx, key, request.Model) {
 		return emulate()

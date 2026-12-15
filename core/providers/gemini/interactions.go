@@ -541,6 +541,9 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	if request == nil {
 		return nil, fmt.Errorf("responses request is nil")
 	}
+	if request.Params != nil && request.Params.Conversation != nil {
+		return nil, providerUtils.InvalidRequestErrorf("Gemini Interactions cannot continue a conversation by conversation ID. Send an interaction ID as previous_response_id or the full input.")
+	}
 	out := &GeminiInteractionsRequest{}
 	if agent != "" {
 		out.Agent = agent

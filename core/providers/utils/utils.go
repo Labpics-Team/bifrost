@@ -4977,6 +4977,35 @@ func WaitForStreamUsage(ctx *schemas.BifrostContext) bool {
 	return ok && waitForUsage
 }
 
+// ErrStoredResponsesContext is shared by adapters that can send only the input
+// in this request. Dropping a history reference would start a new conversation.
+const ErrStoredResponsesContext = "this endpoint cannot continue stored Responses history (previous_response_id or conversation). Send the full input or use the endpoint that stored the history."
+
+// ResponsesViaChat serves a Responses request through a provider's chat endpoint.
+func ResponsesViaChat(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest,
+	chat func(*schemas.BifrostContext, schemas.Key, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError),
+) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if request.UsesStoredContext() {
+		return nil, NewBifrostBadRequestError(ErrStoredResponsesContext)
+	}
+	response, err := chat(ctx, key, request.ToChatRequest())
+	if err != nil {
+		return nil, err
+	}
+	return response.ToBifrostResponsesResponse(), nil
+}
+
+// ResponsesStreamViaChat asks the chat handler to reconstruct Responses events.
+func ResponsesStreamViaChat(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest,
+	chatStream func(*schemas.BifrostContext, schemas.PostHookRunner, func(context.Context), schemas.Key, *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError),
+) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if request.UsesStoredContext() {
+		return nil, NewBifrostBadRequestError(ErrStoredResponsesContext)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
+	return chatStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+}
+
 func ProviderIsResponsesAPINative(providerName schemas.ModelProvider) bool {
 	switch providerName {
 	case schemas.OpenAI, schemas.OpenRouter, schemas.Azure:

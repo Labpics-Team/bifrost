@@ -19,7 +19,8 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 	probes := map[string]int{}
 	hold := c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID
 	var pending []schemas.ProviderAttempt
-	for range 200 {
+	for i := range 200 {
+		c.draw = func() float64 { return (float64(i) + 0.5) / 200 }
 		ctx := testContext()
 		key, err := c.SelectKey(ctx, keys, "p", "m")
 		if err != nil {
@@ -75,34 +76,93 @@ func TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess(t *testing.T) {
 	}
 }
 
-func TestAdaptiveDirectionScoreDoesNotUseKeyUtilization(t *testing.T) {
-	c, _ := providerController()
+func providersWithLatencyGap(slower schemas.ModelProvider) (*Controller, *time.Time) {
+	c, now := providerController()
+	for _, p := range []schemas.ModelProvider{"p1", "p2"} {
+		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: p, Model: "m", KeyID: "a"})
+		*now = now.Add(100 * time.Millisecond)
+		if p == slower {
+			*now = now.Add(time.Millisecond)
+		}
+		a.Observe(&schemas.BifrostResponse{}, nil)
+		a.End()
+	}
+	return c, now
+}
+
+func TestAdaptiveSharesTrafficAcrossUsableProviders(t *testing.T) {
+	c, _ := providersWithLatencyGap("p1")
+	// Sweep equal slices of the draw interval. The 1 ms difference keeps
+	// fallback order deterministic and must not cost p1 its traffic.
+	share := func(stage string, low, high int) {
+		t.Helper()
+		hits := 0
+		for i := range 100 {
+			c.draw = func() float64 { return (float64(i) + 0.5) / 100 }
+			ctx, req := testContext(), routeRequest("")
+			if err := c.Route(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			p, _, f := req.GetRequestFields()
+			if ctx.Value(probeContextKey{}) != nil || len(f) != 1 || f[0].Provider == p {
+				t.Fatalf("%s: ordinary primary or fallback lost: %s %+v", stage, p, f)
+			}
+			if p == "p1" {
+				hits++
+			}
+		}
+		if hits < low || hits > high {
+			t.Fatalf("%s: p1 got %d/100 primaries, want %d..%d", stage, hits, low, high)
+		}
+	}
+
+	share("healthy", 49, 51)
+	observe(c, "p1", "m", "b", responseError(401))
+	share("held sibling", 49, 51)
+	observe(c, "p1", "m", "a", responseError(429))
+	share("one rate limit", 1, 48)
+	for range 7 {
+		observe(c, "p1", "m", "a", nil)
+	}
+	share("healthy with residual error", 45, 50)
+	for range 8 {
+		observe(c, "p1", "m", "a", responseError(429))
+	}
+	share("persistent rate limits", 1, 10)
+}
+
+func TestAdaptiveProviderWeightUsesLiveModelLoad(t *testing.T) {
+	c, now := providersWithLatencyGap("p2")
 	ctx := testContext()
-	for _, key := range testKeys {
-		observe(c, "p1", "m", key.ID, nil)
-		observe(c, "p2", "m", key.ID, nil)
+	before := c.direction(ctx, nil, "p1", "m", "")
+	other := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p1", Model: "other", KeyID: "a"})
+	defer other.End()
+	if got := c.direction(ctx, nil, "p1", "m", "").weight(); got != before.weight() {
+		t.Fatalf("load on another model changed weight: %f -> %f", before.weight(), got)
 	}
-	before := c.direction(ctx, nil, "p1", "m", "").score
-	var attempts []schemas.ProviderAttempt
-	for range 100 {
-		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
-		if a == nil {
-			t.Fatal("attempt lost")
+
+	// The same draw shifts to p2 only while the faster p1 is busy.
+	c.draw = func() float64 { return 0.49 }
+	pick := func(want schemas.ModelProvider) {
+		t.Helper()
+		req := routeRequest("")
+		if err := c.Route(testContext(), req); err != nil {
+			t.Fatal(err)
 		}
-		attempts = append(attempts, a)
-	}
-	defer func() {
-		for _, a := range attempts {
-			a.End()
+		if p, _, _ := req.GetRequestFields(); p != want {
+			t.Fatalf("selected %s, want %s", p, want)
 		}
-	}()
-	if after := c.direction(ctx, nil, "p1", "m", "").score; after != before {
-		t.Fatalf("key utilization became a second provider-level penalty: %f -> %f", before, after)
 	}
-	id := routeID{"p1", "m", "a"}
-	if c.keyWeightLocked(id, c.now(), 0) >= before {
-		t.Fatal("key selection lost the native utilization signal")
+	pick("p1")
+	a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "b"})
+	defer a.End()
+	pick("p2")
+	busy := c.direction(ctx, nil, "p1", "m", "")
+	if busy.score != before.score || busy.weight() >= before.weight() || c.keyWeightLocked(routeID{"p1", "m", "b"}, *now, 0) >= before.score {
+		t.Fatalf("load should change provider and key weights without changing health: %+v", busy)
 	}
+	a.End()
+	pick("p1")
 }
 
 func TestAdaptiveAllFailedDirectionsKeepNativeScope(t *testing.T) {
