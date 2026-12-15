@@ -69,14 +69,15 @@ class Fixture:
     def start(self):
         self.generation += 1
         self.log = (self.app_dir / f"server-{self.generation}.log").open("w", encoding="utf-8")
-        env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.app_dir), "TMPDIR": str(self.app_dir)}
         self.process = subprocess.Popen([str(self.binary), "--app-dir", str(self.app_dir), "--port", str(self.args.port), "--host", "127.0.0.1", "--log-level", "info"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 90
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError((self.app_dir / f"server-{self.generation}.log").read_text()[-10000:])
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{self.args.port}/health", timeout=1) as response:
+                with local.open(f"http://127.0.0.1:{self.args.port}/health", timeout=1) as response:
                     if response.status == 200:
                         return
             except (urllib.error.URLError, TimeoutError):

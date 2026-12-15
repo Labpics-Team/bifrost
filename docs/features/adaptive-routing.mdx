@@ -351,7 +351,10 @@ It uses an isolated native SQLite database and a controlled provider to check
 refusal, incident/request-log links, crash/restart, recovery and streaming
 fallbacks without mocked APIs. The normal E2E configuration excludes this spec.
 
-For release comparisons use the same local build command on both revisions.
+For release comparisons build both revisions the same way, e.g.
+`go build -o tmp/bifrost-http ./transports/bifrost-http` with the dashboard
+available for embedding. Compare against both the previous release and a
+fixed known-good release to catch gradual drift. Keep host load comparable.
 The following checks start their own gateways on loopback. The Python standard
 library is enough for the first four commands. The SDK runs install pinned test
 packages with uv or npm, and the CLI run uses a temporary home and a local
@@ -370,7 +373,8 @@ uv run --script "$lab/clients.py" --binary "$bin" --baseline tmp/previous --tria
 python3 "$lab/resume.py" --binary "$bin" --cli codex
 ```
 
-`formats.py` corrupts captured requests and replies to check that the tests
+`formats.py` replays actual outputs across providers and back to the original
+model. It corrupts captured requests and replies to check that the tests
 detect missing context, incorrect tool links and incomplete output.
 `resume.py --recover-from tmp/previous` starts with a release that rejects a
 continuation before dispatch, then upgrades the same database and client thread.

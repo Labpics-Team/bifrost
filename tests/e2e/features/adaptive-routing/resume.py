@@ -84,7 +84,10 @@ enabled = false
             result = subprocess.run([cli, "exec", *args], env=env, cwd=work, capture_output=True, timeout=60, text=True)
             events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
             if expect_block:
-                if len(calls) != 2 or not result.returncode or not any(e["type"] in ("error", "turn.failed") for e in events):
+                cause = "The credential that served this session is unavailable for its stored history"
+                if len(calls) != 2 or not result.returncode or not any(
+                    e["type"] in ("error", "turn.failed") and cause in str(e) for e in events
+                ):
                     raise AssertionError("This baseline did not refuse the continuation before dispatch")
                 return events
             if result.returncode:
@@ -98,8 +101,9 @@ enabled = false
             raise AssertionError("The initial action and receipt must use one serving key")
         removed = calls[0][0]
         admin(port, f"providers/openai/keys/{remaining.pop(removed)}", method="DELETE")
+        blocked = []
         if previous:
-            invoke("resume", *flags, thread, "Continue.", expect_block=True)
+            blocked = invoke("resume", *flags, thread, "Continue.", expect_block=True)
             fixture.binary = Path(binary).resolve(strict=True)
             fixture.restart()
         if pool() != remaining:
@@ -107,7 +111,7 @@ enabled = false
         resumed = invoke("resume", *flags, thread, "Continue from the test receipt. Do not repeat the action.")
         if len(calls) != 3 or calls[-1][0] == removed or "RESUME-OK" not in str(resumed):
             raise AssertionError("One request using the remaining key must complete the original thread")
-        executions = [e for e in first + resumed if e["type"] == "item.completed" and e["item"]["type"] == "command_execution"]
+        executions = [e for e in first + blocked + resumed if e["type"] == "item.completed" and e["item"]["type"] == "command_execution"]
         history = calls[-1][1]["input"]
         receipts = [v for v in history if v["type"] == "function_call_output" and v["call_id"] == "call_local"]
         signatures = [v["encrypted_content"] for v in history if v["type"] == "reasoning"]

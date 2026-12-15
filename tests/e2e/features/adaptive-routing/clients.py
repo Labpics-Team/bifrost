@@ -23,7 +23,16 @@ from unittest.mock import patch
 import anthropic
 import httpx2 as httpx
 import openai
-from formats import PROVIDERS, ROUTES, configure, handler, turn, values, verify_wire
+from formats import (
+    PROVIDERS,
+    ROUTES,
+    configure,
+    destination,
+    handler,
+    turn,
+    values,
+    verify_wire,
+)
 from google import genai
 from google.genai import types
 from traffic import admin, gateway, history, p95, paired_regressions, runtime
@@ -340,11 +349,18 @@ def websocket_turns(binary):
                                     before = len(attempts)
                                     params = {"model": name, "store": False, "input": "continue", "prompt_cache_key": "prefix-17"}
                                     for i in range(2):
-                                        conn.response.create(**params)
-                                        for _ in range(12):
-                                            event = conn.recv()
-                                            if event.type in ("response.completed", "error", "response.failed", "response.incomplete"):
-                                                break
+                                        # recv() has no deadline and the peer can keep sending pings.
+                                        deadline = threading.Timer(12, conn.close)
+                                        deadline.start()
+                                        try:
+                                            conn.response.create(**params)
+                                            for event in conn:
+                                                if event.type in ("response.completed", "error", "response.failed", "response.incomplete"):
+                                                    break
+                                            else:
+                                                raise AssertionError("WebSocket closed before a terminal event")
+                                        finally:
+                                            deadline.cancel()
                                         context = providers, named, adaptive, path, name, i
                                         require(event.type == "response.completed" and event.response.output_text == "continued safely", (context, event))
                                         require(len(attempts) == before + i + 1, context)
@@ -454,7 +470,7 @@ def javascript(binary):
     records = [json.loads(s) for s in run.stdout.splitlines()]
     require(len(records) == len(calls) == 5 * len(PROVIDERS) * 4, (len(records), len(calls)))
     for case, (path, body) in zip(records, calls, strict=True):
-        require(path.startswith("/" + case["target"] + "/"), case)
+        require(not destination(path, body, case["target"]), case)
         markers = ["policy-17", "decision-17"]
         if case["history"]:
             markers.extend(["arg-17", "receipt-17"])

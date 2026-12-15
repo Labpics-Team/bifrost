@@ -180,7 +180,7 @@ def compatibility(port, calls):
             if not useful(reply, "continued safely", stream) or len(calls) != 1:
                 return "compatibility delivery"
             _, body = calls[0]
-            if body.get("input") != payload["input"]:
+            if body.get("model") != model or body.get("input") != payload["input"]:
                 return "history mutated"
             fields = ("tools", "include", "reasoning", "prompt_cache_key")
             if model == "test-model" and drop:
@@ -190,19 +190,39 @@ def compatibility(port, calls):
                 return "projection leaked"
 
 
+def destination(path, body, provider, model=None):
+    if not path.startswith("/" + provider + "/"):
+        return "wrong destination"
+    model = model or ("sonar" if provider == "perplexity" else "test-model")
+    if provider == "gemini":
+        if not path.startswith(f"/gemini/models/{model}:") or body.get("model", model) != model:
+            return "wrong resource"
+    elif body.get("model") != model:
+        return "wrong model"
+
+
 def verify_wire(case, upstream):
     route, provider, stream, depth, cache, token = case
     if len(upstream) != 1:
         return f"{len(upstream)} calls"
     path, body = upstream[0]
-    if not path.startswith("/" + provider + "/"):
-        return "wrong destination"
+    if problem := destination(path, body, provider):
+        return problem
     if bool(body.get("stream") or ":streamGenerateContent" in path) != stream:
         return "stream changed"
     expected = ["start " + token]
     for i in range(depth):
         expected.extend([f"arg-{i} " + token, f"receipt-{i} " + token])
-    fields = list(values(body))
+    if provider == "gemini":
+        items, pair = body.get("contents", []), ["model", "user"]
+    elif path.endswith("/responses"):
+        items, pair = body.get("input", []), ["function_call", "function_call_output"]
+    else:
+        items, pair = body.get("messages", []), ["assistant", "user" if provider == "anthropic" else "tool"]
+    roles = [item.get("role") or item.get("type") for item in items if item.get("type") != "reasoning"]
+    if roles != ["user", *pair * depth]:
+        return "message roles"
+    fields = list(values(items))
     actual = [v for v in fields if token in v]
     if expected != actual:
         return "history"
@@ -240,6 +260,18 @@ def challenge(case, upstream, reply):
 
     detect("veto", [])
     detect("second attempt", upstream * 2)
+    if case[1] == "gemini":
+        detect("wrong resource", [(path.replace("/models/test-model:", "/models/other:"), body)])
+    else:
+        detect("wrong model", [(path, {**body, "model": "other"})])
+    changed = copy.deepcopy(body)
+    items = next(changed[k] for k in ("input", "contents", "messages") if k in changed)
+    items[0]["role"] = "assistant"
+    detect("wrong role", [(path, changed)])
+    moved = {**body, "metadata": {"conversation": items}}
+    for field in ("input", "messages", "contents"):
+        moved.pop(field, None)
+    detect("history outside model input", [(path, moved)])
     for name, old, new in (("earlier arguments", "arg-0 ", "bad-0 "), ("lost receipt", "receipt-0 ", ""),
                            ("tool result attached to another call", "call_0", "call_2"), ("tool name", "lookup", "discard")):
         changed = json.loads(json.dumps(body).replace(old, new, 1))
@@ -303,7 +335,7 @@ def prefix_replay(binary):
                 reply = json.loads(raw)
             if reply["output"] != items or reply.get("input_transformations") != changes:
                 raise AssertionError((case, "output projection", reply.get("output"), reply.get("input_transformations")))
-            result = {"type": "function_call_output", "call_id": "call_17", "output": '{"z":2,"a":1}'}
+            result = {"type": "function_call_output", "call_id": "call_17", "output": '{"z":2,"a":"receipt-17"}'}
             payload["input"].extend([*reply["output"], result])
             payload["stream"] = not stream
             second = request(port, route, payload, headers)
@@ -315,7 +347,40 @@ def prefix_replay(binary):
             for k in ("instructions", "prompt_cache_key", "reasoning", "tools"):
                 if not before.get(k) == after.get(k) == payload[k]:
                     raise AssertionError((case, k))
-        print("Prefix replays", count, flush=True)
+            # Keep the canonical conversation on the client. A different API
+            # may project reasoning away. A later turn on the original API
+            # still needs the signatures AND the work performed in between.
+            for target in PROVIDERS:
+                index = len(calls)
+                model = "sonar" if target == "perplexity" else "future-model"
+                hop = dict(payload, model=target + "/" + model, stream=False)
+                middle = request(port, route, hop, headers)
+                opaque = item["type"] in ("compaction", "future_state")
+                if middle[0] == 400 and opaque and target in ("anthropic", "gemini", "perplexity"):
+                    if len(calls) != index or "export" not in middle[1]:
+                        raise AssertionError((case, target, "unusable checkpoint"))
+                    answer = []
+                else:
+                    if not useful(middle, "continued safely", False) or len(calls) != index + 1:
+                        raise AssertionError((case, target, "handoff", middle[0]))
+                    path, sent = calls[index]
+                    if problem := destination(path, sent, target, model):
+                        raise AssertionError((case, target, problem))
+                    markers = list(values(sent))
+                    if any(markers.count(v) != 1 for v in ("saved-" + session, "HARBOR ∆", "receipt-17")):
+                        raise AssertionError((case, target, "handoff lost work"))
+                    if opaque and item["encrypted_content"] not in markers:
+                        raise AssertionError((case, target, "checkpoint lost"))
+                    answer = json.loads(middle[1])["output"]
+                    index += 1
+                last = dict(payload, input=[*payload["input"], *answer, {"role": "user", "content": "finish"}])
+                end = request(port, route, last, headers)
+                if not useful(end, "continued safely", not stream) or len(calls) != index + 1:
+                    raise AssertionError((case, target, "return", end[0]))
+                path, sent = calls[index]
+                if destination(path, sent, provider) or sent["input"] != last["input"] or sent.get("prompt_cache_key") != session:
+                    raise AssertionError((case, target, "changed history on return"))
+        print("Prefix replays", count, "handoffs and returns", count * len(PROVIDERS), flush=True)
 
 
 def placed(call, eligible, model, field, value, counting):

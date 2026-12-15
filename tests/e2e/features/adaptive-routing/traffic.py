@@ -272,6 +272,7 @@ def streams(binary, idle):
     # a real delta before any fault. Such a turn cannot be safely replayed.
     durations = {"late_headers": 1.3, "provider_error": 1.8, "truncated": 2, "stalled": 1.6, "progress": 3.3}
     attempts = collections.Counter()
+    delta_sent = {}
 
     def configure(config):
         config["providers"].pop("backup")
@@ -305,6 +306,8 @@ def streams(binary, idle):
                     self.wfile.flush()
 
                 for event in runtime["response_events"](response):
+                    if event["type"] == "response.output_text.delta":
+                        delta_sent[mode] = time.monotonic()
                     send(event)
                     if event["type"] != "response.output_text.delta":
                         continue
@@ -340,7 +343,8 @@ def streams(binary, idle):
                     first = time.monotonic() - started
         finally:
             conn.close()
-        elapsed = time.monotonic() - started
+        end = time.monotonic()
+        elapsed = end - started
         raw = b"".join(pieces).decode()
         delivered = useful((response.status, raw), mode, True)
         ok = first is not None and attempts[mode] == 1
@@ -350,7 +354,8 @@ def streams(binary, idle):
             ok &= not delivered and "response.completed" not in raw and ("error" in raw or "response.failed" in raw)
             ok &= ("upstream_stream_incomplete" in raw) == (mode == "provider_error")
         if mode == "stalled":
-            ok &= elapsed - (first or 0) < durations[mode] * idle
+            quiet = end - delta_sent.get(mode, end)
+            ok &= idle <= quiet < durations[mode] * idle and "stream idle timeout" in raw
         elif mode != "late_headers":
             ok &= first is not None and first < idle and elapsed >= durations[mode] * idle
         print(json.dumps({"stream": mode, "calls": attempts[mode], "seconds": round(elapsed, 2),
@@ -368,6 +373,10 @@ def paired_regressions(deltas):
     if "attempts_per_useful" in deltas:
         lower_is_worse["attempts_per_useful"] = False
     lower_is_worse.update({key: True for key in deltas if key.startswith("phase/")})
+    # A previous build can deliver every answer while dropping a parameter
+    # on every request. On a healthy pool compare raw speed separately too.
+    if "delivery_rpm" in deltas and not any(k.startswith("phase/") for k in deltas):
+        lower_is_worse.update(delivery_rpm=True, p95_ms=False)
     minimum = math.ceil(math.log2(len(lower_is_worse) / .05))
     regressions, insufficient = {}, {}
     for name, lower in lower_is_worse.items():
