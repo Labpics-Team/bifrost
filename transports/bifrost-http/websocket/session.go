@@ -39,7 +39,7 @@ type Session struct {
 
 	responsesRoute   schemas.Route
 	responsesRefused *string
-	localResponseID  string // store:false, valid only on the current upstream connection
+	localResponseID  string // last response without a shared placement on this connection
 	localResponse    schemas.WebSocketKeyPreference
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.

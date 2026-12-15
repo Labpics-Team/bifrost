@@ -35,7 +35,7 @@ from formats import (
 )
 from google import genai
 from google.genai import types
-from traffic import admin, gateway, history, p95, paired_regressions, runtime
+from traffic import admin, application, gateway, history, p95, paired_regressions, runtime
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import serve
@@ -295,7 +295,7 @@ def local_websocket(reply):
                 data = json.loads(ws.recv(timeout=30))
             except ConnectionClosed:
                 return
-            for event in reply(ws.id, data):
+            for event in reply(ws, data):
                 ws.send(json.dumps(event))
 
     def models(connection, req):
@@ -319,7 +319,8 @@ def websocket_turns(binary):
     attempts = []
     count = 0
 
-    def reply(socket_id, data):
+    def reply(ws, data):
+        socket_id = ws.id
         attempts.append((socket_id, data))
         return runtime["response_events"](answer(data["model"], len(attempts), "continued safely"))
 
@@ -373,6 +374,90 @@ def websocket_turns(binary):
     print("SDK WebSocket pairs", count, flush=True)
 
 
+def websocket_routes(binary):
+    # A connection is not a permanent key grant. Change the pool between
+    # turns and check the handshake, transport and original history together.
+    calls = []
+
+    def config(data):
+        configure(data)
+        providers = data["providers"]
+        relay = providers["relay"]
+        relay["network_config"]["base_url"] = upstream
+        relay["custom_provider_config"]["request_path_overrides"] = {"websocket_responses": "/native/responses"}
+        relay["keys"] = [dict(relay["keys"][0], id=k, name=k, value="sk-" + k) for k in ("first", "second", "third")]
+        providers["openai"]["keys"] = []
+        data["providers"] = {"relay": relay, "openai": providers["openai"], "bridge": {
+            "network_config": providers["local"]["network_config"], "keys": [],
+            "custom_provider_config": {"base_provider_type": "openai", "is_key_less": True,
+                                       "allowed_requests": {"websocket_responses": False, "responses_stream": True, "responses": True}},
+        }}
+
+    def reply(ws, data):
+        key = ws.request.headers.get("Authorization", "").removeprefix("Bearer sk-")
+        calls.append((ws.id, ws.request.path, key, data))
+        result = answer(data["model"], len(calls), "continued safely")
+        if confirm:
+            result["store"] = data["store"]
+        return runtime["response_events"](result)
+
+    count = 0
+    with local_websocket(reply) as upstream:
+        modes = ({"x-bf-session-id": "roll"}, {}, {"x-bf-session-id": "roll", "x-bf-session-affinity": "off"})
+        for adaptive, stored, fallback, confirm, headers in itertools.product(*[(False, True)] * 4, modes):
+            with application(binary, config, lambda base: base) as fixture:
+                port = fixture.args.port
+                cfg = admin(port, "adaptive-routing/config")
+                cfg.update(direction_selection_enabled=adaptive, route_selection_enabled=adaptive)
+                admin(port, "adaptive-routing/config", cfg, "PUT")
+                for i, provider in enumerate(("relay", "bridge")):
+                    target = {"provider": provider, "model": "chosen-model"}
+                    first = {"provider": "openai", "model": "future-model"} if fallback else target
+                    admin(port, "routing/rules", {
+                        "name": "Route " + provider, "cel_expression": f'model == "via-{provider}"',
+                        "targets": [dict(first, weight=1)], "fallbacks": [target] if fallback else [],
+                        "scope": "global", "priority": i + 1, "enabled": True,
+                    }, "POST")
+
+                url = f"ws://127.0.0.1:{port}/openai/v1/responses"
+                with connect(url, proxy=None, additional_headers=headers, open_timeout=10, close_timeout=2) as conn:
+                    live = {k["name"]: k["id"] for k in admin(port, "providers/relay/keys")["keys"]}
+                    previous = None
+                    for i, provider in enumerate(("relay", "relay", "relay", "relay", "bridge")):
+                        context = adaptive, stored, fallback, confirm, headers, i
+                        if i in (2, 3):
+                            admin(port, "providers/relay/keys/" + live.pop(calls[-1][2]), method="DELETE")
+                        body = history("roll", f"step-{i}", False, "")
+                        body.pop("stream")
+                        body.update(type="response.create", model="via-" + provider, store=stored)
+                        if previous and provider == "relay":
+                            body["previous_response_id"] = previous
+                        before = len(calls)
+                        conn.send(json.dumps(body))
+                        for _ in range(50):
+                            event = json.loads(conn.recv(timeout=10))
+                            if event["type"] in ("response.completed", "error", "response.failed", "response.incomplete"):
+                                break
+                        require(event["type"] == "response.completed", (context, event))
+                        result = event["response"]
+                        require(result["output"][0]["content"][0]["text"] == "continued safely", (context, result))
+                        previous = result["id"]
+                        if provider == "relay":
+                            require(len(calls) == before + 1 and not fixture.requests, (context, len(calls), len(fixture.requests)))
+                            socket_id, path, key, wire = calls[-1]
+                            require(path == "/native/responses" and key in live, (context, path, key, live))
+                            if i > 0:
+                                require((socket_id == calls[-2][0]) == (i == 1), context)
+                        else:
+                            require(len(calls) == before and len(fixture.requests) == 1, (context, len(calls), len(fixture.requests)))
+                            wire = fixture.requests[-1]["body"]
+                        fields = ("input", "prompt_cache_key", "tools", "reasoning", "store", "previous_response_id")
+                        require(wire["model"] == "chosen-model" and all(body.get(k) == wire.get(k) for k in fields),
+                                (context, wire["model"], [k for k in fields if body.get(k) != wire.get(k)]))
+                        count += 1
+    print("WebSocket route and key changes", count, flush=True)
+
+
 def saturation(binary, workers, size, turns):
     # The same bytes split into hundreds of messages exercise a very different
     # path from one padded instruction. Each worker keeps its own socket.
@@ -385,7 +470,8 @@ def saturation(binary, workers, size, turns):
         data["providers"] = {"relay": provider}
         provider["network_config"]["base_url"] = upstream
 
-    def reply(socket_id, data):
+    def reply(ws, data):
+        socket_id = ws.id
         key = data["prompt_cache_key"]
         terminal = data["input"][-1]["content"]
         expected = bodies[key]
@@ -511,3 +597,4 @@ if __name__ == "__main__":
         handovers(opt.binary)
         faults(opt.binary)
         websocket_turns(opt.binary)
+        websocket_routes(opt.binary)

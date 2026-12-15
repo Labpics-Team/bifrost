@@ -264,9 +264,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	defer cancel()
 	// Resolve a connection-local continuation before a rule can move
 	// the primary and close the only socket that knows this response.
-	if bifrostReq.Provider == "" && bifrostReq.Params != nil && bifrostReq.Params.PreviousResponseID != nil &&
-		bifrostCtx.Value(schemas.BifrostContextKeySessionAffinity) != false {
-		if pref := session.ResponsesPreference("", bifrostReq.Model, bifrostReq.Params.PreviousResponseID); pref.SocketOnly != nil {
+	if bifrostReq.Params != nil && bifrostReq.Params.PreviousResponseID != nil {
+		if pref := session.ResponsesPreference(bifrostReq.Provider, bifrostReq.Model, bifrostReq.Params.PreviousResponseID); pref.SocketOnly != nil {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
 		}
 	}
@@ -617,7 +616,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 				var local string
 				if reply := streamResp.Response; reply != nil && reply.ID != nil {
 					session.SetLastResponseID(*reply.ID)
-					if reply.Store != nil && !*reply.Store || !*store {
+					// An explicit reference belongs to this connection even
+					// without a session ID or confirmation of durable storage.
+					if reply.Store == nil || !*reply.Store || !*store || !schemas.IsSessionAffinityActive(ctx) {
 						local = *reply.ID
 					}
 				}

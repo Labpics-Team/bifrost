@@ -940,8 +940,12 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 			]}`
 			turns := []string{first}
 			if !bridge {
-				// Only the continuation needs the old primary. No session header is needed.
-				turns = append(turns, `{"type":"response.create","model":"alias","store":false,"input":"continue","previous_response_id":"resp_ws_0"}`, `{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`, first)
+				// Neither store:false nor a request to store without a shared
+				// placement should lose the live connection to the last response.
+				turns = append(turns,
+					`{"type":"response.create","model":"alias","store":true,"input":"continue","previous_response_id":"resp_ws_0"}`,
+					`{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`,
+					first)
 			}
 			for _, turn := range turns {
 				h.handleResponseCreate(session, headers, []byte(turn))

@@ -83,6 +83,9 @@
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestResponsesWSRespectsSessionHeaders",
       "TestResponsesWSFollowsCurrentPool",
+      "TestResponsesWSKeepsLiveReferenceAfterRefusal",
+      "TestResponsesWSPrewarmReleasesAdmission",
+      "TestResponsesWSTypedParametersHaveOneSource",
       "TestResponsesWSRoutesBeforeChoosingTransport",
       "TestResponsesWSLocalAnswer",
       "TestResponsesWSHonorsPostHooks",
