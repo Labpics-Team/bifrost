@@ -716,12 +716,25 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello","previous_response_id":"resp_1","fallbacks":["openai/alternate"]}`))
 		require.Contains(t, awaitTerminalWSMessage(t, relayed), want)
 	}
+	// An unrelated model's HTTP binding wins over a socket hint. Without a
+	// binding the same connection remains useful, even if the selector picks A.
+	allowed.ids = []string{"key-a", "key-b"}
+	for _, model := range []string{"new", "shared"} {
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/`+model+`","input":"hello"}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+	}
+	// A refused admission completes the hooks, without submitting a turn.
+	allowed.ids = []string{"other"}
+	h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), "invalid_request_error")
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a", "Bearer sk-b"}, fake.wsAuth)
-	require.Equal(t, []string{"key-a", "key-b", "key-a", "key-b"}, *allowed.billed)
-	for _, body := range fake.wsBodies {
-		require.Contains(t, body, `"previous_response_id":"resp_1"`)
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
+	require.Equal(t, []string{"key-a", "key-b", "key-a", "key-b", "key-b", "key-a", ""}, *allowed.billed)
+	for i, body := range fake.wsBodies {
+		if i < 4 {
+			require.Contains(t, body, `"previous_response_id":"resp_1"`)
+		}
 	}
 	require.Contains(t, fake.wsBodies[1], `"model":"deployed-b"`)
 	require.NotContains(t, fake.wsBodies[1], "fallbacks")

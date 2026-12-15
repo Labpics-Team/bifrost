@@ -12215,15 +12215,26 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	// returned above.
 	supportedKeys = narrowVertexInteractionsKeys(ctx, baseProviderType, requestType, model, supportedKeys)
 
-	// Only the next turn of the same socket may carry a refusal. Caller
-	// pins have already won. Rotate among the remaining eligible keys once.
+	// Reuse the live connection after admission. On a model change an
+	// existing binding for the target outranks the previous model's key.
+	var socketKey *schemas.Key
 	if requestType == schemas.WebSocketResponsesRequest && len(supportedKeys) > 1 {
-		if refused, _ := ctx.Value(schemas.BifrostContextKeyWebSocketRefusedKey).(string); refused != "" {
-			key, err := bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{refused: true}, nil)
+		pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
+		if pref.Refused {
+			key, err := bifrost.pickFromRotatingPool(ctx, supportedKeys, providerKey, model, map[string]bool{pref.KeyID: true}, nil)
 			if err != nil {
 				return nil, false, err
 			}
 			return []schemas.Key{key}, false, nil
+		}
+		for i := range supportedKeys {
+			if pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
+				socketKey = &supportedKeys[i]
+				if !pref.OtherModel {
+					return []schemas.Key{*socketKey}, false, nil
+				}
+				break
+			}
 		}
 	}
 
@@ -12263,6 +12274,10 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			}
 			bifrost.logger.Warn("session affinity named key %s for provider %s, which is not in the eligible pool; selecting a key normally", key.ID, providerKey)
 		}
+	}
+
+	if socketKey != nil {
+		return []schemas.Key{*socketKey}, false, nil
 	}
 
 	// Normal case: return the full filtered pool with rotation enabled.

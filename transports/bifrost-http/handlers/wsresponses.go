@@ -262,34 +262,6 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	h.executeHTTPBridge(session, bifrostCtx, cancel, bifrostReq)
 }
 
-// A socket inherits HTTP placement on its first turn. After an upstream
-// refusal, let the next turn choose again instead of reviving that placement.
-// Keep a socket preference local to selection, including on HTTP fallback.
-func (h *WSResponsesHandler) selectSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) (schemas.Key, error) {
-	pick := func() (schemas.Key, error) {
-		return h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
-	}
-	enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool)
-	id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
-	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
-	if (configured && !enabled) || strings.TrimSpace(id) != "" || strings.TrimSpace(name) != "" {
-		return pick()
-	}
-	if keyID := session.ResponsesKey(req.Provider); keyID != "" {
-		ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
-		key, err := pick()
-		ctx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
-		if err == nil {
-			return key, nil
-		}
-	}
-	if refused := session.TakeRefusedResponsesKey(req.Provider, req.Model); refused != "" {
-		ctx.SetValue(schemas.BifrostContextKeyWebSocketRefusedKey, refused)
-		defer ctx.ClearValue(schemas.BifrostContextKeyWebSocketRefusedKey)
-	}
-	return pick()
-}
-
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.
 func isServedResponsesTurn(t schemas.ResponsesStreamResponseType) bool {
 	return t == schemas.ResponsesStreamResponseTypeCompleted || t == schemas.ResponsesStreamResponseTypeIncomplete
@@ -364,9 +336,24 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	if req.Provider != requestedProvider {
 		return false
 	}
-	key, err := h.selectSessionKey(ctx, session, req)
+	reject := func(message string) {
+		failure := newBifrostError(400, "invalid_request_error", message)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, _ = hooks.PostHookRunner(ctx, nil, failure)
+		writeWSBifrostError(session, failure)
+	}
+	if enabled, configured := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); !configured || enabled {
+		pref := session.ResponsesPreference(req.Provider, req.Model)
+		// A socket-local response ID continues on its connection, even
+		// when the caller changes models.
+		if req.UsesStoredContext() {
+			pref.OtherModel = false
+		}
+		ctx.SetValue(schemas.BifrostContextKeyWebSocketPreference, pref)
+	}
+	key, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
 	if err != nil {
-		writeWSError(session, 400, "invalid_request_error", err.Error())
+		reject(err.Error())
 		return true
 	}
 
@@ -381,7 +368,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 	rawEvent, err = rewriteUpstreamEvent(rawEvent, model, store)
 	if err != nil {
-		writeWSError(session, 400, "invalid_request_error", "Failed to prepare response.create event")
+		reject("Failed to prepare response.create event")
 		return true
 	}
 
@@ -588,10 +575,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		if isTerminal {
 			session.MarkResponsesTurnCompleted()
 			h.trackResponseID(session, data)
-			if isServedResponsesTurn(streamResp.Type) {
-				session.SetResponsesKey(req.Provider, key.ID)
-			} else if wsTurnRefused(streamResp, data) {
-				session.RefuseResponsesKey(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID})
+			served := isServedResponsesTurn(streamResp.Type)
+			if served || wsTurnRefused(streamResp, data) {
+				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: key.ID}, !served)
 			}
 			return true
 		}
@@ -1006,7 +992,7 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 			}
 			if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" &&
 				isServedResponsesTurn(chunk.BifrostResponsesStreamResponse.Type) {
-				session.SetResponsesKey(req.Provider, keyID)
+				session.SetResponsesTurn(schemas.Route{Provider: req.Provider, Model: req.Model, KeyID: keyID}, false)
 			}
 		}
 	}

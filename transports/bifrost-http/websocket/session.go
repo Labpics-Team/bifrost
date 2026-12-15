@@ -37,9 +37,8 @@ type Session struct {
 	// providerSessionID tracks the upstream provider's session identifier when exposed.
 	providerSessionID string
 
-	responsesRefusal     schemas.Route         // last upstream refusal, scoped to this socket and model
-	responsesKeyProvider schemas.ModelProvider // provider of responsesKeyID
-	responsesKeyID       string                // key that served this session's last Responses turn
+	responsesRoute   schemas.Route
+	responsesRefused bool
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
@@ -271,30 +270,29 @@ func (s *Session) MarkResponsesTurnCompleted() {
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.responsesKeyProvider = provider
-	s.responsesKeyID = keyID
-	s.responsesRefusal = schemas.Route{}
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, false)
 }
 
-// RefuseResponsesKey releases only the preference on this connection.
-func (s *Session) RefuseResponsesKey(route schemas.Route) {
+// SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
+func (s *Session) SetResponsesTurn(route schemas.Route, refused bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.responsesKeyID = ""
-	s.responsesRefusal = route
+	s.responsesRoute, s.responsesRefused = route, refused
 }
 
-// TakeRefusedResponsesKey gives the next matching turn one fresh pick.
-func (s *Session) TakeRefusedResponsesKey(provider schemas.ModelProvider, model string) string {
+// ResponsesPreference consumes a refusal on the next matching turn only.
+func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model string) schemas.WebSocketKeyPreference {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r := s.responsesRefusal; r.Provider == provider && r.Model == model {
-		s.responsesRefusal = schemas.Route{}
-		return r.KeyID
+	r := s.responsesRoute
+	if r.Provider != provider || s.responsesRefused && r.Model != model {
+		return schemas.WebSocketKeyPreference{}
 	}
-	return ""
+	if s.responsesRefused {
+		s.responsesRoute = schemas.Route{}
+		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, Refused: true}
+	}
+	return schemas.WebSocketKeyPreference{KeyID: r.KeyID, OtherModel: r.Model != "" && r.Model != model}
 }
 
 // ResponsesKey returns the key that served this session's last Responses WS turn on provider,
@@ -302,10 +300,10 @@ func (s *Session) TakeRefusedResponsesKey(provider schemas.ModelProvider, model 
 func (s *Session) ResponsesKey(provider schemas.ModelProvider) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.responsesKeyProvider != provider {
+	if s.responsesRefused || s.responsesRoute.Provider != provider {
 		return ""
 	}
-	return s.responsesKeyID
+	return s.responsesRoute.KeyID
 }
 
 // SetProviderSessionID stores the upstream provider session identifier when available.
