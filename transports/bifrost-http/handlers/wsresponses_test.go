@@ -815,7 +815,8 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 // passthrough flag.
 func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","fallbacks":["openai/other"],"access_programs":{"cyber":"daybreak_blue"},"prompt_cache_key":"prefix","include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`)
-	req, _, err := decodeResponsesEvent(message)
+	h := &WSResponsesHandler{config: &lib.Config{}}
+	req, _, err := h.decodeResponsesEvent(message)
 	require.NoError(t, err)
 	require.Equal(t, []schemas.Fallback{{Provider: schemas.OpenAI, Model: "other"}}, req.Fallbacks)
 	params, err := sonic.Marshal(req.Params)

@@ -581,7 +581,7 @@ func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested
 	// the promoted provider has no such key, so that attempt would fail at key selection and the
 	// fallback would run without the pin. A pin on another provider's key is left to the session,
 	// which may well be moving the request to that provider.
-	if bifrost.callerKeyID(ctx, provider) != "" {
+	if bifrost.callerPinsKeyOf(ctx, provider) {
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Request pins the caller's key on %s, so the session keeps the routing decision for %s", provider, requested.Model))
 		return
 	}
@@ -643,11 +643,15 @@ func routingKeyPinFromContext(ctx *schemas.BifrostContext) string {
 	return strings.TrimSpace(pin)
 }
 
-// callerKeyID resolves a caller's ID or name on this provider.
-// A routing rule's pin takes the primary attempt over entirely: RunPreRequestHooks
+// callerPinsKeyOf reports whether the caller pinned the request, by key id or name, to one of
+// provider's keys. A routing rule's pin takes the primary attempt over entirely: RunPreRequestHooks
 // commits it into the same api-key-id and key selection reads that id before any name, so with a
 // rule pin present the caller's pins say nothing about the primary, and the session moves the rule's
 // pin with its route as usual.
+func (bifrost *Bifrost) callerPinsKeyOf(ctx *schemas.BifrostContext, provider schemas.ModelProvider) bool {
+	return bifrost.callerKeyID(ctx, provider) != ""
+}
+
 func (bifrost *Bifrost) callerKeyID(ctx *schemas.BifrostContext, provider schemas.ModelProvider) string {
 	if routingKeyPinFromContext(ctx) != "" {
 		return ""
