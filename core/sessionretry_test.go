@@ -33,7 +33,9 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 					writeJSON(w, 429, `{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`)
 					return
 				}
-				if hitsB.Add(1) == 2 && gjson.GetBytes(body, "previous_response_id").String() != "resp_b" {
+				if count := hitsB.Add(1); count == 3 && gjson.GetBytes(body, "model").String() != "next" {
+					t.Error("the previous model replaced the requested model")
+				} else if count >= 2 && gjson.GetBytes(body, "previous_response_id").String() != "resp_b" {
 					t.Error("continuation lost its stored response ID")
 				}
 				if gjson.GetBytes(body, "stream").Bool() {
@@ -103,7 +105,18 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 				t.Fatalf("stored branch sent to wrong key: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 			}
 			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "m", "a")
-			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), "m", &schemas.BifrostRequest{ResponsesRequest: next}); owner.reference.Provider != "" {
+			// The new model already prefers A. The named response still
+			// belongs to B and must not silently revert the new model.
+			other := SessionStateKey(ctx, SessionStateKindKey, string(schemas.OpenAI), "next")
+			if err := kv.SetWithTTL(other, "a", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			next.Model = "next"
+			if _, err := client.ResponsesRequest(sessionCtx(name), next); err != nil || hitsA.Load() != 1 || hitsB.Load() != 3 {
+				t.Fatalf("model switch lost placement: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
+			}
+			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "next", "a")
+			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), &schemas.BifrostRequest{ResponsesRequest: next}); owner.reference.Provider != "" {
 				t.Fatal("response placement leaked across sessions")
 			}
 		})
@@ -524,5 +537,116 @@ func TestSessionStoredKeyFallback(t *testing.T) {
 	_, err = client.ResponsesRequest(otherCtx, req)
 	if err == nil || hitsA.Load() != 1 || hitsB.Load() != 1 || err.StatusCode == nil || *err.StatusCode != 404 {
 		t.Fatalf("exhausted history: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
+	}
+}
+
+// The first continuation on a model may reuse an eligible key without
+// moving another model's binding or steering independent work.
+func TestSessionModelChange(t *testing.T) {
+	pool := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	a := testAffinity(newMockKVStore())
+	pick := func(model string, scope replayScope, keys []schemas.Key, want string) *schemas.BifrostContext {
+		t.Helper()
+		ctx := sessionCtx("switch")
+		t.Cleanup(ctx.Cancel)
+		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: scope})
+		key, ok := a.ResolveKey(ctx, schemas.OpenAI, model, keys)
+		if ok != (want != "") || ok && key.ID != want {
+			t.Fatalf("model %s, scope %d: followed %q (%t), want %q", model, scope, key.ID, ok, want)
+		}
+		return ctx
+	}
+	serve := func(ctx *schemas.BifrostContext, model, id string) {
+		route := routeOf(schemas.OpenAI, model)
+		a.Observe(ctx, route, servedBy(route, id, false))
+	}
+	refuse := func(ctx *schemas.BifrostContext) {
+		a.Observe(ctx, routeOf(schemas.OpenAI, "B"), schemas.RouteOutcome{Err: &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Message: "Rejected"}}})
+	}
+	serve(pick("A", portableInput, pool, ""), "A", "a")
+	pick("B", portableInput, pool, "")
+	pick("B", signedInput, []schemas.Key{{ID: "b"}, {ID: "c"}}, "")
+	refuse(pick("B", placedInput, pool, "a"))
+	pick("B", signedInput, pool, "")
+	serve(pick("A", signedInput, pool, "a"), "A", "a")
+	late := pick("B", placedInput, pool, "a")
+	serve(pick("B", signedInput, pool, "a"), "B", "b")
+	refuse(late)
+	pick("C", placedInput, pool, "b")
+	pick("A", signedInput, pool, "a")
+	pick("B", signedInput, pool, "b")
+	// B's old key left the pool. The eligible key from A is still preferred.
+	serve(pick("A", signedInput, pool, "a"), "A", "a")
+	pick("B", signedInput, []schemas.Key{{ID: "c"}, {ID: "a"}}, "a")
+}
+
+func TestSessionStoredModelChoice(t *testing.T) {
+	kv := newMockKVStore()
+	client := &Bifrost{kvStore: kv, sessionAffinity: testAffinity(kv)}
+	owner := schemas.Route{Provider: schemas.OpenRouter, Model: "org/A", KeyID: "a"}
+	client.rememberStoredResponse(sessionCtx("branch"), "A", owner, &schemas.BifrostResponsesResponse{Store: schemas.Ptr(true), ID: schemas.Ptr("resp1")})
+	for _, tc := range []struct {
+		requested         string
+		offered           string
+		inferred, allowed bool
+	}{
+		{"B", "org/B", true, true}, {"B", "org/A", false, false}, {"A", "org/B", true, false},
+	} {
+		ctx := sessionCtx("branch")
+		t.Cleanup(ctx.Cancel)
+		req := newEncryptedReasoningRequest("saved")
+		req.ResponsesRequest.Provider, req.ResponsesRequest.Model = schemas.OpenAI, "B"
+		req.ResponsesRequest.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp1")}
+		req.PrimaryInferred = true
+		req.ResponsesRequest.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenRouter, Model: tc.offered, Inferred: tc.inferred}}
+		err := client.resolveSessionRoute(ctx, schemas.Route{Model: tc.requested}, req)
+		if (err == nil) != tc.allowed || tc.allowed && (req.ResponsesRequest.Provider != schemas.OpenRouter || req.ResponsesRequest.Model != "org/B") {
+			t.Fatalf("target %+v resolved to %s/%s: %v", tc, req.ResponsesRequest.Provider, req.ResponsesRequest.Model, err)
+		}
+	}
+}
+
+func TestSessionCompactionRequiresHistory(t *testing.T) {
+	var calls atomic.Int32
+	cases := []struct {
+		code     int
+		reply    string
+		accepted bool
+	}{
+		{200, " { } ", false}, {200, "null", false}, {200, `{"output":[]}`, false},
+		{200, `{"id":"started","output":[{}]}`, false},
+		{200, `{"output":[{"type":"compaction"}]}`, false},
+		{200, `{"error":{"code":"server_error"},"output":[{"role":"user","content":"old"}]}`, false},
+		{200, `{"error":{"code":"invalid_request_error","message":"Rejected"}}`, false},
+		{400, `{"error":{"type":"invalid_request_error","message":"The request was rejected by the model service"}}`, false},
+		{200, `{"output":[{"type":"future_checkpoint","encrypted_content":"new"}]}`, true},
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "original-cipher") {
+			t.Errorf("original history lost: %s", body)
+		}
+		i := int(calls.Add(1)) - 1
+		if i >= len(cases) {
+			t.Error("unexpected replay")
+			w.WriteHeader(400)
+			return
+		}
+		writeJSON(w, cases[i].code, cases[i].reply)
+	}))
+	t.Cleanup(up.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	c := scenarioClient(t, account, nil, newMockKVStore())
+	for i, tc := range cases {
+		ctx := sessionCtx("compact")
+		t.Cleanup(ctx.Cancel)
+		input := newEncryptedReasoningRequest("original-cipher").ResponsesRequest.Input
+		resp, err := c.CompactionRequest(ctx, &schemas.BifrostCompactionRequest{Provider: schemas.OpenAI, Model: "m", Input: input})
+		if int(calls.Load()) != i+1 || (err == nil) != tc.accepted || tc.accepted && (resp == nil || len(resp.Output) != 1) {
+			t.Fatalf("reply %s: %d attempts, response %+v, error %v", tc.reply, calls.Load(), resp, err)
+		}
 	}
 }

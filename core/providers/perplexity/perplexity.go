@@ -176,6 +176,10 @@ func (provider *PerplexityProvider) ChatCompletion(ctx *schemas.BifrostContext, 
 		return nil, providerUtils.EnrichError(ctx, err, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
+	if empty := providerUtils.CheckGenerationBody(responseBody); empty != nil {
+		return nil, providerUtils.EnrichError(ctx, empty, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
 	var response PerplexityChatResponse
 	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &response, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 	if bifrostErr != nil {

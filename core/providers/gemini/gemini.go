@@ -177,6 +177,10 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 		return nil, nil, latency, providerResponseHeaders, nil
 	}
 
+	if empty := providerUtils.CheckGenerationBody(body); empty != nil {
+		return nil, nil, latency, providerResponseHeaders, empty
+	}
+
 	// Parse Gemini's response
 	var geminiResponse GenerateContentResponse
 	pt, ph := providerUtils.StartResponseParseSpan(ctx)
@@ -924,6 +928,10 @@ func (provider *GeminiProvider) responsesWithLargeResponseDetection(
 	}
 	wait()
 	fasthttp.ReleaseResponse(resp)
+
+	if empty := providerUtils.CheckGenerationBody(responseBody); empty != nil {
+		return nil, empty
+	}
 
 	// Normal parse-and-convert path
 	var geminiResponse GenerateContentResponse

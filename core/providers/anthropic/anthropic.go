@@ -361,7 +361,7 @@ func completeRequest(
 		respOwned = false
 		return nil, latency, providerResponseHeaders, nil
 	}
-	return body, latency, providerResponseHeaders, nil
+	return body, latency, providerResponseHeaders, providerUtils.CheckGenerationBody(body)
 }
 
 // listModelsByKey performs a list models request for a single key.

@@ -43,10 +43,14 @@ type sessionResolution struct {
 	keyRoute           schemas.Route // the route ResolveKey answered for
 	keyID              string        // the key binding the request followed on keyRoute
 	keyVersion         uint64
+	lastModelKey       string
+	lastModelVersion   uint64
+	borrowed           bool          // a first continuation on a different model followed the prior model's key
 	reselectKey        bool          // the primary refused and an untried alternative remains
 	fallbackKeyRoute   schemas.Route // the last fallback's binding was observed, not followed
 	fallbackKeyVersion uint64
-	reference          schemas.Route // exact owner of an earlier response or tool turn
+	reference          storedPlacement // exact owner of an earlier response or tool turn
+	referenceTarget    schemas.Route   // offered model on the provider that holds the state
 	referenceKey       string
 	referenceVersion   uint64
 	scope              replayScope // fixed before selecting the route or arming a fallback timer
@@ -94,7 +98,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	key := SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
 	bound, version := a.binding(key)
 	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.reference.Provider != "" {
-		bound = RouteStateValue(r.reference)
+		bound = RouteStateValue(r.referenceTarget)
 	}
 	if bound == "" {
 		return chain
@@ -162,9 +166,6 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 	}
 	key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)
 	boundID, version := a.binding(key)
-	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.reference.Provider != "" {
-		boundID = r.reference.KeyID
-	}
 	if fallbackIndex, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); fallbackIndex > 0 {
 		// Fallbacks choose freely, but may replace only the binding that preceded
 		// their attempt. A concurrent success may already have moved it elsewhere.
@@ -173,6 +174,23 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 			r.fallbackKeyVersion = version
 		})
 		return schemas.Key{}, false
+	}
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	if resolved.reference.Provider != "" {
+		boundID = resolved.reference.KeyID
+	} else if model != "" {
+		// Keep only a pointer. Removing the old model's binding must also
+		// remove its influence on future switches.
+		resolved.lastModelKey = SessionStateKey(ctx, "last-model", string(provider))
+		previous, v := a.binding(resolved.lastModelKey)
+		resolved.lastModelVersion = v
+		if resolved.scope != portableInput && len(eligible) > 1 && previous != "" && previous != model &&
+			!slices.ContainsFunc(eligible, func(k schemas.Key) bool { return k.ID == boundID }) {
+			if prior, _ := a.binding(SessionStateKey(ctx, SessionStateKindKey, string(provider), previous)); prior != "" {
+				boundID, resolved.borrowed = prior, true
+			}
+		}
+		ctx.SetValue(sessionAffinityResolvedKey, resolved)
 	}
 	if boundID == "" || (len(eligible) == 1 && eligible[0].ID == boundID && !IsPlacedReplay(ctx)) {
 		return schemas.Key{}, false
@@ -263,6 +281,12 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	if resolved.local || cancelledByCaller(outcome.Err) {
 		return
 	}
+	// A real refusal on B can retire the cross-model suggestion, never
+	// A's working key. A late failure cannot clear a newer success.
+	if resolved.borrowed && resolved.keyID != "" && outcome.Served == nil && outcome.Err != nil && !outcome.Err.IsBifrostError && !cannotReplay(ctx, outcome.Err) {
+		a.forget(resolved.lastModelKey, resolved.lastModelVersion, "prior model")
+		return
+	}
 	if outcome.Served == nil && resolved.scope != portableInput && (!resolved.reselectKey || outcome.Err == nil || cannotReplay(ctx, outcome.Err)) {
 		return
 	}
@@ -270,8 +294,8 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		// A successful continuation can establish an unknown branch after
 		// a restart. A refusal can only clear its credential, never the route.
 		owner := resolved.reference
-		if outcome.Served != nil {
-			owner = *outcome.Served
+		if outcome.Served != nil && owner.Provider == "" {
+			owner = storedPlacement{Route: *outcome.Served, RequestedModel: requested.Model}
 		}
 		if owner.Provider != "" {
 			owner.KeyID = outcome.KeyID
@@ -326,22 +350,30 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 			followed = resolved.keyID
 			version = resolved.keyVersion
 		}
-		a.settle(key, outcome.KeyID, followed, version, ttl)
+		if a.settle(key, outcome.KeyID, followed, version, ttl) {
+			if outcome.Fallback && served.Model != "" {
+				// A fallback can seed an absent preference, never supersede a newer primary.
+				a.settle(SessionStateKey(ctx, "last-model", string(served.Provider)), served.Model, "", 0, ttl)
+			} else if resolved.lastModelKey != "" {
+				a.settle(resolved.lastModelKey, served.Model, "", resolved.lastModelVersion, ttl)
+			}
+		}
 	}
 }
 
 // settle updates only the version this request saw. The first outcome wins
 // among overlapping requests; a late outcome cannot move, delete or revive it.
 // A successful refresh also advances the version, protecting it from an older failure.
-func (a *sessionAffinity) settle(key, value, followed string, version uint64, ttl time.Duration) {
+func (a *sessionAffinity) settle(key, value, followed string, version uint64, ttl time.Duration) bool {
 	changed, err := a.kv.CompareAndSwap(key, version, value, ttl)
 	if err != nil {
 		a.logger.Warn("error binding session to %s: %s", value, err.Error())
-		return
+		return false
 	}
 	if changed && followed != "" && followed != value {
 		a.logger.Debug("session moved from %s to %s", followed, value)
 	}
+	return changed
 }
 
 // cancelledByCaller reports whether the request ended because the caller abandoned it, which
@@ -391,6 +423,32 @@ func ParseRouteState(value string) (schemas.Route, bool) {
 	return schemas.Route{Provider: schemas.ModelProvider(provider), Model: model}, true
 }
 
+type storedPlacement struct {
+	schemas.Route
+	RequestedModel string
+}
+
+// An explicit model switch can use the same project's state. Preserve the
+// provider and the new target. Changing an alias's destination is not a switch.
+func (p storedPlacement) target(requested string, req *schemas.BifrostRequest) schemas.Route {
+	if p.Provider == "" || p.RequestedModel == "" || p.RequestedModel == requested {
+		return p.Route
+	}
+	provider, model, fallbacks := req.GetRequestFields()
+	// The catalog can spell the same model differently on each provider.
+	// An arbitrary backup offered by the caller is not an alias.
+	if req.PrimaryInferred && provider != p.Provider {
+		for _, fb := range fallbacks {
+			if fb.Inferred && fb.Provider == p.Provider {
+				model = fb.Model
+				break
+			}
+		}
+	}
+	p.Model = model
+	return p.Route
+}
+
 // A session can branch. A later turn on B does not move a response stored on A.
 // Remember only stored IDs in the existing scoped, expiring session store. No
 // wire content or secret is retained. The route still needs current admission.
@@ -405,16 +463,16 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
 		return
 	}
-	owner, err := sonic.MarshalString(served)
+	owner, err := sonic.MarshalString(storedPlacement{Route: served, RequestedModel: model})
 	if err == nil {
-		_, err = bifrost.kvStore.SetNXWithTTL(SessionStateKey(ctx, "response", model, *reply.ID), owner, sessionTTLFromContext(ctx))
+		_, err = bifrost.kvStore.SetNXWithTTL(SessionStateKey(ctx, "response", *reply.ID), owner, sessionTTLFromContext(ctx))
 	}
 	if err != nil {
 		bifrost.logger.Warn("could not remember stored response placement: %v", err)
 	}
 }
 
-func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) sessionResolution {
+func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) sessionResolution {
 	if bifrost.kvStore == nil || !schemas.IsSessionAffinityActive(ctx) {
 		return sessionResolution{}
 	}
@@ -438,9 +496,9 @@ func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model s
 	if !nonempty(id) {
 		return sessionResolution{}
 	}
-	key := SessionStateKey(ctx, kind, model, *id)
+	key := SessionStateKey(ctx, kind, *id)
 	value, version, err := bifrost.kvStore.GetWithVersion(key)
-	var owner schemas.Route
+	var owner storedPlacement
 	if raw, ok := sessionStateValue(value); err == nil && ok && sonic.UnmarshalString(raw, &owner) == nil {
 		return sessionResolution{reference: owner, referenceKey: key, referenceVersion: version}
 	}
@@ -456,14 +514,16 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
 	if scope := sessionReplayScope(ctx, req); scope != portableInput {
-		resolved := bifrost.storedResponseOwner(ctx, requested.Model, req)
+		resolved := bifrost.storedResponseOwner(ctx, req)
+		resolved.referenceTarget = resolved.reference.target(requested.Model, req)
 		resolved.scope = scope
 		ctx.SetValue(sessionAffinityResolvedKey, resolved)
 	}
 	bifrost.applySessionRoute(ctx, requested, req)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	provider, model, fallbacks := req.GetRequestFields()
-	if resolved.unavailable || resolved.reference.Provider != "" && (resolved.reference.Provider != provider || resolved.reference.Model != model) {
+	target := resolved.referenceTarget
+	if resolved.unavailable || target.Provider != "" && (target.Provider != provider || target.Model != model) {
 		return providerUtils.NewBifrostBadRequestError("The route that served this session is unavailable for its stored history. " + resumeHistory)
 	}
 	if resolved.scope != portableInput && len(fallbacks) != 0 {

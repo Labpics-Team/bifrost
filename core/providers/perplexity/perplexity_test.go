@@ -66,6 +66,22 @@ func TestPerplexity(t *testing.T) {
 }
 
 func TestToBifrostChatResponse_Citations(t *testing.T) {
+	t.Run("optional cache accounting", func(t *testing.T) {
+		for _, raw := range []string{`{"cached_tokens":8}`, `"unknown"`, `null`} {
+			var response perplexity.PerplexityChatResponse
+			if err := schemas.Unmarshal([]byte(`{"id":"done","usage":{"prompt_tokens":12,"prompt_tokens_details":`+raw+`}}`), &response); err != nil {
+				t.Fatal(err)
+			}
+			out := response.ToBifrostChatResponse("model")
+			if out.ID != "done" || out.Usage == nil || out.Usage.PromptTokens != 12 {
+				t.Fatalf("lost response for %s", raw)
+			}
+			details := out.Usage.PromptTokensDetails
+			if raw[0] == '{' && (details == nil || details.CachedReadTokens != 8) || raw[0] != '{' && details != nil {
+				t.Errorf("cache accounting for %s: %+v", raw, details)
+			}
+		}
+	})
 	t.Parallel()
 
 	t.Run("citations are mapped to bifrost response", func(t *testing.T) {

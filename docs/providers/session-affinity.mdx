@@ -54,6 +54,8 @@ A provider with a single key has nothing to choose, so self-contained primary re
 
 A disabled, removed or disallowed key leaves the pool. The gateway chooses among the remaining eligible keys, even when the previous key served a stored turn.
 
+When a session first sends signed or stored history to a different model on the same provider, Bifrost prefers the previous model’s key if it is still eligible. An existing binding for the new model takes precedence. An identified response or conversation has its own placement and takes precedence over both.
+
 The binding determines the first choice. Core owns retries. A per-key refusal can move the same request to an eligible sibling. Caller pins, routing rules and provider placement restrictions still apply.
 
 ### Continuing stored or signed history
@@ -64,9 +66,11 @@ When the client keeps a complete conversation with inline signatures, an explici
 
 If no key has access, restore access to the project that owns the state. If that is impossible, export the conversation from the client and open a fresh session in the same workspace with the transcript. Include decisions, files, unfinished steps and completed actions. Check the result of any interrupted action before resuming work. A transcript preserves visible work, but cannot recreate private provider state.
 
-For example, in Codex CLI, open the old thread with `codex resume`, select `/export` → **Save to file**, then `/new`. Ask the new session to read the saved Markdown as context and verify the last completed action. Only share the transcript with a destination authorized to see it.
+If a model switch fails, return to the last working model before compacting. Compaction sends the original history to the provider and can hit the same rejection. Its output can still depend on the original project.
 
-A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers its provider, model and managed key under a hash scoped to the caller, session, requested model and response ID. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A successful continuation can also identify the placement of a conversation or an older response. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
+For example, in Codex CLI, use `/model` to switch back, or open the old thread with `codex resume`, select `/export` → **Save to file**, then `/new`. Ask the new session to read the saved Markdown as context and verify the last completed action. Only share the transcript with a destination authorized to see it.
+
+A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers the requested model, serving route and managed key under a hash scoped to the caller, session and response ID. An explicit model switch can continue that ID on the original provider if it offers the new model. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A successful continuation can also identify the placement of a conversation or an older response. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
 
 Plain text, ordinary function declarations and cache hints alone do not require a fixed credential. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
 

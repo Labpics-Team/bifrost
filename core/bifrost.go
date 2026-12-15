@@ -6434,7 +6434,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	// fallback served turn one and native affinity has no binding there.
 	keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 	owner := schemas.Route{Provider: servedRoute.Provider, Model: servedRoute.Model, KeyID: keyID}
-	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: placedInput, reference: owner})
+	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: placedInput, reference: storedPlacement{Route: owner}})
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
 	result, bifrostErr := bifrost.tryRequest(ctx, req)

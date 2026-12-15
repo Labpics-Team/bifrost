@@ -3124,6 +3124,17 @@ func EnrichError(
 	return bifrostErr
 }
 
+// CheckGenerationBody catches empty replies before converters synthesize a stop reason.
+// A nonempty envelope can legitimately contain only safety information or a tool call.
+func CheckGenerationBody(body []byte) *schemas.BifrostError {
+	b := bytes.TrimSpace(body)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) ||
+		(len(b) >= 2 && b[0] == '{' && b[len(b)-1] == '}' && len(bytes.TrimSpace(b[1:len(b)-1])) == 0) {
+		return NewBifrostUpstreamConnectionError(schemas.ErrProviderResponseEmpty, io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
 // HandleProviderResponseCtx is HandleProviderResponse with a context, so the JSON
 // parse is timed as the "response-parse" overhead phase for the log detail view.
 // Used at the primary completion call sites (chat / responses / text) where parse
