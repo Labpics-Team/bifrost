@@ -24,6 +24,7 @@ type UpstreamConn struct {
 	provider  schemas.ModelProvider
 	keyID     string
 	endpoint  string
+	direct    bool // dialed outside the shared pool
 	createdAt time.Time
 	lastUsed  atomic.Int64 // unix nano
 
@@ -253,13 +254,19 @@ func isConnectionDead(err error) bool {
 	return msg == "EOF" || msg == "unexpected EOF"
 }
 
+// Direct reports whether the owner should close this socket without
+// releasing a pool slot.
+func (c *UpstreamConn) Direct() bool { return c.direct }
+
 // DialUpstream creates a new upstream connection without adding it to the pool.
 func DialUpstream(url string, headers http.Header, provider schemas.ModelProvider, keyID string, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
 	wsConn, resp, err := Dial(url, headers, proxyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", url, wrapHandshakeError(resp, err))
 	}
-	return newUpstreamConn(wsConn, provider, keyID, url), nil
+	conn := newUpstreamConn(wsConn, provider, keyID, url)
+	conn.direct = true
+	return conn, nil
 }
 
 // Dial creates a new WebSocket connection to the given URL with the provided headers,

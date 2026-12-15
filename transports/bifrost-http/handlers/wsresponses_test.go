@@ -497,6 +497,8 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	firstReply      *string // an empty reply closes the socket after accepting a turn
+	wsBodies        []string
 
 	mu         sync.Mutex
 	wsAuth     []string
@@ -521,7 +523,14 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
+			f.wsBodies = append(f.wsBodies, string(data))
 			f.mu.Unlock()
+			if f.firstReply != nil {
+				if *f.firstReply != "" {
+					_ = c.WriteMessage(websocket.TextMessage, []byte(*f.firstReply))
+				}
+				return
+			}
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
 				continue
@@ -604,7 +613,7 @@ func awaitTerminalWSMessage(t *testing.T, relayed <-chan string) string {
 	for {
 		select {
 		case msg := <-relayed:
-			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"type":"error"`) {
+			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"response.failed"`) || strings.Contains(msg, `"type":"error"`) {
 				return msg
 			}
 		case <-time.After(5 * time.Second):
@@ -637,6 +646,55 @@ func TestResponsesWSKeepsEveryTurnOnTheSessionKey(t *testing.T) {
 		seen[auth] = true
 	}
 	assert.Len(t, seen, 1, "a WS session's turns must stay on one key, saw %v", fake.wsAuth)
+}
+
+func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+	headers := &sessionHeaders{headers: map[string][]string{
+		"x-bf-eh-x-example": {"local"}, "x-bf-api-key-id": {"key-b"}, "x-bf-session-id": {"example"}, "x-bf-session-ttl": {"120"},
+	}}
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, headers)
+	defer cancel()
+	require.True(t, schemas.IsSessionAffinityActive(ctx))
+	require.Equal(t, 2*time.Minute, ctx.Value(schemas.BifrostContextKeySessionTTL))
+	session.SetResponsesKey(schemas.OpenAI, "key-a")
+	var first *bfws.UpstreamConn
+	for range 2 {
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/test","store":false,"input":"hello"}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+		if first == nil {
+			first = session.Upstream()
+		} else {
+			require.Same(t, first, session.Upstream())
+		}
+	}
+	require.NotNil(t, session.Upstream())
+	require.True(t, session.Upstream().Direct())
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-b", "Bearer sk-b"}, fake.wsAuth)
+}
+
+func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
+	for _, tc := range []struct{ name, reply, want string }{
+		{"disconnect", "", "upstream_connection_error"},
+		{"top-level receipt", `{"type":"error","error":{"code":"invalid_encrypted_content"},"id":"job","output":[{"type":"mcp_call","status":"completed","output":"receipt-18"}]}`, "receipt-18"},
+		{"receipt", `{"type":"response.failed","error":{"code":"invalid_encrypted_content"},"response":{"status":"failed","output":[{"type":"mcp_call","status":"completed","output":"receipt-17"}]}}`, "receipt-17"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{firstReply: &tc.reply}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"input":"submit"}`))
+			msg := awaitTerminalWSMessage(t, relayed)
+			require.Contains(t, msg, tc.want)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Contains(t, fake.wsBodies[0], `"store":false`)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
 }
 
 // TestResponsesWSHealsUnverifiableEncryptedReasoning covers a turn that replays reasoning another
@@ -705,15 +763,9 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 // not model only survives as an extra param, which is not sent without the
 // passthrough flag.
 func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
-	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","access_programs":{"cyber":"daybreak_blue"}}`)
-	var event schemas.WebSocketResponsesEvent
-	if err := sonic.Unmarshal(message, &event); err != nil {
-		t.Fatal(err)
-	}
-	req, err := (&WSResponsesHandler{}).convertEventToRequest(&event)
-	if err != nil {
-		t.Fatal(err)
-	}
+	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","access_programs":{"cyber":"daybreak_blue"},"prompt_cache_key":"prefix","include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`)
+	req, _, err := decodeResponsesEvent(message)
+	require.NoError(t, err)
 	params, err := sonic.Marshal(req.Params)
 	if err != nil {
 		t.Fatal(err)
@@ -721,11 +773,8 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	if !strings.Contains(string(params), `"access_programs":{"cyber":"daybreak_blue"}`) {
 		t.Errorf("access_programs lost on the HTTP bridge: %s", params)
 	}
-	extras, err := extractExtraParams(message, wsResponsesKnownFields)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := extras["access_programs"]; ok {
-		t.Errorf("access_programs must be typed, not an extra param")
-	}
+	require.Empty(t, req.Params.ExtraParams)
+	require.Contains(t, string(params), `"prompt_cache_key":"prefix"`)
+	require.Contains(t, string(params), `"reasoning.encrypted_content"`)
+	require.Contains(t, string(params), `"persistent":{"deadline":"24h"}`)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/fasthttp/router"
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
@@ -84,19 +85,20 @@ func (h *WSResponsesHandler) RegisterRoutes(r *router.Router, middlewares ...sch
 	}
 }
 
-// endSession tears down a client's session when its connection ends, normally or after a
-// recovered panic. The upstream a session pins between turns was borrowed from the pool, so it goes
-// back through the pool exactly once before the session is removed: Session.Close only closes it,
-// which would leave it counted in flight, and a pool at its limit then refuses every later borrow.
-// Upstreams dialed with request-scoped headers are never pinned, so whatever is pinned is pooled.
+// A forwarded-header socket belongs exclusively to this downstream
+// connection. Only a pool borrow needs its in-flight slot released.
+func (h *WSResponsesHandler) discardUpstream(session *bfws.Session) {
+	if upstream := session.Upstream(); upstream != nil {
+		session.SetUpstream(nil) // closes this socket
+		if !upstream.Direct() && h.pool != nil {
+			h.pool.Discard(upstream)
+		}
+	}
+}
+
 func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	if session := h.sessions.Get(conn); session != nil {
-		if upstream := session.Upstream(); upstream != nil {
-			session.SetUpstream(nil)
-			if h.pool != nil {
-				h.pool.Discard(upstream)
-			}
-		}
+		h.discardUpstream(session)
 	}
 	h.sessions.Remove(conn)
 }
@@ -188,44 +190,19 @@ func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, set
 
 // handleResponseCreate processes a response.create event.
 // Strategy: try native WS upstream for providers that support it, otherwise use HTTP bridge.
-// If native WS upstream fails mid-stream, falls back to HTTP bridge.
+// A transport failure after dispatch leaves execution uncertain.
 func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHeaders *sessionHeaders, message []byte) {
-	var event schemas.WebSocketResponsesEvent
-
-	if err := sonic.Unmarshal(message, &event); err != nil {
-		writeWSError(session, 400, "invalid_request_error", "failed to parse response.create event")
-		return
-	}
-
-	// Store override: default to store=true (Codex sends false by default but expects true).
-	// If DisableStore is set in provider config, force store=false.
-	// If client explicitly sets store, respect that value unless DisableStore overrides it.
-	provider, modelName := schemas.ParseModelString(event.Model, schemas.OpenAI)
-	if provider == "" || modelName == "" {
-		writeWSError(session, 400, "invalid_request_error", "failed to parse model string")
-		return
-	}
-
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(provider); cfgErr == nil &&
-		providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore {
-		event.Store = schemas.Ptr(false)
-	} else {
-		event.Store = schemas.Ptr(true)
-	}
-
-	bifrostReq, err := h.convertEventToRequest(&event)
+	bifrostReq, prewarm, err := decodeResponsesEvent(message)
 	if err != nil {
 		writeWSError(session, 400, "invalid_request_error", err.Error())
 		return
 	}
 
-	// Extract extra params (unknown fields) and forward them, matching the HTTP path behavior
-	extraParams, extractErr := extractExtraParams(message, wsResponsesKnownFields)
-	if extractErr == nil && len(extraParams) > 0 {
-		if bifrostReq.Params == nil {
-			bifrostReq.Params = &schemas.ResponsesParameters{}
-		}
-		bifrostReq.Params.ExtraParams = extraParams
+	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(bifrostReq.Provider); cfgErr == nil &&
+		providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore {
+		bifrostReq.Params.Store = schemas.Ptr(false)
+	} else if bifrostReq.Params.Store == nil {
+		bifrostReq.Params.Store = schemas.Ptr(true)
 	}
 
 	bifrostCtx, cancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
@@ -236,12 +213,12 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	if parentRequestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
 	}
-	h.pinSessionKey(bifrostCtx, session, bifrostReq)
+	internalPin := h.pinSessionKey(bifrostCtx, session, bifrostReq)
 
 	// Rewrite the raw event for upstream: strip provider/ prefix from model,
 	// apply store override. The original bytes contain the bifrost-format model
 	// (e.g. "openai/gpt-5.5") which upstream providers don't understand.
-	upstreamEvent, rewriteErr := rewriteUpstreamEvent(message, bifrostReq.Model, event.Store)
+	upstreamEvent, rewriteErr := rewriteUpstreamEvent(message, bifrostReq.Model, bifrostReq.Params.Store)
 	if rewriteErr != nil {
 		logger.Warn("failed to rewrite upstream event: %v, using original", rewriteErr)
 		upstreamEvent = message
@@ -253,31 +230,44 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		return
 	}
 
-	// Fall back to HTTP bridge
+	// generate:false is a WebSocket warm-up. Dropping this flag in an
+	// HTTP request would turn a warm-up into a billable generation.
+	if prewarm {
+		cancel()
+		writeWSError(session, 400, "unsupported_transport", "Preparing a response without generation requires an upstream WebSocket.")
+		return
+	}
+	// Only the caller can constrain the HTTP key pool. Core resolves
+	// session affinity and compatible retries for the bridge.
+	if internalPin {
+		bifrostCtx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
+	}
 	h.executeHTTPBridge(session, bifrostCtx, cancel, bifrostReq)
 }
 
 // pinSessionKey keeps a Responses WS turn on the key that served the session's last turn.
 // OpenAI binds a reasoning item's encrypted_content to the organization of the key that minted
-// it, and clients such as Codex replay those items on every turn, so a turn that rotates to a key
-// in another organization fails with invalid_encrypted_content. The pin is the explicit key id,
-// which both the native path and the HTTP bridge honor. A caller's own key pin wins, and a pinned
-// key that has left the pool is dropped so the turn selects a key as usual.
-func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) {
+// it. An explicit caller pin always wins. The return value identifies our temporary pin.
+func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) bool {
+	if enabled, ok := ctx.Value(schemas.BifrostContextKeySessionAffinity).(bool); ok && !enabled {
+		return false
+	}
 	keyID := session.ResponsesKey(req.Provider)
 	if keyID == "" {
-		return
+		return false
 	}
 	if id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); strings.TrimSpace(id) != "" {
-		return
+		return false
 	}
 	if name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string); strings.TrimSpace(name) != "" {
-		return
+		return false
 	}
 	ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
 	if _, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model); err != nil {
 		ctx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
+		return false
 	}
+	return true
 }
 
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.
@@ -288,7 +278,23 @@ func isServedResponsesTurn(t schemas.ResponsesStreamResponseType) bool {
 // isEncryptedReasoningRefusalEvent reports whether an upstream WS event is OpenAI's refusal of a
 // replayed reasoning item it cannot decrypt for this key's organization.
 func isEncryptedReasoningRefusalEvent(data []byte) bool {
-	return providerUtils.GetJSONField(data, "error.code").String() == "invalid_encrypted_content"
+	if providerUtils.GetJSONField(data, "error.code").String() != "invalid_encrypted_content" {
+		return false
+	}
+	// A standalone refusal contains only protocol diagnostics. An
+	// additional field may be a receipt the typed decoder does not know.
+	var envelope map[string]json.RawMessage
+	if sonic.Unmarshal(data, &envelope) != nil {
+		return false
+	}
+	for field := range envelope {
+		switch field {
+		case "type", "error", "status", "status_code", "sequence_number", "event_id", "request_id":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // tryNativeWSUpstream attempts to forward the event to a native WS upstream connection.
@@ -318,57 +324,33 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 	wsURL := wsProvider.WebSocketResponsesURL(key)
 	upstream := session.Upstream()
-	upstreamFromPool := true
 
 	var proxyConfig *schemas.ProxyConfig
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(req.Provider); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
 	}
 
-	// Validate the pinned upstream matches the current request's provider/key.
-	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx)
-	if upstream != nil && !upstream.IsClosed() &&
-		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || hasForwardedHeaders) {
-		h.pool.Discard(upstream)
-		session.SetUpstream(nil)
+	closeUpstream := func() { h.discardUpstream(session) }
+	forwarded := hasWebSocketForwardedHeaders(ctx)
+	if upstream != nil && (upstream.IsClosed() || upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || (forwarded && !upstream.Direct())) {
+		closeUpstream()
 		upstream = nil
 	}
-
-	// If request-scoped headers are present, do not use the shared pool: pooling
-	// those dials either leaks metadata across clients or explodes pool key cardinality.
-	if hasForwardedHeaders {
+	if upstream == nil {
 		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
-		upstream, err = bfws.DialUpstream(wsURL, headers, req.Provider, key.ID, proxyConfig)
-		if err != nil {
-			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, err)
-			return false
+		if forwarded {
+			// The upgrade headers are fixed for the client connection. Keep
+			// socket-local response IDs usable without pooling these headers.
+			upstream, err = bfws.DialUpstream(wsURL, headers, req.Provider, key.ID, proxyConfig)
+		} else {
+			poolKey := bfws.PoolKey{Provider: req.Provider, KeyID: key.ID, Endpoint: wsURL}
+			upstream, err = h.pool.Get(poolKey, headers, proxyConfig)
 		}
-		upstreamFromPool = false
-		defer upstream.Close()
-	} else if upstream == nil || upstream.IsClosed() {
-		poolKey := bfws.PoolKey{
-			Provider: req.Provider,
-			KeyID:    key.ID,
-			Endpoint: wsURL,
-		}
-
-		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
-
-		upstream, err = h.pool.Get(poolKey, headers, proxyConfig)
 		if err != nil {
-			logger.Warn("failed to get upstream WS connection for %s: %v, falling back to HTTP bridge", req.Provider, err)
+			logger.Warn("failed to get upstream WS connection for %s: %v", req.Provider, err)
 			return false
 		}
 		session.SetUpstream(upstream)
-	}
-
-	closeUpstream := func() {
-		if upstreamFromPool {
-			h.pool.Discard(upstream)
-		} else if upstream != nil {
-			upstream.Close()
-		}
-		session.SetUpstream(nil)
 	}
 
 	// Run plugin pre-hooks before forwarding to upstream
@@ -454,11 +436,18 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		}
 	}
 
-	// Forward the raw event to upstream
-	if err := upstream.WriteMessage(ws.TextMessage, rawEvent); err != nil {
-		logger.Warn("upstream WS write failed for %s: %v, falling back to HTTP bridge", req.Provider, err)
+	// After dispatch a lost socket is not evidence that the upstream
+	// did nothing. A second POST can repeat a tool or a background job.
+	interrupted := func() {
 		closeUpstream()
-		return false
+		const message = "Upstream WebSocket interrupted. Check for completed work before resubmitting."
+		finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", message))
+		writeWSError(session, 502, "upstream_connection_error", message)
+	}
+	if err := upstream.WriteMessage(ws.TextMessage, rawEvent); err != nil {
+		logger.Warn("upstream WS write failed for %s: %v", req.Provider, err)
+		interrupted()
+		return true
 	}
 
 	streamIdleTimeout := resolveWSStreamIdleTimeout(h.config, req.Provider)
@@ -485,13 +474,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 				return true
 			}
 
-			logger.Warn("upstream WS read failed for %s: %v, falling back to HTTP bridge", req.Provider, readErr)
-			closeUpstream()
-			if !forwardedAny {
-				return false
-			}
-			finalizeTerminalPostHooks(newBifrostError(502, "upstream_connection_error", "upstream websocket stream interrupted"))
-			writeWSError(session, 502, "upstream_connection_error", "upstream websocket stream interrupted")
+			logger.Warn("upstream WS read failed for %s: %v", req.Provider, readErr)
+			interrupted()
 			return true
 		}
 
@@ -499,15 +483,16 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			logger.Warn("failed to clear upstream WS read deadline for %s: %v", req.Provider, err)
 		}
 
-		// Nothing has reached the client yet, so a refused replay of encrypted reasoning goes to
-		// the HTTP bridge, whose retry loop strips encrypted_content and retries once.
-		if !forwardedAny && isEncryptedReasoningRefusalEvent(data) {
+		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
+		// Only a standalone protocol rejection can take the HTTP recovery path.
+		// A failed job may include both an error and a completed tool call.
+		if !forwardedAny && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError &&
+			isEncryptedReasoningRefusalEvent(data) {
 			logger.Warn("upstream WS refused replayed encrypted reasoning for %s/%s, retrying through the HTTP bridge", req.Provider, req.Model)
 			closeUpstream()
 			return false
 		}
 
-		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
 		isTerminal := streamResp != nil && isTerminalStreamType(streamResp.Type)
 
 		if isTerminal {
@@ -557,10 +542,32 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			h.trackResponseID(session, data)
 			if isServedResponsesTurn(streamResp.Type) {
 				session.SetResponsesKey(req.Provider, key.ID)
+			} else if wsTurnRefused(streamResp, data) {
+				session.SetResponsesKey(req.Provider, "")
 			}
 			return true
 		}
 	}
+}
+
+// A provider refusal releases only the socket preference for the next turn.
+// The client receives the original frame and decides whether to send another.
+func wsTurnRefused(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
+	if event.Response.HasCommittedOutput() {
+		return false
+	}
+	failure := openai.ResponsesFailure(event.Response)
+	if failure == nil {
+		failure = openai.ResponsesFailure(&schemas.BifrostResponsesResponse{Error: event.Error})
+	}
+	if failure == nil {
+		return false
+	}
+	if status := int(providerUtils.GetJSONField(data, "status").Int()); status >= 400 && status < 600 {
+		failure.StatusCode = &status
+	}
+	class := bifrost.ClassifyFailure(failure)
+	return class.IsPerKey() || class == schemas.FailureClassTransient
 }
 
 func resolveWSStreamIdleTimeout(config *lib.Config, provider schemas.ModelProvider) time.Duration {
@@ -753,96 +760,33 @@ func (h *WSResponsesHandler) trackResponseID(session *bfws.Session, data []byte)
 	}
 }
 
-// convertEventToRequest converts a WebSocket response.create event to a BifrostResponsesRequest.
-func (h *WSResponsesHandler) convertEventToRequest(event *schemas.WebSocketResponsesEvent) (*schemas.BifrostResponsesRequest, error) {
-	provider, modelName := schemas.ParseModelString(event.Model, schemas.OpenAI)
-	if provider == "" || modelName == "" {
-		return nil, errModelFormat
+// Decode the HTTP request contract once. Only the envelope belongs to WebSocket.
+func decodeResponsesEvent(message []byte) (*schemas.BifrostResponsesRequest, bool, error) {
+	var event struct {
+		ResponsesRequest
+		Generate *bool `json:"generate"`
 	}
-
-	var input []schemas.ResponsesMessage
-	if event.Input != nil {
-		// Try parsing as array first
-		if err := sonic.Unmarshal(event.Input, &input); err != nil {
-			// Try as string
-			var inputStr string
-			if strErr := sonic.Unmarshal(event.Input, &inputStr); strErr != nil {
-				return nil, errInputRequired
-			}
-			input = []schemas.ResponsesMessage{
-				{
-					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-					Content: &schemas.ResponsesMessageContent{ContentStr: &inputStr},
-				},
-			}
-		}
+	if err := sonic.Unmarshal(message, &event); err != nil {
+		return nil, false, errorf("failed to parse response.create event")
 	}
-	if len(input) == 0 {
-		return nil, errInputRequired
+	provider, model := schemas.ParseModelString(event.Model, schemas.OpenAI)
+	if provider == "" || model == "" {
+		return nil, false, errModelFormat
 	}
-
-	params := &schemas.ResponsesParameters{}
-	if event.Temperature != nil {
-		params.Temperature = event.Temperature
+	prewarm := event.Generate != nil && !*event.Generate
+	// An empty input is valid for a native warm-up with tools or instructions.
+	if prewarm && len(event.Input.ResponsesRequestInputArray) == 0 && event.Input.ResponsesRequestInputStr == nil {
+		return &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Params: &event.ResponsesParameters}, true, nil
 	}
-	if event.TopP != nil {
-		params.TopP = event.TopP
+	extra, err := extractExtraParams(message, responsesParamsKnownFields)
+	if err != nil {
+		return nil, false, err
 	}
-	if event.MaxOutputTokens != nil {
-		params.MaxOutputTokens = event.MaxOutputTokens
-	}
-	if event.Instructions != "" {
-		params.Instructions = &event.Instructions
-	}
-	if event.PreviousResponseID != "" {
-		params.PreviousResponseID = &event.PreviousResponseID
-	}
-	if event.Store != nil {
-		params.Store = event.Store
-	}
-	if event.Tools != nil {
-		var tools []schemas.ResponsesTool
-		if err := sonic.Unmarshal(event.Tools, &tools); err == nil {
-			params.Tools = tools
-		}
-	}
-	if event.ToolChoice != nil {
-		var tc schemas.ResponsesToolChoice
-		if err := sonic.Unmarshal(event.ToolChoice, &tc); err == nil {
-			params.ToolChoice = &tc
-		}
-	}
-	if event.Reasoning != nil {
-		var reasoning schemas.ResponsesParametersReasoning
-		if err := sonic.Unmarshal(event.Reasoning, &reasoning); err == nil {
-			params.Reasoning = &reasoning
-		}
-	}
-	if event.Text != nil {
-		var text schemas.ResponsesTextConfig
-		if err := sonic.Unmarshal(event.Text, &text); err == nil {
-			params.Text = &text
-		}
-	}
-	if event.AccessPrograms != nil {
-		params.AccessPrograms = event.AccessPrograms
-	}
-	if event.Metadata != nil {
-		var metadata map[string]any
-		if err := sonic.Unmarshal(event.Metadata, &metadata); err == nil {
-			params.Metadata = &metadata
-		}
-	}
-	if event.Truncation != "" {
-		params.Truncation = &event.Truncation
-	}
-
-	return &schemas.BifrostResponsesRequest{
-		Provider: schemas.ModelProvider(provider),
-		Model:    modelName,
-		Input:    input,
-		Params:   params,
-	}, nil
+	delete(extra, "type")
+	delete(extra, "generate")
+	delete(extra, "stream_id")
+	req, err := event.toBifrost(&requestBase{Provider: provider, ModelName: model, ExtraParams: extra})
+	return req, prewarm, err
 }
 
 // createBifrostContextFromHeaders builds a BifrostContext from captured session setup headers.
@@ -860,6 +804,7 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			}
 		}
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+		lib.ApplySessionHeaders(ctx, requestHeaders)
 	}
 
 	if sessionID := lib.ParseSessionIDFromBaggage(setupHeaders.baggage); sessionID != "" {
@@ -919,6 +864,8 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			switch {
 			case k == "x-bf-vk":
 				// Already handled above
+			case k == "x-bf-api-key-id":
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, strings.TrimSpace(v))
 			case k == "x-bf-api-key":
 				ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, v)
 			case strings.HasPrefix(k, "x-bf-eh-"):
@@ -1095,27 +1042,6 @@ func wsBifrostErrorFields(bifrostErr *schemas.BifrostError) (int, string, string
 	return status, code, msg
 }
 
-// wsResponsesKnownFields lists the fields explicitly handled by WebSocketResponsesEvent.
-// Anything not in this set is treated as an extra param and forwarded as-is to the provider.
-var wsResponsesKnownFields = map[string]bool{
-	"type":                 true,
-	"model":                true,
-	"store":                true,
-	"input":                true,
-	"instructions":         true,
-	"previous_response_id": true,
-	"tools":                true,
-	"tool_choice":          true,
-	"temperature":          true,
-	"top_p":                true,
-	"max_output_tokens":    true,
-	"reasoning":            true,
-	"metadata":             true,
-	"text":                 true,
-	"truncation":           true,
-	"access_programs":      true,
-}
-
 // rewriteUpstreamEvent modifies the raw JSON event for upstream consumption:
 // - Replaces "model" with provider-native name (strips provider/ prefix)
 // - Applies store override if modified
@@ -1161,10 +1087,7 @@ func completeTrace(ctx *schemas.BifrostContext) {
 	tracer.CompleteAndFlushTrace(traceID)
 }
 
-var (
-	errModelFormat   = errorf("model should be in provider/model format")
-	errInputRequired = errorf("input is required for responses")
-)
+var errModelFormat = errorf("model should be in provider/model format")
 
 func errorf(msg string) error {
 	return &simpleError{msg: msg}

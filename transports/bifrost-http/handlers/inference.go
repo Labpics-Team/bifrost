@@ -1268,8 +1268,17 @@ func prepareResponsesRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Res
 	if err != nil {
 		return nil, nil, err
 	}
+	parsed, err := req.toBifrost(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	return req, parsed, nil
+}
+
+// response.create uses the same input and parameters as POST /responses.
+func (req *ResponsesRequest) toBifrost(base *requestBase) (*schemas.BifrostResponsesRequest, error) {
 	if len(req.Input.ResponsesRequestInputArray) == 0 && req.Input.ResponsesRequestInputStr == nil {
-		return nil, nil, fmt.Errorf("input is required for responses")
+		return nil, fmt.Errorf("input is required for responses")
 	}
 	req.ResponsesParameters.ExtraParams = base.ExtraParams
 
@@ -1282,7 +1291,7 @@ func prepareResponsesRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Res
 			},
 		}
 	}
-	return req, &schemas.BifrostResponsesRequest{
+	return &schemas.BifrostResponsesRequest{
 		Provider:  base.Provider,
 		Model:     base.ModelName,
 		Input:     input,
