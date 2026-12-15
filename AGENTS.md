@@ -18,7 +18,7 @@
 | Публичная конфигурация | `transports/config.schema.json` |
 | API и пользовательская справка | `docs/` |
 
-[FORK.md](FORK.md) описывает сохранённые отличия и обновление upstream. База и проверки форка объявлены в [ci/verification.json](ci/verification.json).
+[FORK.md](FORK.md) описывает отличия. При [обновлении upstream](.agents/skills/upstream-release/SKILL.md) начни с версии, к которой они относятся. База и проверки форка объявлены в [ci/verification.json](ci/verification.json).
 
 ## Разработка и проверка
 
