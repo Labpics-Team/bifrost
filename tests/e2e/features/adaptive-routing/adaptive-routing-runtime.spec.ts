@@ -45,7 +45,7 @@ test('real requests produce durable incidents and native request logs across res
     expect(reply.status()).toBe(failure || 200)
     if (!failure) expect((await reply.json()).choices[0].message.content).toBe('Fixture response')
   }
-  expect((await calls()).slice(before)).toEqual([
+  expect((await calls()).slice(before)).toMatchObject([
     { key: 'failure', status: 429, stream: false },
     { key: 'failure', status: 200, stream: false },
   ])
@@ -210,11 +210,11 @@ test('a removed credential hands off intact history only before the answer start
   ]
   const data = { model, input, include: ['reasoning.encrypted_content'], store: false, prompt_cache_key: 'stable', tools: [{ type: 'clock' }],
     reasoning: { experimental: { persistent: { deadline: '24h' } } } }
-  const send = async (outcomes: string[], overrides = {}) => {
+  const send = async (outcomes: string[], overrides = {}, fallbacks?: string[]) => {
     const before = (await status()).requests.length
     const mode = await request.post(`${fixtureURL}/_fixture/mode`, { data: { outcomes } })
     expect(mode.ok()).toBeTruthy()
-    const reply = await request.post(`${gateway}/v1/responses`, { data: { ...data, ...overrides }, headers })
+    const reply = await request.post(`${gateway}/v1/responses`, { data: { ...data, ...overrides, fallbacks }, headers })
     const calls = (await status()).requests.slice(before)
     expect(calls.map((call: { outcome: string }) => call.outcome)).toEqual(outcomes)
     for (const { body } of calls) {
@@ -235,6 +235,14 @@ test('a removed credential hands off intact history only before the answer start
   expect([...resumed.keys].sort()).toEqual(['left', 'right'])
   expect((await resumed.reply.json()).output[0].content[0].text).toBe('continued safely')
   const bound = resumed.keys[1]
+  // The same adapter and session can receive Chat between Responses turns.
+  const cache = { prompt_cache_key: data.prompt_cache_key, prompt_cache_retention: '24h' }
+  const beforeChat = (await status()).requests.length
+  const chat = await request.post(`${gateway}/v1/chat/completions`, {
+    headers, data: { model, messages: [{ role: 'user', content: 'next' }], ...cache },
+  })
+  expect((await chat.json()).choices[0].message.content).toBe('Fixture response')
+  expect((await status()).requests.slice(beforeChat)).toMatchObject([{ key: bound, body: cache }])
   expect((await send(['success'])).keys).toEqual([bound])
   const stored = await send(['missing', 'success'], { stream: true, previous_response_id: 'resp_prior' })
   expect(stored.keys).toEqual([bound, resumed.keys[0]])
@@ -250,6 +258,26 @@ test('a removed credential hands off intact history only before the answer start
   expect(new Set(refused.keys).size).toBe(2)
   expect(refused.reply.status()).toBe(400)
   expect((await refused.reply.json()).error).toMatchObject({ code: 'invalid_encrypted_content', message: expect.stringContaining('export') })
+  // A checkpoint needs this route. The same turn with inline history may
+  // use the caller's other model, with the original signature and tool result.
+  const backups = ['backup/other-model']
+  expect((await send(['reject', 'reject'], {}, backups)).reply.status()).toBe(400)
+  const inline = { input: input.slice(1) }
+  const alternate = await send(['reject', 'reject', 'success'], inline, backups)
+  expect(alternate.keys.at(-1)).toBe('backup')
+  expect((await alternate.reply.json()).output[0].content[0].text).toBe('continued safely')
+  // The fixture's catalog describes test-model as a basic Chat model. The
+  // default compatibility plugin may adapt its request only on that attempt.
+  const adapted = await request.post(`${gateway}/v1/responses`, {
+    headers, data: { ...data, ...inline, model: 'backup/test-model' },
+  })
+  expect((await adapted.json()).extra_fields.dropped_compat_plugin_params).toEqual(expect.arrayContaining(['reasoning', 'tools']))
+  expect((await status()).requests.at(-1).body.input).toEqual(inline.input)
+  expect((await send(['success'], inline)).keys[0]).not.toBe('backup')
+  for (const outcome of ['empty', 'error', 'truncated']) {
+    const recovered = await send([outcome, 'success'], { stream: outcome === 'truncated' })
+    expect(await recovered.reply.text()).toContain('continued safely')
+  }
   const job = await send(['background'], { stream: true, background: true, store: true })
   const pending = await job.reply.text()
   expect(pending).toContain('resp_running')

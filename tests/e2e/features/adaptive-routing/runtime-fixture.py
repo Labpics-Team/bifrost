@@ -54,7 +54,7 @@ class Fixture:
                 "backup": {
                     "keys": [
                         {"id": key + "-key", "name": key, "value": "sk-adaptive-" + key,
-                         "models": ["test-model"] if key == "backup" else ["future-model"], "weight": 1}
+                         "models": ["test-model", "other-model"] if key == "backup" else ["future-model"], "weight": 1}
                         for key in ("backup", "temporary", "left", "right")
                     ],
                     "custom_provider_config": {"base_provider_type": "openai"},
@@ -133,6 +133,10 @@ def handler_for(fixture):
                 return self.send_json({"error": {"type": "invalid_request_error", "message": "No response found", "param": "previous_response_id"}}, 404)
             if outcome == "invalid":
                 return self.send_json({"error": {"code": "invalid_request_error", "message": "Unsupported parameter", "param": "prompt_cache_key"}}, 400)
+            if outcome == "empty":
+                return self.send_json({})
+            if outcome == "error":
+                return self.send_json({"error": {"code": "server_error", "message": "Overloaded"}})
             text = "continued safely"
             reply = {"id": "resp_ok", "object": "response", "model": body["model"], "created_at": int(time.time()),
                      "status": "completed", "output": [{"id": "msg_ok", "type": "message", "role": "assistant", "status": "completed",
@@ -150,6 +154,10 @@ def handler_for(fixture):
 
             if outcome == "background":
                 send("response.created", 0, response={"id": "resp_running", "object": "response", "status": "queued", "background": True})
+                return
+            if outcome == "truncated":
+                send("response.created", 0, response={"id": "resp_unfinished", "status": "in_progress"})
+                self.wfile.write(b"data: [DONE]\n\n")
                 return
             if outcome == "missing":
                 send("response.created", 0, response={"id": "resp_fail", "object": "response", "status": "in_progress", "background": False})
@@ -182,7 +190,7 @@ def handler_for(fixture):
             if self.path.endswith("/responses"):
                 return self.serve_responses(key, body)
             status = fixture.failure if key == "failure" else 0
-            fixture.requests.append({"key": key, "status": status or 200, "stream": bool(body.get("stream"))})
+            fixture.requests.append({"key": key, "status": status or 200, "stream": bool(body.get("stream")), "body": body})
             if status == 404:
                 return self.send_json({"error": {"message": "No access to this model", "type": "invalid_request_error", "code": "model_not_found", "param": "model"}}, status)
             if status:

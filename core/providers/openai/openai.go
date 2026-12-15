@@ -2185,6 +2185,17 @@ func HandleOpenAIResponsesRequest(
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
+	// Some relays return HTTP 200 with only an error or an empty envelope.
+	// A job ID, usage, status or output can already represent accepted work.
+	if response.ID == nil && response.Status == nil && response.Usage == nil && response.Output == nil {
+		if response.Error != nil {
+			bifrostErr = responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: response})
+		} else {
+			bifrostErr = providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderResponseEmpty, io.ErrUnexpectedEOF)
+		}
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
+	}
+
 	response.Usage.PreserveTokenCountZeros(body, "usage.input_tokens", "usage.output_tokens")
 
 	recordResponsesServerToolUsage(response, jsonData)
@@ -2547,14 +2558,9 @@ func HandleOpenAIResponsesStreaming(
 			providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, &response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 		}
 
-		// The loop returns as soon as a terminal event (completed / incomplete /
-		// failed / error) arrives, so falling out of it means the body ended without
-		// one. A plain io.EOF cannot distinguish that from a healthy close, so
-		// surface it rather than closing the channel silently — a silent close is
-		// indistinguishable to the client from a stream that just stopped emitting.
-		if !providerUtils.SSEStreamEndedOnMarker(sseReader) {
-			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
-		}
+		// A Responses client needs a terminal event. A Chat [DONE] marker
+		// alone cannot finish a queued or in-progress response.
+		providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 	}()
 
 	return responseChan, nil
