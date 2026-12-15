@@ -7924,6 +7924,7 @@ func executeRequestWithRetries[T any](
 				}
 				backoff = max(backoff, remaining)
 			}
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Retry %d/%d for %s/%s (previous attempt failed: %s%s)", attempts, config.NetworkConfig.MaxRetries+extraAttempts, providerKey, model, routingErrorSummary(bifrostError), keyNote))
 			if backoff > 0 {
 				logger.Debug("sleeping for %s before retry", backoff)
 				waitCtx := context.WithValue(ctx, schemas.BifrostContextKeySpanID, retryParentSpanID)
@@ -7942,7 +7943,6 @@ func executeRequestWithRetries[T any](
 				bifrostError = newBifrostCtxDoneError(ctx, stage)
 				break
 			}
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Retry %d/%d for %s/%s (previous attempt failed: %s%s)", attempts, config.NetworkConfig.MaxRetries+extraAttempts, providerKey, model, routingErrorSummary(bifrostError), keyNote))
 		}
 
 		if lastWasEncryptedContentStrip {
