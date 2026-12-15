@@ -275,7 +275,10 @@ func applyCacheMetadataHeaders(ctx *fasthttp.RequestCtx, metadata *schemas.Bifro
 // converted_request_type, dropped_compat_plugin_params) are written too, since the
 // body loses extra_fields.
 func ApplyBifrostErrorResponseHeaders(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, extra schemas.BifrostErrorExtraFields) {
-	if extra.ErrorType == schemas.ErrorTypePolicyRateLimited {
+	if extra.UnsafeToReplay {
+		ctx.Response.Header.Del("Retry-After")
+		ctx.Response.Header.Set("x-should-retry", "false")
+	} else if extra.ErrorType == schemas.ErrorTypePolicyRateLimited {
 		// A prior provider attempt cannot set the deadline of a local policy refusal.
 		ctx.Response.Header.Del("Retry-After")
 		if extra.RetryAfter > 0 {

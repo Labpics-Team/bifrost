@@ -74,6 +74,8 @@ For example, in Codex CLI, use `/model` to switch back, or open the old thread w
 
 A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers the requested model, serving route and managed key under a hash scoped to the caller, session and response ID. An explicit model switch can continue that ID on the original provider if it offers the new model. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A successful continuation can also identify the placement of a conversation or an older response. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
 
+A provider can return an HTTP error and completed work together. Responses clients can receive a failed result with the original tool output. When the result cannot be delivered, HTTP 424 and `x-should-retry: false` tell clients to check the work first. A rejection with no output still follows the configured retry policy.
+
 Plain text, ordinary function declarations and cache hints alone do not require a fixed credential. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
 
 A local cache hit cannot bind or refresh a provider or key. A continuation requiring its placement skips local response caching, including similarity search.

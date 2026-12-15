@@ -3101,6 +3101,23 @@ func EnrichError(
 		return bifrostErr
 	}
 
+	if result := InterruptedGeneration(bifrostErr); result != nil {
+		id, _ := result["id"].(string)
+		if id == "" {
+			id, _ = result["responseId"].(string)
+		}
+		bifrostErr.ExtraFields.UnsafeToReplay = true
+		if bifrostErr.Error != nil {
+			bifrostErr.Error.Message += " " + UnreadableGenerationResult(id).Error.Message
+		}
+	}
+	if bifrostErr.ExtraFields.UnsafeToReplay {
+		bifrostErr.AllowFallbacks = schemas.Ptr(false)
+		if ctx != nil {
+			ctx.SetValue(PartialGenerationError, bifrostErr)
+		}
+	}
+
 	if len(latency) > 0 {
 		SetErrorLatency(bifrostErr, latency[0])
 	}
@@ -3164,6 +3181,77 @@ func RecoverGeneration[T, U any](data []byte, target *T, usage **U, modelField, 
 	return true
 }
 
+// HasChatResult excludes the bare finish markers and assistant roles that can accompany a rejection.
+// Inspect every choice, including result fields added by a relay.
+func HasChatResult(data []byte) bool {
+	for _, choice := range GetJSONField(data, "choices").Array() {
+		for _, field := range []string{"message", "delta"} {
+			for name, value := range choice.Get(field).Map() {
+				switch {
+				case name == "role", value.String() == "":
+				case value.IsArray() && value.Get("#").Int() == 0:
+				case value.IsObject() && len(value.Map()) == 0:
+				default:
+					return true
+				}
+			}
+		}
+	}
+	return GetJSONField(data, "usage.completion_tokens").Int() > 0
+}
+
+// InterruptedGeneration finds returned work even when the HTTP status
+// reports rejection. The provider parser still has the decoded body here.
+// Do not treat a request ID, an empty array or zero usage as output.
+func InterruptedGeneration(failure *schemas.BifrostError) map[string]any {
+	if failure == nil {
+		return nil
+	}
+	body, _ := failure.ExtraFields.RawResponse.(map[string]any)
+	if body == nil {
+		return nil
+	}
+	nested, _ := body["response"].(map[string]any)
+	for _, result := range []map[string]any{nested, body} {
+		if result == nil {
+			continue
+		}
+		for _, name := range []string{"output", "output_text", "item", "delta", "content", "tool_calls"} {
+			switch value := result[name].(type) {
+			case nil:
+				continue
+			case []any:
+				if len(value) == 0 {
+					continue
+				}
+			case string:
+				if value == "" || name == "content" && result["role"] != "assistant" {
+					continue
+				}
+			}
+			return result
+		}
+		if result["usage"] != nil || result["tool_usage"] != nil || result["background"] == true ||
+			result["choices"] != nil || result["candidates"] != nil || result["usageMetadata"] != nil {
+			raw, _ := sonic.Marshal(result)
+			if HasChatResult(raw) || GetJSONField(raw, "usageMetadata.candidatesTokenCount").Int() > 0 {
+				return result
+			}
+			for _, candidate := range GetJSONField(raw, "candidates").Array() {
+				if parts := candidate.Get("content.parts"); len(parts.Array()) > 0 {
+					return result
+				}
+			}
+			var r schemas.BifrostResponsesResponse
+			_ = json.Unmarshal(raw, &r)
+			if r.HasCommittedOutput() {
+				return result
+			}
+		}
+	}
+	return nil
+}
+
 // UnreadableGenerationResult stops both retry and fallback when an
 // upstream has returned work that the gateway cannot safely decode.
 func UnreadableGenerationResult(id string) *schemas.BifrostError {
@@ -3173,6 +3261,7 @@ func UnreadableGenerationResult(id string) *schemas.BifrostError {
 	}
 	err := NewBifrostOperationError(message, nil)
 	err.StatusCode = schemas.Ptr(fasthttp.StatusBadGateway)
+	err.ExtraFields.UnsafeToReplay = true
 	err.AllowFallbacks = schemas.Ptr(false)
 	return err
 }

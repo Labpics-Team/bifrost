@@ -1212,7 +1212,7 @@ func HandleOpenAIChatCompletionRequest(
 	}
 
 	if bifrostErr != nil {
-		if !hasChatResult(body) {
+		if !providerUtils.HasChatResult(body) {
 			// A rejection can carry a placeholder delta the success schema cannot decode.
 			if failure := ErrorInSuccessfulChatBody(body); failure != nil {
 				bifrostErr = failure
@@ -1244,7 +1244,7 @@ func HandleOpenAIChatCompletionRequest(
 		inBandErr = errorInValidatedChatBody(body)
 	}
 	if inBandErr != nil {
-		if !hasChatResult(body) {
+		if !providerUtils.HasChatResult(body) {
 			logger.Debug("in-band error on a 200 from %s provider: %s", providerName, inBandErr.Error.Message)
 			return nil, providerUtils.EnrichError(ctx, inBandErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 		}
@@ -1264,25 +1264,6 @@ func HandleOpenAIChatCompletionRequest(
 	}
 
 	return response, nil
-}
-
-// A bare finish marker or assistant role can accompany a rejection.
-// Inspect every choice, including result fields added by a relay.
-func hasChatResult(data []byte) bool {
-	for _, choice := range providerUtils.GetJSONField(data, "choices").Array() {
-		for _, field := range []string{"message", "delta"} {
-			for name, value := range choice.Get(field).Map() {
-				switch {
-				case name == "role", value.String() == "":
-				case value.IsArray() && value.Get("#").Int() == 0:
-				case value.IsObject() && len(value.Map()) == 0:
-				default:
-					return true
-				}
-			}
-		}
-	}
-	return providerUtils.GetJSONField(data, "usage.completion_tokens").Int() > 0
 }
 
 // ChatCompletionStream handles streaming for OpenAI chat completions.
@@ -1660,7 +1641,7 @@ func HandleOpenAIChatCompletionStreaming(
 				if err := sonic.UnmarshalString(jsonData, &bifrostErr); err == nil {
 					if bifrostErr.Error != nil && bifrostErr.Error.Message != "" {
 						applyStreamErrorStatus(&bifrostErr)
-						if hasChatResult(data) {
+						if providerUtils.HasChatResult(data) {
 							ctx.SetValue(providerUtils.PartialGenerationError, &bifrostErr)
 							var partial schemas.BifrostChatResponse
 							if sonic.Unmarshal(data, &partial) != nil && !providerUtils.RecoverGeneration(data, &partial, &partial.Usage, "model", "usage") ||
@@ -1699,7 +1680,7 @@ func HandleOpenAIChatCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					if !hasChatResult(data) {
+					if !providerUtils.HasChatResult(data) {
 						logger.Warn("Failed to parse stream response: %v", umErr)
 						continue
 					}
@@ -2213,10 +2194,19 @@ func HandleOpenAIResponsesRequest(
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		logger.Debug("error from %s provider: status %d", providerName, resp.StatusCode())
-		if customErrorConverter != nil {
-			return nil, providerUtils.EnrichError(ctx, customErrorConverter(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		if customErrorConverter == nil {
+			customErrorConverter = ParseOpenAIError
 		}
-		return nil, providerUtils.EnrichError(ctx, ParseOpenAIError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		failure := customErrorConverter(resp)
+		if result := interruptedResponsesResult(failure); result != nil {
+			failure.ExtraFields.RawResponse = nil
+			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+			result.ExtraFields.Latency = latency.Milliseconds()
+			result.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+			recordResponsesServerToolUsage(result, jsonData)
+			return result, nil
+		}
+		return nil, providerUtils.EnrichError(ctx, failure, jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	body, lpResult, finalErr := finalizeOpenAIResponse(ctx, resp, latency, providerName, logger)
@@ -2458,10 +2448,23 @@ func HandleOpenAIResponsesStreaming(
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
-		if customErrorConverter != nil {
-			return nil, providerUtils.EnrichError(ctx, customErrorConverter(resp), jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		if customErrorConverter == nil {
+			customErrorConverter = ParseOpenAIError
 		}
-		return nil, providerUtils.EnrichError(ctx, ParseOpenAIError(resp), jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		failure := customErrorConverter(resp)
+		if result := interruptedResponsesResult(failure); result != nil {
+			failure.ExtraFields.RawResponse = nil
+			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+			recordResponsesServerToolUsage(result, jsonBody)
+			event := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: result}
+			event.ExtraFields.Latency = latency.Milliseconds()
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			out := make(chan *schemas.BifrostStreamChunk, 1)
+			providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, event, nil, nil, nil), out, postHookSpanFinalizer)
+			close(out)
+			return out, nil
+		}
+		return nil, providerUtils.EnrichError(ctx, failure, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	// Large payload streaming passthrough — pipe raw upstream SSE to client

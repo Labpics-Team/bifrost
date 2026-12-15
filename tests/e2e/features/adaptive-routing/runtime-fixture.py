@@ -170,6 +170,11 @@ def handler_for(fixture):
             outcome = fixture.outcomes.popleft() if fixture.outcomes else "success"
             fixture.requests.append({"key": key, "outcome": outcome, "body": body})
             error = {"code": "invalid_encrypted_content", "message": "History belongs to another project"}
+            if isinstance(outcome, tuple):
+                status, evidence = outcome
+                return self.send_json({"error": error if status == 400 else {"message": "Controlled refusal"}, **evidence}, status)
+            if outcome in (401, 429, 503):
+                return self.send_json({"error": {"message": "Controlled refusal"}}, outcome)
             if outcome == "reject":
                 return self.send_json({"error": error}, 400)
             if outcome == "no_access":

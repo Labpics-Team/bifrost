@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 )
 
 func TestResponsesFailedTurnAccounting(t *testing.T) {
@@ -29,6 +30,60 @@ func TestResponsesFailedTurnAccounting(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"status":"completed","output":[{"type":"message","role":"assistant","content":"ok"}],"usage":{"input_tokens":12,"output_tokens":"?"}}`), &reply))
 	require.NotNil(t, reply.Usage)
 	require.Equal(t, 12, reply.Usage.InputTokens)
+}
+
+func TestHTTPFailurePreservesCommittedWork(t *testing.T) {
+	const receipt = `"output":[{"type":"mcp_call","id":"mcp_17","name":"submit","server_label":"local","arguments":"{}","status":"completed","output":"receipt-17"}]`
+	for _, status := range []int{400, 401, 429, 503} {
+		for _, tc := range []struct {
+			payload       string
+			worked, typed bool
+		}{
+			{`"request_id":"req"`, false, false},
+			{`"id":"resp_1","output":[],"usage":{"output_tokens":0}`, false, false},
+			{`"choices":[{"delta":{"role":"assistant"}}]`, false, false},
+			{`"usage":{"completion_tokens":2}`, true, false},
+			{`"usageMetadata":{"candidatesTokenCount":2}`, true, false},
+			{`"candidates":[{"content":{"role":"model"}}]`, false, false},
+			{receipt, true, true},
+			{receipt + `,"usage":{"input_tokens":"bad"}`, true, true},
+			{`"response":{"id":"resp_1",` + receipt + `}`, true, true},
+			{`"id":"resp_1","background":true`, true, true},
+			{`"usage":{"output_tokens":10}`, true, true},
+			{`"output":true`, true, false},
+			{`"choices":[{"message":{"role":"assistant","content":"done"}}]`, true, false},
+			{`"content":[{"type":"tool_result","content":"done"}]`, true, false},
+			{`"candidates":[{"content":{"parts":[{"text":"done"}]}}]`, true, false},
+		} {
+			var resp fasthttp.Response
+			resp.SetStatusCode(status)
+			resp.SetBodyString(`{"error":{"code":"server_error","message":"interrupted"},` + tc.payload + `}`)
+			err := ParseOpenAIError(&resp)
+			result := interruptedResponsesResult(err)
+			require.Equal(t, tc.typed, result != nil, tc.payload)
+			if result != nil {
+				require.Equal(t, "failed", *result.Status)
+				require.Equal(t, "interrupted", result.Error.Message)
+				if strings.Contains(tc.payload, "receipt-17") {
+					data, marshalErr := json.Marshal(result)
+					require.NoError(t, marshalErr)
+					require.Equal(t, "receipt-17", gjson.GetBytes(data, "output.0.output").String())
+				}
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			err = providerUtils.EnrichError(ctx, err, nil, nil, false, false)
+			require.Equal(t, tc.worked, ctx.Value(providerUtils.PartialGenerationError) != nil, tc.payload)
+			require.Nil(t, err.ExtraFields.RawResponse)
+			require.Equal(t, status, *err.StatusCode)
+			if tc.worked {
+				require.False(t, *err.AllowFallbacks)
+				require.Equal(t, 424, err.EffectiveHTTPStatus())
+			} else {
+				require.Equal(t, status, err.EffectiveHTTPStatus())
+			}
+			ctx.Cancel()
+		}
+	}
 }
 
 func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {

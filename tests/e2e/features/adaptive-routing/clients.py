@@ -35,7 +35,15 @@ from formats import (
 )
 from google import genai
 from google.genai import types
-from traffic import admin, application, gateway, history, p95, paired_regressions, runtime
+from traffic import (
+    admin,
+    application,
+    gateway,
+    history,
+    p95,
+    paired_regressions,
+    runtime,
+)
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import serve
@@ -213,6 +221,17 @@ def faults(binary):
     def upstream(base):
         class Provider(handler(base, calls, lambda: mode if isinstance(mode, int) else 200)):
             def send_json(self, body, status=200, headers=None):
+                if self.command == "POST" and mode == "committed":
+                    status = 503
+                    body = {"error": {"message": "interrupted", "code": 503, "status": "UNAVAILABLE"}}
+                    if provider == "gemini":
+                        body["candidates"] = [{"content": {"role": "model", "parts": [{"text": "receipt-17"}]}}]
+                    elif provider == "anthropic":
+                        body.update(role="assistant", type="message", content=[{"type": "text", "text": "receipt-17"}])
+                    elif provider == "relay":
+                        body["choices"] = [{"message": {"role": "assistant", "content": "receipt-17"}}]
+                    else:
+                        body.update(id="resp_17", output=True)
                 if self.command == "POST" and mode == "empty":
                     body = {}
                 if self.command == "POST" and mode == "invalid":
@@ -249,7 +268,7 @@ def faults(binary):
             with clients(port, retries) as (dispatch, requests):
                 for (route, provider), stream in itertools.product(NATIVE, (False, True)):
                     case = (route, provider, stream, 1, True, "decision-17")
-                    for mode in ["success", 400, 429, 503, "empty", *(["truncated", "garbage", "error"] if stream else ["invalid"])]:
+                    for mode in ["success", 400, 429, 503, "empty", "committed", *(["truncated", "garbage", "error"] if stream else ["invalid"])]:
                         calls.clear()
                         requests.clear()
                         frames = []
@@ -259,6 +278,7 @@ def faults(binary):
                             frames.extend(reply if stream else [reply])
                         except (openai.APIError, anthropic.APIError, genai.errors.APIError, httpx.HTTPError, ValueError) as exc:
                             failure = type(exc).__name__
+                            status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
                         detail = case[:3], mode, retries, len(requests), len(calls), failure
                         total += 1
                         hops += len(calls)
@@ -270,11 +290,65 @@ def faults(binary):
                         elif mode in ("truncated", "garbage", "error"):
                             require(len(requests) == 1 and "continued safely" in str(frames), detail)
                             require(failure or not clean_stop(provider, frames), detail)
+                        elif mode == "committed":
+                            require(len(requests) == 1 and failure and status == 424, detail)
                         elif mode == 400:
                             require(len(requests) == 1 and failure, detail)
                         else:
                             require(failure or not frames or not clean_stop(provider, frames), detail)
     print("SDK failure matrix", total, "provider calls", hops, flush=True)
+
+
+def interrupted_turns(binary):
+    # Client retries deliberately remain enabled. A single completed
+    # action must stay single across both layers.
+    def pool(config):
+        config["providers"].pop("backup")
+        config["client"].update(disable_content_logging=True, compat={"should_drop_params": False, "should_convert_params": False})
+        config["providers"]["openai"]["network_config"]["max_retries"] = 1
+
+    item = {"type": "mcp_call", "id": "mcp_17", "name": "submit", "server_label": "local",
+            "arguments": "{}", "status": "completed", "output": "receipt-17"}
+    outputs = (
+        {"id": "resp_17", "output": [item]},
+        {"id": "resp_17", "output": [item], "usage": {"input_tokens": "unreadable"}},
+        {"response": {"id": "resp_17", "output": [item]}},
+        {"id": "resp_17", "background": True, "status": "queued"},
+        {"id": "resp_17", "output": True},
+        {"id": "resp_17", "choices": [{"message": {"role": "assistant", "content": "done"}}]},
+        {"id": "resp_17", "output": [], "usage": {"output_tokens": 0}},
+    )
+    count = 0
+    with application(binary, pool, lambda base: base) as fixture, openai.OpenAI(
+        api_key="test-key", max_retries=1, http_client=httpx.Client(trust_env=False, timeout=12),
+        base_url=f"http://127.0.0.1:{fixture.args.port}/v1"
+    ) as client:
+        for stream, status, earlier, data in itertools.product((False, True), (400, 401, 429, 503), (False, True), outputs):
+            count += 1
+            context = stream, status, earlier, data
+            fixture.requests.clear()
+            fixture.outcomes.clear()
+            if earlier:
+                fixture.outcomes.append("reject")
+            fixture.outcomes.append((status, data))
+            try:
+                result = client.responses.create(**history("roll", "decision", stream, ""))
+                if stream:
+                    result = list(result)[-1].response
+            except openai.APIStatusError as failure:
+                require(data in outputs[4:6] and failure.status_code == 424, (context, failure))
+                require(failure.response.headers.get("x-should-retry") == "false" and "resp_17" in str(failure), context)
+            else:
+                if data == outputs[-1]:
+                    require(result.status == "completed" and result.output_text == "continued safely", context)
+                else:
+                    require(result.status == "failed" and result.id == "resp_17", context)
+                    if data in outputs[:3]:
+                        require(result.output[0].output == "receipt-17", context)
+                    else:
+                        require(data == outputs[3] and result.background, context)
+            require(len(fixture.requests) == 1 + earlier + (data == outputs[-1]), (context, len(fixture.requests)))
+    print("Interrupted turns with client retries", count, flush=True)
 
 
 def clean_stop(provider, frames):
@@ -596,5 +670,6 @@ if __name__ == "__main__":
         projections(opt.binary)
         handovers(opt.binary)
         faults(opt.binary)
+        interrupted_turns(opt.binary)
         websocket_turns(opt.binary)
         websocket_routes(opt.binary)

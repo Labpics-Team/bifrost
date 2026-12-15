@@ -27,6 +27,38 @@ func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	return nil
 }
 
+// A failed HTTP request can still return a completed call or a running
+// background job. Deliver it through the same terminal path as an in-band
+// failure, including post-hooks. Never turn a malformed receipt into success.
+func interruptedResponsesResult(failure *schemas.BifrostError) *schemas.BifrostResponsesResponse {
+	body := providerUtils.InterruptedGeneration(failure)
+	if body == nil {
+		return nil
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil
+	}
+	r := &schemas.BifrostResponsesResponse{}
+	if json.Unmarshal(raw, r) != nil || !r.HasCommittedOutput() {
+		return nil
+	}
+	r.ExtraFields = schemas.BifrostResponseExtraFields{}
+	r.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+	if r.Error == nil {
+		r.Error = &schemas.ResponsesResponseError{}
+	}
+	if failure.Error != nil {
+		if r.Error.Message == "" {
+			r.Error.Message = failure.Error.Message
+		}
+		if r.Error.Code == "" && failure.Error.Code != nil {
+			r.Error.Code = *failure.Error.Code
+		}
+	}
+	return r
+}
+
 // ResponsesFailure normalizes an unsuccessful Responses object for observers.
 // A reply with an ID may already represent work. Reporting the failure must
 // not cause the request to be sent again.

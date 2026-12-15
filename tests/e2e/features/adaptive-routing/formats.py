@@ -11,7 +11,7 @@ import itertools
 import json
 import random
 
-from traffic import admin, gateway, history, request, useful
+from traffic import admin, application, gateway, history, request, useful
 
 ROUTES = ("/v1/responses", "/openai/v1/responses", "/v1/chat/completions",
           "/openai/v1/chat/completions", "/anthropic/v1/messages", "/genai/v1beta/models/")
@@ -383,6 +383,82 @@ def prefix_replay(binary):
         print("Prefix replays", count, "handoffs and returns", count * len(PROVIDERS), flush=True)
 
 
+def ownership(binary):
+    # Disabling affinity disables binding. Access and the opportunity to
+    # continue on a different permitted key belong to this request.
+    def pool(config):
+        config["providers"].pop("backup")
+        config["client"].update(disable_content_logging=True, compat={"should_drop_params": False, "should_convert_params": False})
+        provider = config["providers"]["openai"]
+        provider["keys"].append(dict(provider["keys"][0], name="third", value="sk-adaptive-third", id="third-key"))
+        provider["network_config"]["max_retries"] = 0
+
+    with application(binary, pool, lambda base: base) as fixture:
+        port = fixture.args.port
+        total = 0
+        for size in (3, 2, 1):
+            if size < 3:
+                removed = "third-key" if size == 2 else "healthy-key"
+                admin(port, "providers/openai/keys/" + removed, method="DELETE")
+            for mode, stream, pin, state, outcome in itertools.product(
+                ("none", "off", "active"), (False, True), (False, True),
+                ("reasoning", "compaction", "mixed", "future"), ("once", "all", "invalid", 401, 429, 503, "receipt", "unknown", "partial")
+            ):
+                mixed = outcome not in ("once", "all", "invalid")
+                if mixed and (pin or size == 1 or outcome == "partial" and not stream):
+                    continue
+                total += 1
+                context = size, mode, stream, pin, state, outcome
+                session = f"synthetic-{total}"
+                payload = history(session, "decision", stream, "")
+                if state != "reasoning":
+                    kind = "future" if state == "future" else "compaction"
+                    payload["input"][:0 if state == "mixed" else 1] = [
+                        {"type": kind, "id": "cmp_17", "encrypted_content": "checkpoint"}
+                    ]
+                headers = {} if mode == "none" else {"x-bf-session-id": session}
+                if mode == "off":
+                    headers["x-bf-session-affinity"] = "off"
+                if pin:
+                    headers["x-bf-api-key-id"] = "failure-key"
+                capacity = 1 if pin else size
+                fixture.requests.clear()
+                fixture.outcomes.clear()
+                if mixed:
+                    fixture.outcomes.extend(["reject"] * (capacity - 1) + [outcome])
+                elif outcome == "invalid":
+                    fixture.outcomes.append(outcome)
+                else:
+                    fixture.outcomes.extend(["reject"] * (capacity if outcome == "all" else 1))
+                reply = request(port, "/v1/responses", payload, headers)
+                received = list(fixture.requests)
+                count = {"invalid": 1, "once": min(capacity, 2), "all": capacity}.get(outcome, capacity)
+                tried = [r["key"] for r in received[:count]]
+                if len(set(tried)) != count or pin and tried != ["failure"]:
+                    raise AssertionError((context, "wrong rotation", tried))
+                if any(r["body"]["input"] != payload["input"] for r in received[:count]):
+                    raise AssertionError((context, "lost original before trying the pool"))
+                success = outcome == "once" and count == 2
+                refused = outcome in ("all", 401, 429, 503) or outcome == "once" and count == 1
+                if refused and mode != "active" and state in ("reasoning", "mixed"):
+                    # Native recovery can detach reasoning and the provider's
+                    # item IDs. It must keep the actual tool call and receipt.
+                    def work(messages):
+                        return [{k: v for k, v in msg.items() if k not in ("id", "status")} if msg["type"] == "function_call"
+                                else msg for msg in messages]
+
+                    expected = [i for i in payload["input"] if i.get("type") != "reasoning"]
+                    if len(received) != count + 1 or received[-1]["key"] not in tried[:count - int(mixed)] or work(received[-1]["body"]["input"]) != work(expected):
+                        raise AssertionError((context, "invalid recovery", tried, len(received)))
+                    count += 1
+                    success = True
+                if len(received) != count or useful(reply, "continued safely", stream) != success:
+                    raise AssertionError((context, "wrong outcome", tried, len(received), reply[0]))
+                if not success and not mixed and (reply[0] != 400 or ("export" in reply[1]) != refused):
+                    raise AssertionError((context, "no recovery guidance"))
+    print("Ownership and recovery cases", total, flush=True)
+
+
 def placed(call, eligible, model, field, value, counting):
     path, body = call
     if path.split("/")[1] not in eligible or not path.split(":")[0].endswith("/models/" + model):
@@ -538,6 +614,7 @@ def main():
             elif case[3:5] == (3, True):
                 mutations += challenge(case, calls, reply)
         print(json.dumps({"seed": args.seed, "cases": len(cases), "mutations": mutations, "errors": errors}), flush=True)
+    ownership(args.binary)
     prefix_replay(args.binary)
     return int(bool(placements(args.binary) or errors))
 
