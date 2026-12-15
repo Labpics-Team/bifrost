@@ -5032,6 +5032,9 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
+	}
 
 	// capModel is the canonical model string used only for capability/version
 	// lookups; the wire Model below stays exactly as the caller sent it.

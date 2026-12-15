@@ -322,11 +322,7 @@ func (provider *BedrockMantleProvider) Responses(ctx *schemas.BifrostContext, ke
 
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-		chatResponse, bifrostErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-		if bifrostErr != nil {
-			return nil, bifrostErr
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, canonicalModel, "responses")
@@ -393,8 +389,7 @@ func (provider *BedrockMantleProvider) ResponsesStream(ctx *schemas.BifrostConte
 
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, canonicalModel, "responses")

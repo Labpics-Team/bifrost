@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -14,6 +15,7 @@ type direction struct {
 	provider   schemas.ModelProvider
 	model      string
 	score      float64
+	inflight   int
 	lastResort float64 // Used only when no direction has ordinary weight.
 	latency    float64
 	due        *condition
@@ -22,6 +24,11 @@ type direction struct {
 	known      bool
 	denied     bool
 }
+
+func (d direction) weight() float64 {
+	return d.score * loadFactor(d.inflight)
+}
+
 type probeContextKey struct{}
 
 // Provider admission has no key identity. Configured weights and native
@@ -180,6 +187,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.lastResort = c.lastResortScoreLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
+			d.inflight = r.Inflight
 			if c.recoveryDueLocked(r, now) {
 				d.recover = r
 			}
@@ -201,47 +209,73 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, measured := 0, 0
-	total, latency, unheldScore := 0.0, 0.0, 0.0
-	for _, key := range keys {
-		if key.Enabled != nil && !*key.Enabled || keyID != "" && key.ID != keyID ||
-			restricted && !slices.Contains(keyIDs, key.ID) || !c.supports(provider, key, model) {
-			continue
-		}
-		count++
-		id := routeID{provider, model, key.ID}
-		weight := c.healthScoreLocked(id, now, 0)
-		total += weight
-		if r := c.routes[id]; r != nil {
-			if weight > 0 && r.LatencyMS > 0 {
-				latency += r.LatencyMS
-				measured++
-			}
-			if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastObserved.Before(d.recover.LastObserved)) {
-				d.recover = r
-			}
-		}
-		// Health may rank a route last without establishing a credential
-		// refusal. Keep that distinction for native affinity and fail-open.
-		h := c.holdLocked(id, now)
-		fallbackScore := c.lastResortScoreLocked(id, now)
-		if h == nil {
-			unheldScore += fallbackScore
-		} else {
-			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
-				d.due = h
+	eligible := func(key schemas.Key) bool {
+		return (key.Enabled == nil || *key.Enabled) && (keyID == "" || key.ID == keyID) &&
+			(!restricted || slices.Contains(keyIDs, key.ID)) && c.supports(provider, key, model)
+	}
+	adaptive := c.config.load().RouteSelectionEnabled
+	// Match SelectKey's static pool, including its uniform fallback when
+	// all unheld weights are zero. Scaling keeps large finite weights safe.
+	maxWeight := 0.0
+	if !adaptive {
+		for _, key := range keys {
+			if eligible(key) {
+				maxWeight = max(maxWeight, c.configuredWeightLocked(routeID{provider, model, key.ID}, key.Weight, now))
 			}
 		}
 	}
-	if count > 0 {
-		d.eligible = true
-		d.score = total / float64(count)
-		d.lastResort = unheldScore / float64(count)
-		// Comparing the inverse first-response latency is relative across the
-		// providers serving this same requested model, including aliases.
-		if measured > 0 {
-			d.latency = latency / float64(measured)
+	usable, unheld, measured := 0.0, 0.0, 0.0
+	for _, key := range keys {
+		if !eligible(key) {
+			continue
 		}
+		d.eligible = true
+		id := routeID{provider, model, key.ID}
+		if h := c.holdLocked(id, now); h != nil {
+			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+				d.due = h
+			}
+			continue
+		}
+		share := 1.0
+		if maxWeight > 0 {
+			share = c.configuredWeightLocked(id, key.Weight, now) / maxWeight
+			if share == 0 {
+				continue
+			}
+		}
+		// A provider check cannot observe a key static selection will skip.
+		r := c.routes[id]
+		if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastObserved.Before(d.recover.LastObserved)) {
+			d.recover = r
+		}
+		// A temporary cooldown still allows affinity and native fail-open.
+		unheld += share
+		d.lastResort += share * c.lastResortScoreLocked(id, now)
+		score := c.healthScoreLocked(id, now, 0)
+		if adaptive && score == 0 {
+			continue
+		}
+		usable += share
+		d.score += share * score
+		if r != nil {
+			d.inflight += r.Inflight
+			if score > 0 && r.LatencyMS > 0 {
+				d.latency += share * r.LatencyMS
+				measured += share
+			}
+		}
+	}
+	// Keys can share an upstream quota. Average usable health but count
+	// each outstanding attempt once across the provider/model.
+	if usable > 0 {
+		d.score /= usable
+	}
+	if unheld > 0 {
+		d.lastResort /= unheld
+	}
+	if measured > 0 {
+		d.latency /= measured
 	}
 	return d
 }
@@ -319,7 +353,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			directions[i].score *= latencyFactor(directions[i].latency / baseline)
 		}
 	}
-	// Shuffle only equal scores so a new key/provider starts with a fair share.
+	// Break ties for fallback and check order.
 	rand.Shuffle(len(directions), func(i, j int) { directions[i], directions[j] = directions[j], directions[i] })
 	slices.SortStableFunc(directions, func(a, b direction) int {
 		switch {
@@ -339,18 +373,17 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		if len(directions) == 0 {
 			return nil
 		}
-		selected.Provider, selected.Model = directions[0].provider, directions[0].model
+		// Ranking orders fallbacks. Sharing the primary keeps a small
+		// difference in latency or past failures from starving a provider.
+		weight := direction.weight
 		if directions[0].score == 0 {
-			// All directions are currently failed. Native fail-open
-			// still dispatches one primary. Prefer possible capacity
-			// over a confirmed hard refusal, without adding fallbacks
-			// or changing a named-provider request.
-			if at := weightedIndex(directions, func(d direction) float64 { return d.lastResort }); at >= 0 {
-				selected.Provider, selected.Model = directions[at].provider, directions[at].model
-			}
+			weight = func(d direction) float64 { return d.lastResort }
 		}
-		// Bifrost ranks providers, but distributes traffic across keys.
-		// Due checks below are the exception to the healthiest-provider pick.
+		at := weightedIndex(directions, weight, c.draw())
+		if at < 0 {
+			at = 0 // Even an entirely held pool keeps its native fail-open attempt.
+		}
+		selected.Provider, selected.Model = directions[at].provider, directions[at].model
 		// A due hold, failure cooldown or stale unhealthy observation gets one real recheck,
 		// with healthy directions behind it. Only adaptive key selection or
 		// a held-key check may reserve a particular credential.
@@ -361,7 +394,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 				break
 			}
 		}
-	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 {
+	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 && !bifrost.RequiresSessionPlacement(ctx, req) {
 		checking = c.reserveProbe(ctx, current)
 		if !checking {
 			if cfg.RerouteTarget == "fallbacks" {
@@ -411,7 +444,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			continue
 		}
 		if prune {
-			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 {
+			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 && !bifrost.RequiresSessionPlacement(ctx, req) {
 				continue
 			}
 		}
@@ -421,7 +454,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		for _, d := range directions {
 			// Native affinity must still see a temporarily degraded session
 			// route. A health preference does not invalidate its continuation.
-			if d.score > 0 || schemas.IsSessionAffinityActive(ctx) && d.lastResort > 0 {
+			if d.score > 0 || schemas.IsSessionAffinityActive(ctx) && (d.lastResort > 0 || d.due != nil && bifrost.RequiresSessionPlacement(ctx, req)) {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
 			}
 		}

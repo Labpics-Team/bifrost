@@ -4,7 +4,7 @@ description: "Preserve a conversation's successful placement while using eligibl
 icon: "link"
 ---
 
-Session affinity, also called session stickiness, keeps a session on what served it before. A session is a conversation, an agent run, or any group of requests that share a session ID. Routing still decides which providers and keys a request may use; the session only decides which of them is tried first.
+Session affinity, also called session stickiness, keeps a session on what served it before. A session is a conversation, an agent run, or any group of requests that share a session ID. Routing still decides which providers and keys a request may use; the session can express a preference or identify where required state lives.
 
 It runs for every request that carries a session ID and works with every routing engine: routing rules, virtual key load balancing, the model catalog, and Adaptive Load Balancing. Coding harnesses such as Claude Code, Codex CLI, and OpenCode get it with no configuration, because Bifrost adopts the session header they already send.
 
@@ -36,7 +36,7 @@ Parallel requests with the same session ID and governance identity share a bindi
 
 ### Provider level
 
-When the caller asks for a bare model (`gpt-4o`) and routing offers more than one provider for it, the route that last served the session, provider and model together, is tried first, as long as routing still offers that exact route. A chain that offers the same provider on a different model does not offer it: the binding is dropped and the routing decision stands. Routing engines build the chain of providers; affinity reorders that chain, and nothing else. A provider that routing excluded, for budget, rate limits, model allowance, or health, is never brought back by a session.
+When the caller asks for a bare model (`gpt-4o`) and routing offers more than one provider for it, the route that last served the session, provider and model together, is tried first, as long as routing still offers that exact route. A chain that offers the same provider on a different model does not offer it: a self-contained request can bind afresh. A continuation that requires the old placement fails if that placement is unavailable. Routing engines build the chain of providers; affinity reorders that chain, and nothing else. A provider that routing excluded, for budget, rate limits, model allowance, or health, is never brought back by a session.
 
 The binding is keyed by what the caller asked for, so a session that asks for `gpt-4o` and later for `gpt-4o-mini` holds one binding per model.
 
@@ -50,15 +50,23 @@ A request that pins one of the routed provider's keys, by ID (`x-bf-api-key-id`)
 
 Within the provider that serves the request, the key that last served the session for that provider and model is used again while it stays in the eligible pool. The pool is what key selection would otherwise choose from: the keys enabled for the provider that allow the model.
 
-A provider with a single key has nothing to choose, so primary requests do not follow or refresh its key binding. They still check for a binding to a key that left the pool, remove that observed binding, and can establish a new one when served. A fallback records the binding before dispatch and updates it on success if that version is still current. Adding a second key makes an existing eligible binding useful for selection and successful refresh; new sessions can use either key.
+A provider with a single key has nothing to choose, so self-contained primary requests do not follow or refresh its key binding. They still check for a binding to a key that left the pool, remove that observed binding, and can establish a new one when served. A fallback records the binding before dispatch and updates it on success if that version is still current. Adding a second key makes an existing eligible binding useful for selection and successful refresh; new sessions can use either key.
 
-A key that leaves the pool, because it was disabled, removed, or stopped allowing the model, loses its binding and a key is picked normally.
+A self-contained request can replace a key that was disabled, removed, or stopped allowing the model.
 
 A portable typed Chat or Responses request that followed native affinity can retry its key once after a temporary rate limit, when attempts remain and the wait fits. The wait uses the selected key's provider hint and native backoff, bounded by the maximum backoff and remaining request deadline. A repeated rate limit or a hint outside that wait budget releases the preference to ordinary eligible-key selection. This consumes the configured retry budget; it grants no extra attempt. Explicit pins and custom affinity policies retain their existing contract.
 
-Decoded encrypted or signed reasoning, stored resource references, hosted tools and provider-native extensions keep the existing same-key retry behavior. Ordinary function and custom tools, plain reasoning text and cache-control fields do not by themselves require a fixed credential. Raw or large-payload passthrough bodies have unknown portability and are also excluded from the bounded migration policy.
+### Continuing stored or signed history
 
-A temporary limit on the followed primary key preserves a binding when the unchanged request has decoded continuity-sensitive state and no route serves. It does not extend the TTL. An uninterpreted raw body alone is not evidence for this preservation. Credential rejection and configured provider fallback still follow their native policies; accepting a request elsewhere does not establish that its state survived a change of key, account, model or provider.
+A stored response ID or conversation needs a route that can carry the reference. A conversion to a stateless API fails before sending a prompt without its history. Within an active session, decoded signatures, encrypted reasoning and references to provider resources also constrain the request. The gateway retries temporary failures in place. It returns a refusal if that placement cannot serve, without stripping history, rotating to an unrelated key or trying another provider. A due check can revalidate the original key.
+
+A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers its provider, model and managed key under a hash scoped to the caller, session, requested model and response ID. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
+
+Ordinary function declarations, plain reasoning text and cache-control fields alone do not require a fixed credential. Unknown extensions, raw bodies and large payloads stay outside the bounded migration policy. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
+
+A local cache hit cannot bind or refresh a provider or key. A continuation requiring its placement skips local response caching, including similarity search.
+
+Once an injected tool has run, the gateway does not restart the original request on a fallback. Agent continuations keep the serving route and key.
 
 ## Lifecycle of a binding
 
@@ -75,19 +83,19 @@ The transitions below apply only while the binding version observed by the reque
 | Bound key rejected outright (credential, quota, model access, retired model, region), a sibling key on the same provider served | TTL refreshed | Moved to the sibling key that served |
 | Served by the first provider on the caller's direct key | Written or refreshed (bare model only) | Not written |
 | Served on a pinned key (`x-bf-api-key-id`, `x-bf-api-key`, or a routing-rule pin) | Follows the provider-level rules above; the pin stays with its provider | Primary: written only if none exists. Fallback: updates the binding version captured before dispatch |
-| The followed primary key rate-limited an unchanged request with decoded continuity-sensitive state; no route served | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
+| A continuation requiring its placement failed | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
 | Other failure after following the binding              | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
 | Cancelled by the caller after following the binding    | Unchanged, the failure is not the provider's                           | Unchanged                                                            |
 | Request failed on every attempt without following a binding | Untouched                                                              | Untouched                                                            |
 | Request refused by governance before routing           | Untouched                                                              | Untouched                                                            |
-| Bound route not in the chain routing built (provider and model) | Deleted, the routing decision stands, the next served request rebinds  | Unchanged                                                            |
-| Bound key not in the eligible pool                     | Unchanged                                                              | Deleted, a key is picked normally, the next served request rebinds   |
+| Self-contained request lost its bound route | Deleted, the routing decision stands, the next served request rebinds  | Unchanged                                                            |
+| Self-contained request lost its eligible key                     | Unchanged                                                              | Deleted, a key is picked normally, the next served request rebinds   |
 | TTL expires                                            | Gone; an old in-flight outcome cannot revive it                        | Gone; a fresh served request can bind again                          |
 | Request sent with `x-bf-session-affinity: off`         | Neither read nor written                                               | Neither read nor written                                             |
 
 A [direct key](/providers/request-options#direct-api-key) is tried only on the first provider of the chain; fallback providers run on their configured keys. A fallback that served such a request therefore says nothing about where the caller's key works, and binding the session to it would send the caller's key to that provider first on the next request. When the first provider serves on the caller's key, the session binds that provider but no key: the caller's key is not one of the pool's, so a key binding naming it could never be followed.
 
-A request refused by governance outright, because its credential is inactive or expired, or because the provider or model it asked for is not allowed, is refused before any routing engine builds a chain. Affinity never sees it, so the session keeps whatever binding it had. Revoking a session's access to the provider it is bound to therefore leaves that binding in the trail until it expires, even though no request can follow it. Narrowing access instead, so routing still offers some other provider, deletes the binding on the next request and rebinds the session to whatever serves it.
+A request refused by governance outright, because its credential is inactive or expired, or because the provider or model it asked for is not allowed, is refused before any routing engine builds a chain. Affinity never sees it, so the session keeps whatever binding it had. Revoking a session's access to the provider it is bound to therefore leaves that binding in the trail until it expires, even though no request can follow it. A self-contained request can rebind after access narrows. A required placement never overrides access.
 
 The TTL defaults to one hour and can be set per request with `x-bf-session-ttl` (a duration string such as `30m`, or a number of seconds). A successful outcome refreshes the binding only if its observed version is still current. An in-flight request does not reserve the TTL: a late outcome cannot extend a newer binding or revive an expired one.
 
@@ -100,11 +108,11 @@ An outcome can change only the binding version its request observed. The first u
 Affinity runs after every routing engine has had its say, and again inside each provider attempt when a key is chosen:
 
 1. The routing plugin evaluates routing rules and, for virtual keys with provider configs, load balances across the weighted providers.
-2. Adaptive routing ranks eligible providers by observed performance. Access rules and confirmed refusals constrain which placements remain usable.
+2. Adaptive routing shares free requests across eligible providers by observed performance and load. Access rules and confirmed refusals constrain which placements remain usable.
 3. The model catalog resolver fills in a provider for a bare model that nothing above resolved, with the other catalog providers as fallbacks.
 4. **Session affinity, provider level**: the bound provider moves to the front of the chain if it is in it.
 5. For each attempt, the key pool is built for the provider and filtered, then **session affinity, key level** reuses the bound key if it is in the pool.
-6. Fallbacks run in the resulting order when an attempt fails.
+6. Eligible fallbacks run in order when restarting the request is safe.
 
 | Routing engine                        | What it decides                                                                  | What the session changes                                                                                                                                                  |
 | ------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

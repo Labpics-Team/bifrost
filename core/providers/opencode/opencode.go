@@ -208,11 +208,7 @@ func (p *opencodeProvider) ChatCompletionStream(ctx *schemas.BifrostContext, pos
 // Responses performs a responses request to the Opencode API.
 func (p *opencodeProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	if p.fallbackResponsesToChat {
-		chatResponse, err := p.ChatCompletion(ctx, key, request.ToChatRequest())
-		if err != nil {
-			return nil, err
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, p.ChatCompletion)
 	}
 
 	return openai.HandleOpenAIResponsesRequest(
@@ -235,14 +231,7 @@ func (p *opencodeProvider) Responses(ctx *schemas.BifrostContext, key schemas.Ke
 // ResponsesStream performs a streaming responses request to the Opencode API.
 func (p *opencodeProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if p.fallbackResponsesToChat {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return p.ChatCompletionStream(
-			ctx,
-			postHookRunner,
-			postHookSpanFinalizer,
-			key,
-			request.ToChatRequest(),
-		)
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, p.ChatCompletionStream)
 	}
 
 	return openai.HandleOpenAIResponsesStreaming(

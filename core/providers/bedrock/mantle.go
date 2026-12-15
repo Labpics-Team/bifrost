@@ -233,11 +233,7 @@ func (provider *BedrockProvider) mantleResponses(
 ) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-		chatResponse, bifrostErr := provider.mantleChatCompletions(ctx, key, request.ToChatRequest())
-		if bifrostErr != nil {
-			return nil, bifrostErr
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.mantleChatCompletions)
 	}
 
 	region := resolveBedrockRegion(ctx, key, request.Model)
@@ -281,8 +277,7 @@ func (provider *BedrockProvider) mantleResponsesStream(
 ) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.mantleChatCompletionsStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.mantleChatCompletionsStream)
 	}
 
 	region := resolveBedrockRegion(ctx, key, request.Model)

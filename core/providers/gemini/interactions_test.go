@@ -537,6 +537,28 @@ func TestGeminiResponsesPreviousResponseIDUsesInteractions(t *testing.T) {
 	assert.Nil(t, resp.ProviderJob, "a run that finished in the foreground is billed on its own row")
 }
 
+func TestGeminiResponsesRejectsStoredConversation(t *testing.T) {
+	server, calls := newInteractionsTestServer(t, "application/json", func(interactionsCall) string { return "{}" })
+	provider := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL}}, nil)
+	key := schemas.Key{Value: schemas.SecretVar{Val: "test-key"}, Models: []string{"*"}}
+	for _, interactions := range []bool{false, true} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, interactions)
+		_, err := provider.Responses(ctx, key, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-3.8-flash",
+			Input:    []schemas.ResponsesMessage{interactionsUserText("Continue.")},
+			Params: &schemas.ResponsesParameters{Conversation: &schemas.ResponsesResponseConversation{
+				ResponsesResponseConversationStruct: &schemas.ResponsesResponseConversationStruct{ID: "conv_prev"},
+			}},
+		})
+		require.NotNil(t, err)
+		require.Equal(t, schemas.Ptr(http.StatusBadRequest), err.StatusCode)
+		require.Contains(t, err.Error.Message, "conversation")
+	}
+	require.Empty(t, *calls)
+}
+
 // TestGeminiResponsesBackgroundRecordsJob pins billing for a background run: the create reports
 // the run on ProviderJob so job accounting settles it once it ends.
 func TestGeminiResponsesBackgroundRecordsJob(t *testing.T) {

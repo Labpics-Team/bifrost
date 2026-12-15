@@ -2,6 +2,9 @@ package adaptive
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -263,13 +266,28 @@ func TestAdaptiveNativeAffinityRespectsConfiguredKeyWeightsMode(t *testing.T) {
 // Exercise the native hook order: provider routing, route affinity, key affinity,
 // selection, then observation of the key that actually served the request.
 func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
+	t.Run("a zero-weight key cannot redirect a check to a recently failed sibling", func(t *testing.T) {
+		c, _, keys := staticProviderRecovery(t)
+		// Only a is due, but b is the only key a provider check could reach.
+		observe(c, "p1", "m", "b", responseError(503))
+		ctx := testContext()
+		req := routeRequest("")
+		if err := c.Route(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if p, _, _ := req.GetRequestFields(); p != "p2" || ctx.Value(probeContextKey{}) != nil {
+			t.Fatalf("zero-weight key diverted traffic from the healthy provider to %s", p)
+		}
+		if key, err := c.SelectKey(ctx, keys, "p1", "m"); err != nil || key.ID != "b" {
+			t.Fatalf("static selection changed during cooldown: %s %v", key.ID, err)
+		}
+	})
 	for _, tc := range []struct {
-		name                     string
-		sticky, zeroWeight, held bool
+		name string
+		held bool
 	}{
-		{name: "session binding", sticky: true},
-		{name: "configured weights", zeroWeight: true},
-		{name: "held key check", sticky: true, zeroWeight: true, held: true},
+		{name: "session binding"},
+		{name: "held key check", held: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := providerController()
@@ -280,7 +298,7 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			}
 			keys := append([]schemas.Key(nil), testKeys...)
 			keys[0].Weight, keys[1].Weight = 1, 1
-			if tc.zeroWeight {
+			if tc.held {
 				keys[0].Weight = 0
 			}
 			c.SetCatalog(c.providers,
@@ -308,13 +326,11 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			ctx := testContext()
 			ctx.SetValue(schemas.BifrostContextKeySessionID, "provider-recovery-static-keys")
 			p1 := schemas.Route{Provider: "p1", Model: "m"}
-			if tc.sticky {
-				if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m"), bifrost.RouteStateValue(p1), time.Hour); err != nil {
-					t.Fatal(err)
-				}
-				if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m"), "b", time.Hour); err != nil {
-					t.Fatal(err)
-				}
+			if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindRoute, "", "m"), bifrost.RouteStateValue(p1), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "p1", "m"), "b", time.Hour); err != nil {
+				t.Fatal(err)
 			}
 			req := routeRequest("")
 			if err := c.Route(ctx, req); err != nil {
@@ -330,16 +346,13 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 				t.Fatalf("provider recovery was starved: %+v", resolved)
 			}
 			key, bound := affinity.ResolveKey(ctx, "p1", "m", keys)
-			if !bound {
-				key, err = c.SelectKey(ctx, keys, "p1", "m")
-				if err != nil {
-					t.Fatal(err)
-				}
+			if !bound || key.ID != "b" {
+				t.Fatal("a recovery check displaced the session's key")
 			}
 			want := "b"
 			if tc.held {
-				if !bound || key.ID != "b" || ctx.Value(probeContextKey{}) != nil {
-					t.Fatal("held sibling displaced warm key or retained its unused reservation")
+				if ctx.Value(probeContextKey{}) != nil {
+					t.Fatal("held sibling retained its unused reservation")
 				}
 				if c.holdLocked(routeID{"p1", "m", "a"}, *now) == nil {
 					t.Fatal("skipped check released the actual hold")
@@ -369,18 +382,8 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			}
 			defer attempt.End()
 
-			pick := func(want schemas.ModelProvider) {
-				t.Helper()
-				req := routeRequest("")
-				if err := c.Route(testContext(), req); err != nil {
-					t.Fatal(err)
-				}
-				if got, _, _ := req.GetRequestFields(); got != want {
-					t.Fatalf("selected provider %s, want %s", got, want)
-				}
-			}
 			for range 10 {
-				pick("p2")
+				requireRecoveryCheck(t, c, testContext(), false)
 			}
 			attempt.Observe(&schemas.BifrostResponse{}, nil)
 			attempt.End()
@@ -394,12 +397,92 @@ func TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection(t *testing.T) {
 			if after.Samples != before.Samples || after.LastSeen != before.LastSeen || after.ErrorRate != before.ErrorRate {
 				t.Fatal("an outcome on b changed health observations for a")
 			}
-			pick("p2")
+			requireRecoveryCheck(t, c, testContext(), false)
 			*now = now.Add(29 * time.Second)
-			pick("p2")
+			requireRecoveryCheck(t, c, testContext(), false)
 			*now = now.Add(2 * time.Second)
-			pick("p1")
+			requireRecoveryCheck(t, c, testContext(), true)
 		})
+	}
+}
+
+func TestAdaptivePlacedReplayRechecksItsOwnKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp_done","object":"response","model":"m","status":"completed","output":[]}`)
+	}))
+	defer server.Close()
+	account := &distributionAccount{
+		keys: []schemas.Key{
+			{ID: "a", Name: "A", Value: *schemas.NewSecretVar("fixture-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+			{ID: "b", Name: "B", Value: *schemas.NewSecretVar("fixture-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+		},
+		config: schemas.ProviderConfig{
+			NetworkConfig:            schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 5},
+			ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 1},
+		},
+	}
+	kv, err := kvstore.New(kvstore.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kv.Close()
+	c, now := testController()
+	c.SetCatalog(func(string) []schemas.ModelProvider { return []schemas.ModelProvider{schemas.OpenAI} }, account.GetKeysForProvider,
+		func(schemas.ModelProvider, schemas.Key, string) bool { return true })
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: account, KVStore: kv, Logger: logger, LLMPlugins: []schemas.LLMPlugin{distributionRouter{c}},
+		KeySelector: c.SelectKey, ProviderAttemptObserver: c, SessionAffinity: c.SessionAffinity(bifrost.NewSessionAffinity(kv, logger)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	hold := func(id string) {
+		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: schemas.OpenAI, ProviderRevision: c.providerRevisions[schemas.OpenAI], Model: "m", KeyID: id})
+		a.Observe(nil, responseError(401))
+		a.End()
+	}
+	request := func(provider schemas.ModelProvider, placed bool, want string) {
+		t.Helper()
+		ctx := testContext()
+		defer ctx.Cancel()
+		ctx.SetValue(schemas.BifrostContextKeySessionID, "recover")
+		if err := kv.SetWithTTL(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, string(schemas.OpenAI), "m"), "a", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "m",
+			Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("continue")}}}}
+		if placed {
+			req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_stored")}
+		}
+		_, e := client.ResponsesRequest(ctx, req)
+		key, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
+		if (e == nil) != (want != "") || key != want {
+			t.Fatalf("provider=%q placed=%v key=%q error=%v, want key=%q", provider, placed, key, e, want)
+		}
+	}
+	hold("a")
+	request(schemas.OpenAI, true, "")   // Too early to recheck a.
+	request(schemas.OpenAI, false, "b") // A portable turn can use b.
+	*now = now.Add(time.Minute)
+	request(schemas.OpenAI, true, "a") // A named provider skips adaptive route selection.
+	hold("a")
+	*now = now.Add(time.Minute)
+	request("", true, "a") // Adaptive routing has already reserved a.
+
+	hold("a")
+	hold("b")
+	*now = now.Add(time.Minute)
+	other := testContext()
+	if !c.reserveCondition(other, routeID{schemas.OpenAI, "m", "a"}) {
+		t.Fatal("fixture could not reserve a")
+	}
+	lease := other.Value(probeContextKey{}).(probeReservation)
+	request("", true, "") // Cannot take another request's check or try b.
+	if !c.reservationCurrentLocked(lease, *now) || !c.reserveCondition(testContext(), routeID{schemas.OpenAI, "m", "b"}) {
+		t.Fatal("blocked continuation stole a or stranded b's unused check")
 	}
 }
 

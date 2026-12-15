@@ -198,6 +198,62 @@ func TestCacheIdentityPreservesEffectiveExtraParameters(t *testing.T) {
 	}
 }
 
+func TestPlacedContinuationBypassesResponseCache(t *testing.T) {
+	var sends atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		response := identityTestChatResponse(fmt.Sprint(sends.Add(1))).ChatResponse
+		response.Model = "gpt-4o-mini"
+		response.Choices[0].FinishReason = schemas.Ptr("stop")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer upstream.Close()
+	store := newObservableStore()
+	plugin := identityScopeTestPlugin(t, store, `{"provider":"openai","embedding_model":"text-embedding-3-small","dimension":3}`)
+	plugin.SetEmbeddingRequestExecutor(func(*schemas.BifrostContext, *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		t.Error("provider-owned continuation requested an embedding")
+		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "unexpected embedding"}}
+	})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: nativeReplayAccount{upstream.URL}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	for i, turn := range []struct {
+		mode   CacheType
+		placed bool
+		hit    bool
+	}{
+		{CacheTypeDirect, false, false},
+		{CacheTypeDirect, true, false},
+		{CacheTypeSemantic, true, false},
+		{CacheTypeDirect, false, true},
+	} {
+		ctx := CreateContextWithCacheKeyAndType(t, "continuation", turn.mode)
+		ctx.SetValue(schemas.BifrostContextKeySessionID, "session")
+		req := identityTestChatRequest("continue", nil).ChatRequest
+		if turn.placed {
+			req.Params = &schemas.ChatParameters{Container: &schemas.ChatContainer{ContainerStr: schemas.Ptr("container-1")}}
+		}
+		response, callErr := client.ChatCompletionRequest(ctx, req)
+		plugin.WaitForPendingOperations()
+		ctx.Cancel()
+		if callErr != nil || response == nil {
+			t.Fatalf("turn %d failed: %v", i, callErr)
+		}
+		debug := response.ExtraFields.CacheDebug
+		if turn.placed && debug != nil || !turn.placed && (debug == nil || debug.CacheHit != turn.hit) {
+			t.Fatalf("turn %d cache result: %+v", i, debug)
+		}
+	}
+	if sends.Load() != 3 || len(store.addIDs) != 1 {
+		t.Fatalf("got %d provider calls and %d writes, want 3 and 1", sends.Load(), len(store.addIDs))
+	}
+}
+
 func TestStoredResponseExtraParameterReachesProviderEveryTime(t *testing.T) {
 	var sends atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

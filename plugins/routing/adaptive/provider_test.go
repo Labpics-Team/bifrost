@@ -62,6 +62,14 @@ func TestAdaptiveProviderRedirectAndFallbackPin(t *testing.T) {
 	cfg.RerouteTarget = "fallbacks"
 	c.Apply(cfg)
 	failProvider(c, "p1")
+	continuation := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+		Provider: "p1", Model: "m", Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_stored")},
+		Fallbacks: []schemas.Fallback{{Provider: "p2", Model: "other", KeyID: "a"}},
+	}}
+	c.Route(testContext(), continuation)
+	if p, m, _ := continuation.GetRequestFields(); p != "p1" || m != "m" {
+		t.Fatalf("adaptive redirect moved stored history to %s/%s", p, m)
+	}
 	r := routeRequest("p1", schemas.Fallback{Provider: "p2", Model: "other", KeyID: "a"})
 	ctx := testContext()
 	c.Route(ctx, r)
@@ -412,12 +420,16 @@ func TestAdaptiveProviderRecoveryPreservesNativeRouting(t *testing.T) {
 			defer attempt.End()
 
 			other := routeRequest(provider)
-			if err := c.Route(testContext(), other); err != nil {
+			otherCtx := testContext()
+			if err := c.Route(otherCtx, other); err != nil {
 				t.Fatal(err)
 			}
 			p, _, fallbacks = other.GetRequestFields()
-			if provider == "" && (p != "p2" || len(fallbacks) != 1 || fallbacks[0].Provider != "p1") {
-				t.Fatalf("ordinary traffic lost the healthiest provider or usable recovery fallback: %s %+v", p, fallbacks)
+			if otherCtx.Value(probeContextKey{}) != nil {
+				t.Fatal("parallel request took a second recovery lease")
+			}
+			if provider == "" && (len(fallbacks) != 1 || fallbacks[0].Provider == p) {
+				t.Fatalf("ordinary traffic lost a usable provider: %s %+v", p, fallbacks)
 			}
 			if provider != "" && (p != "p1" || len(fallbacks) != 0) {
 				t.Fatalf("recovering named provider was redirected or given unrequested fallbacks: %s %+v", p, fallbacks)
@@ -774,31 +786,21 @@ func TestAdaptiveRecoveryObservationUsesOneLiveLease(t *testing.T) {
 	observe(c, "p1", "m", "a", responseError(503))
 	observe(c, "p2", "m", "a", nil)
 	*now = now.Add(31 * time.Second)
-	pick := func(ctx *schemas.BifrostContext, want schemas.ModelProvider) {
-		t.Helper()
-		req := routeRequest("")
-		if err := c.Route(ctx, req); err != nil {
-			t.Fatal(err)
-		}
-		if got, _, _ := req.GetRequestFields(); got != want {
-			t.Fatalf("selected %s, want %s", got, want)
-		}
-	}
 	check := testContext()
-	pick(check, "p1")
+	requireRecoveryCheck(t, c, check, true)
 	for range 10 {
-		pick(testContext(), "p2")
+		requireRecoveryCheck(t, c, testContext(), false)
 	}
 	key, err := c.SelectKey(check, keys, "p1", "m")
 	if err != nil {
 		t.Fatal(err)
 	}
 	observeWithContext(c, check, "p1", "m", key.ID, nil)
-	pick(testContext(), "p2")
+	requireRecoveryCheck(t, c, testContext(), false)
 	*now = now.Add(29 * time.Second)
-	pick(testContext(), "p2")
+	requireRecoveryCheck(t, c, testContext(), false)
 	*now = now.Add(2 * time.Second)
-	pick(testContext(), "p1")
+	requireRecoveryCheck(t, c, testContext(), true)
 }
 
 func TestAdaptiveIgnoredAttemptsDoNotPostponeRecovery(t *testing.T) {
@@ -844,53 +846,11 @@ func TestAdaptiveIgnoredAttemptsDoNotPostponeRecovery(t *testing.T) {
 			if err != nil || key.ID != "a" {
 				t.Fatalf("recheck did not select the stale key: %s %v", key.ID, err)
 			}
-			parallel := routeRequest("")
-			if err := c.Route(testContext(), parallel); err != nil {
-				t.Fatal(err)
-			}
-			if provider, _, _ := parallel.GetRequestFields(); provider != "p2" {
-				t.Fatalf("stale observation admitted a second recovery check: %s", provider)
-			}
+			requireRecoveryCheck(t, c, testContext(), false)
 			observeWithContext(c, ctx, "p1", "m", key.ID, nil)
 			*now = now.Add(20 * time.Second)
-			fresh := routeRequest("")
-			if err := c.Route(testContext(), fresh); err != nil {
-				t.Fatal(err)
-			}
-			if provider, _, _ := fresh.GetRequestFields(); provider != "p2" {
-				t.Fatalf("completed observation did not restart the recovery interval: %s", provider)
-			}
+			requireRecoveryCheck(t, c, testContext(), false)
 		})
-	}
-}
-
-func TestAdaptiveChoosesHealthiestProviderAndWeightsKeys(t *testing.T) {
-	c, _ := providerController()
-	for _, key := range testKeys {
-		observe(c, "p1", "m", key.ID, responseError(503))
-		observe(c, "p2", "m", key.ID, nil)
-	}
-	for range 100 {
-		req := routeRequest("")
-		if err := c.Route(testContext(), req); err != nil {
-			t.Fatal(err)
-		}
-		p, _, f := req.GetRequestFields()
-		if p != "p2" || len(f) != 1 || f[0].Provider != "p1" {
-			t.Fatalf("healthiest provider not selected: %s %+v", p, f)
-		}
-	}
-	// Unlike provider ranking, usable keys keep a share of traffic.
-	chosen := map[string]int{}
-	for range 500 {
-		k, err := c.SelectKey(testContext(), testKeys, "p1", "m")
-		if err != nil {
-			t.Fatal(err)
-		}
-		chosen[k.ID]++
-	}
-	if chosen["a"] == 0 || chosen["b"] == 0 {
-		t.Fatalf("usable key starved: %v", chosen)
 	}
 }
 
@@ -916,14 +876,20 @@ func staticProviderRecovery(t *testing.T) (*Controller, *time.Time, []schemas.Ke
 	return c, now, keys
 }
 
-func requireRecoveryProvider(t *testing.T, c *Controller, ctx *schemas.BifrostContext, want schemas.ModelProvider) {
+// A provider can receive ordinary traffic while its priority check is leased.
+func requireRecoveryCheck(t *testing.T, c *Controller, ctx *schemas.BifrostContext, want bool) {
 	t.Helper()
 	req := routeRequest("")
 	if err := c.Route(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := req.GetRequestFields(); got != want {
-		t.Fatalf("selected %s, want %s", got, want)
+	p, model, fallbacks := req.GetRequestFields()
+	lease, checking := ctx.Value(probeContextKey{}).(probeReservation)
+	if checking != want || checking && (p != "p1" || lease.Provider != p || lease.Model != model) {
+		t.Fatalf("selected %s/%s with lease %+v, want p1 check=%t", p, model, lease, want)
+	}
+	if p != "p2" && (len(fallbacks) != 1 || fallbacks[0].Provider != "p2") {
+		t.Fatalf("healthy alternative lost: %s %+v", p, fallbacks)
 	}
 }
 
@@ -941,9 +907,32 @@ func beginStaticRecoveryAttempt(t *testing.T, c *Controller, ctx *schemas.Bifros
 }
 
 func TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission(t *testing.T) {
+	t.Run("zero weight and last resort", func(t *testing.T) {
+		c, _, keys := staticProviderRecovery(t)
+		observe(c, "p1", "m", "a", nil)
+		observe(c, "p1", "m", "b", responseError(503))
+		// Static selection still sends requests to b during its cooldown.
+		// A success on a zero-weight sibling cannot mask that failure.
+		ctx := testContext()
+		if d := c.direction(ctx, nil, "p1", "m", ""); d.score != 0 || d.lastResort == 0 {
+			t.Fatalf("zero-weight key changed ordinary availability: %+v", d)
+		}
+		if k, err := c.SelectKey(ctx, keys, "p1", "m"); err != nil || k.ID != "b" {
+			t.Fatalf("configured key lost: %s %v", k.ID, err)
+		}
+		// Once b is held, the only unheld key can serve again.
+		observe(c, "p1", "m", "b", responseError(401))
+		if d := c.direction(ctx, nil, "p1", "m", ""); d.score == 0 {
+			t.Fatal("provider lost its only available key")
+		}
+		if k, err := c.SelectKey(ctx, keys, "p1", "m"); err != nil || k.ID != "a" {
+			t.Fatalf("only unheld key lost: %s %v", k.ID, err)
+		}
+	})
+
 	c, now, keys := staticProviderRecovery(t)
 	ctx := testContext()
-	requireRecoveryProvider(t, c, ctx, "p1")
+	requireRecoveryCheck(t, c, ctx, true)
 	a := beginStaticRecoveryAttempt(t, c, ctx, keys)
 	defer a.End()
 
@@ -951,10 +940,11 @@ func TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission(t *testing.T) {
 	results := make(chan error, 8)
 	for range cap(results) {
 		go func() {
+			ctx := testContext()
 			req := routeRequest("")
-			err := c.Route(testContext(), req)
-			if got, _, _ := req.GetRequestFields(); err == nil && got != "p2" {
-				err = fmt.Errorf("active provider check admitted another request to %s", got)
+			err := c.Route(ctx, req)
+			if lease := ctx.Value(probeContextKey{}); err == nil && lease != nil {
+				err = fmt.Errorf("active provider check admitted another check: %+v", lease)
 			}
 			results <- err
 		}()
@@ -979,23 +969,23 @@ func TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission(t *testing.T) {
 	if got := status["b"]; got.Samples != 4 || got.ErrorRate >= 1 || got.State != "recovering" || got.Inflight != 0 {
 		t.Fatalf("actual static key did not receive its successful observation: %+v", got)
 	}
-	requireRecoveryProvider(t, c, testContext(), "p2")
+	requireRecoveryCheck(t, c, testContext(), false)
 	*now = now.Add(29 * time.Second)
-	requireRecoveryProvider(t, c, testContext(), "p2")
+	requireRecoveryCheck(t, c, testContext(), false)
 	*now = now.Add(2 * time.Second)
-	requireRecoveryProvider(t, c, testContext(), "p1")
+	requireRecoveryCheck(t, c, testContext(), true)
 }
 
 func TestAdaptiveProviderRecoveryStaleCompletionKeepsNewAdmission(t *testing.T) {
 	c, now, keys := staticProviderRecovery(t)
 	oldCtx := testContext()
-	requireRecoveryProvider(t, c, oldCtx, "p1")
+	requireRecoveryCheck(t, c, oldCtx, true)
 	old := beginStaticRecoveryAttempt(t, c, oldCtx, keys)
 	defer old.End()
 
 	*now = now.Add(5*time.Minute + time.Second)
 	currentCtx := testContext()
-	requireRecoveryProvider(t, c, currentCtx, "p1")
+	requireRecoveryCheck(t, c, currentCtx, true)
 	current := beginStaticRecoveryAttempt(t, c, currentCtx, keys)
 	defer current.End()
 	old.Observe(&schemas.BifrostResponse{}, nil)
@@ -1004,10 +994,10 @@ func TestAdaptiveProviderRecoveryStaleCompletionKeepsNewAdmission(t *testing.T) 
 	// A stale completion must not turn the new five-minute admission into
 	// a thirty-second cooldown while the replacement call is still running.
 	*now = now.Add(31 * time.Second)
-	requireRecoveryProvider(t, c, testContext(), "p2")
+	requireRecoveryCheck(t, c, testContext(), false)
 	current.End()
 	*now = now.Add(31 * time.Second)
-	requireRecoveryProvider(t, c, testContext(), "p1")
+	requireRecoveryCheck(t, c, testContext(), true)
 }
 
 func TestAdaptiveProviderRecoveryAbandonedAttemptReleasesAdmission(t *testing.T) {
@@ -1017,7 +1007,7 @@ func TestAdaptiveProviderRecoveryAbandonedAttemptReleasesAdmission(t *testing.T)
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
-			requireRecoveryProvider(t, c, ctx, "p1")
+			requireRecoveryCheck(t, c, ctx, true)
 			info := schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "b", KeyName: "B"}
 			switch name {
 			case "empty model":
@@ -1046,11 +1036,11 @@ func TestAdaptiveProviderRecoveryAbandonedAttemptReleasesAdmission(t *testing.T)
 					a.End()
 				}
 			}
-			requireRecoveryProvider(t, c, testContext(), "p2")
+			requireRecoveryCheck(t, c, testContext(), false)
 			*now = now.Add(31 * time.Second)
 			// A fallback on another provider/model may still be running.
 			// It must release the original admission at dispatch, not at End.
-			requireRecoveryProvider(t, c, testContext(), "p1")
+			requireRecoveryCheck(t, c, testContext(), true)
 			observed := 0
 			for _, row := range c.Status() {
 				if row.Provider != "p1" || row.Model != "m" {

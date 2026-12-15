@@ -10,7 +10,8 @@ type Route struct {
 	KeyID    string
 }
 
-// RouteOutcome is how a request ended.
+// RouteOutcome is how a request ended. A plugin that answered locally
+// leaves both Served and Err nil. No provider or key served that request.
 type RouteOutcome struct {
 	// Served is the route that answered, nil when no route did.
 	Served *Route
@@ -61,8 +62,8 @@ type SessionAffinity interface {
 	// to ordinary key selection. A pool of one key is offered too, so a binding to a key that
 	// left the pool can be dropped; its answer is ignored, since that one key is used.
 	// A returned key is tried first. Native affinity may yield a portable request after
-	// one short rate-limit retry. Opaque replay and custom policies keep the key until
-	// an outright credential, quota or model-access refusal.
+	// one short rate-limit retry. A continuation tied to a stored resource or
+	// signed history cannot move just because another key serves the model.
 	ResolveKey(ctx *BifrostContext, provider ModelProvider, model string, eligible []Key) (key Key, ok bool)
 	// Observe is told how the request ended, once: for a unary request when its response is
 	// in, for a stream once the upstream has accepted it and started streaming.

@@ -14,7 +14,7 @@ import (
 )
 
 func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
-	const response = `{"id":"resp_b","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg_b","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	const response = `{"id":"resp_b","store":true,"object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg_b","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	for _, stream := range []bool{false, true} {
 		name := "unary"
 		if stream {
@@ -32,8 +32,10 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 					writeJSON(w, 429, `{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`)
 					return
 				}
-				hitsB.Add(1)
-				if stream {
+				if hitsB.Add(1) == 2 && gjson.GetBytes(body, "previous_response_id").String() != "resp_b" {
+					t.Error("continuation lost its stored response ID")
+				}
+				if gjson.GetBytes(body, "stream").Bool() {
 					sseHandler(`{"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"item_id":"msg_b","delta":"ok"}`, `{"type":"response.completed","sequence_number":1,"response":`+response+`}`)(w, r)
 				} else {
 					writeJSON(w, 200, response)
@@ -88,6 +90,20 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 			key, _ := SessionStateString(kv, binding)
 			if requestErr != nil || output != "ok" || hitsA.Load() != 2 || hitsB.Load() != 1 || key != "b" {
 				t.Fatalf("output=%q error=%v attempts=%d/%d binding=%q", output, requestErr, hitsA.Load(), hitsB.Load(), key)
+			}
+			// A parallel branch moved back to A. The response itself still lives
+			// on B, and continuing that branch must not take A's preference away.
+			if err := kv.SetWithTTL(binding, "a", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			next := scenarioRequest(schemas.OpenAI, "m", nil).ToResponsesRequest()
+			next.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_b")}
+			if _, err := client.ResponsesRequest(sessionCtx(name), next); err != nil || hitsA.Load() != 2 || hitsB.Load() != 2 {
+				t.Fatalf("stored branch sent to wrong key: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
+			}
+			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "m", "a")
+			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), "m", &schemas.BifrostRequest{ResponsesRequest: next}); owner.Provider != "" {
+				t.Fatal("response placement leaked across sessions")
 			}
 		})
 	}
@@ -183,5 +199,27 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSessionToolReferences(t *testing.T) {
+	ctx := sessionCtx("tool-turn")
+	defer ctx.Cancel()
+	args := []string{}
+	call := &schemas.ResponsesToolMessage{EncryptedFunctionArgs: &args}
+	request := scenarioRequest(schemas.OpenAI, "m", nil).ToResponsesRequest()
+	request.Input = append(request.Input, schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageType("function_call")), ResponsesToolMessage: call})
+	req := &schemas.BifrostRequest{ResponsesRequest: request}
+	if RequiresSessionPlacement(ctx, req) {
+		t.Fatal("empty list of encrypted arguments pinned a portable call")
+	}
+	args = append(args, "protected")
+	if !RequiresSessionPlacement(ctx, req) {
+		t.Fatal("encrypted function arguments became portable")
+	}
+	call.EncryptedFunctionArgs = nil
+	call.Output = &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{FileID: schemas.Ptr("file_session")}}}
+	if !RequiresSessionPlacement(ctx, req) {
+		t.Fatal("file reference inside tool output became portable")
 	}
 }

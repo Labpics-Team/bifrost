@@ -5920,22 +5920,7 @@ func (bifrost *Bifrost) getProviderByKey(providerKey schemas.ModelProvider) sche
 // succeed. Chains the caller or a routing config named keep falling back on any error.
 // The extra cost is one bool load on the first fallback, and classification only on that path.
 func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, primaryErr *schemas.BifrostError) bool {
-	// If no primary error, we succeeded
-	if primaryErr == nil {
-		bifrost.logger.Debug("no primary error, we should not try fallbacks")
-		return false
-	}
-
-	// Handle request cancellation
-	if primaryErr.Error != nil && primaryErr.Error.Type != nil && *primaryErr.Error.Type == schemas.RequestCancelled {
-		bifrost.logger.Debug("request cancelled, we should not try fallbacks")
-		return false
-	}
-
-	// Check if this is a short-circuit error that doesn't allow fallbacks
-	// Note: AllowFallbacks = nil is treated as true (allow fallbacks by default)
-	if primaryErr.AllowFallbacks != nil && !*primaryErr.AllowFallbacks {
-		bifrost.logger.Debug("allowFallbacks is false, we should not try fallbacks")
+	if !shouldContinueWithFallbacks(ctx, primaryErr) {
 		return false
 	}
 
@@ -6091,24 +6076,12 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 	return &fallbackReq
 }
 
-// shouldContinueWithFallbacks processes errors from fallback attempts
-// Returns true if we should continue with more fallbacks, false if we should stop
-func (bifrost *Bifrost) shouldContinueWithFallbacks(fallback schemas.Fallback, fallbackErr *schemas.BifrostError) bool {
-	if fallbackErr == nil {
-		return false
-	}
-
-	if fallbackErr.Error != nil && fallbackErr.Error.Type != nil && *fallbackErr.Error.Type == schemas.RequestCancelled {
-		return false
-	}
-
-	// Check if it was a short-circuit error that doesn't allow fallbacks
-	if fallbackErr.AllowFallbacks != nil && !*fallbackErr.AllowFallbacks {
-		return false
-	}
-
-	bifrost.logger.Debug("Fallback provider %s failed: %s", fallback.Provider, fallbackErr.GetErrorString())
-	return true
+// Every fallback restarts the original request, so it would repeat a tool
+// already run on the primary or on any earlier fallback.
+func shouldContinueWithFallbacks(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
+	return err != nil && !cancelledByCaller(err) &&
+		(err.AllowFallbacks == nil || *err.AllowFallbacks) &&
+		(ctx == nil || ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) != true)
 }
 
 // populateLatencyExtraFields stamps upstream and overhead onto resp's ExtraFields,
@@ -6216,6 +6189,11 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	var served *schemas.Route
 	servedFallback := false
 	defer func() {
+		if served != nil && resp != nil && resp.ResponsesResponse != nil {
+			placement := *served
+			placement.KeyID, _ = ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
+			bifrost.rememberStoredResponse(ctx, requested.Model, placement, resp.ResponsesResponse)
+		}
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
 	if continuation == nil {
@@ -6246,6 +6224,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	}
 
 	// Try the primary provider first
+	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6268,7 +6247,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	// The session has the last word on the chain the hooks produced.
-	bifrost.resolveSessionRoute(ctx, requested, req)
+	placementErr := bifrost.resolveSessionRoute(ctx, requested, req)
 	bifrost.endCoreSpan(setupSpan)
 	// "miscellaneous" phase: pre-dispatch glue (field re-read + validation) on no other
 	// span. Closed before tryRequest so pipeline-pre stays a separate bucket.
@@ -6277,7 +6256,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	provider, model, fallbacks = req.GetRequestFields()
 	// Empty provider/model after PreRequestHook means no plugin
 	// could pick a provider for this model — the caller's input is unresolvable.
-	validateErr := validateRequestAfterPreRequestHooks(req)
+	validateErr := placementErr
+	if validateErr == nil {
+		validateErr = validateRequestAfterPreRequestHooks(req)
+	}
 	bifrost.endCoreSpan(preDispatchSpan)
 	if validateErr != nil {
 		// Returning before tryRequest skips the downstream log drain, so flush
@@ -6379,7 +6361,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if !shouldContinueWithFallbacks(ctx, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6426,6 +6408,11 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	req.SetProvider(servedRoute.Provider)
 	req.SetModel(servedRoute.Model)
 	req.SetFallbacks(nil)
+	// A tool result belongs to the turn that requested it, even when a
+	// fallback served turn one and native affinity has no binding there.
+	keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
+	owner := schemas.Route{Provider: servedRoute.Provider, Model: servedRoute.Model, KeyID: keyID}
+	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: placedInput, reference: owner})
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
 	result, bifrostErr := bifrost.tryRequest(ctx, req)
@@ -6482,6 +6469,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, time.Now())
 
 	// Try the primary provider first
+	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6497,7 +6485,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	preReqPipeline.RunPreRequestHooks(ctx, req)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	// The session has the last word on the chain the hooks produced.
-	bifrost.resolveSessionRoute(ctx, requested, req)
+	placementErr := bifrost.resolveSessionRoute(ctx, requested, req)
 	// "miscellaneous" phase: pre-dispatch glue (field re-read + validation) on no other
 	// span. Mirrors handleRequest so streaming classifies this cost too.
 	preDispatchSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
@@ -6505,7 +6493,10 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	provider, model, fallbacks = req.GetRequestFields()
 	// Empty provider after PreRequestHook means no plugin
 	// could pick a provider for this model — the caller's input is unresolvable.
-	validateErr := validateRequestAfterPreRequestHooks(req)
+	validateErr := placementErr
+	if validateErr == nil {
+		validateErr = validateRequestAfterPreRequestHooks(req)
+	}
 	bifrost.endCoreSpan(preDispatchSpan)
 	if validateErr != nil {
 		// Returning before tryStreamRequest skips the downstream log drain, so
@@ -6628,7 +6619,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
 		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		if !shouldContinueWithFallbacks(ctx, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6711,6 +6702,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
+			markLocalAnswer(ctx)
 			return resp, nil
 		}
 		// Handle short-circuit with error
@@ -6726,6 +6718,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
+			markLocalAnswer(ctx)
 			return resp, nil
 		}
 	}
@@ -7017,6 +7010,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
+			markLocalAnswer(ctx)
 			return newBifrostMessageChan(resp), nil
 		}
 		// Handle short-circuit with stream
@@ -7105,6 +7099,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				}
 			}()
 
+			markLocalAnswer(ctx)
 			return outputStream, nil
 		}
 		// Handle short-circuit with error
@@ -7120,6 +7115,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
+			markLocalAnswer(ctx)
 			return newBifrostMessageChan(resp), nil
 		}
 	}
@@ -7475,11 +7471,6 @@ func executeRequestWithRetries[T any](
 		if thinkingBindingErr != nil {
 			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
 		}
-		// A 429 on the rewritten recovery says nothing about the replay's availability.
-		// In raw mode the rewrite changes the wire, not the decoded Input.
-		if bifrostError != nil && recovery == nil {
-			rememberEncryptedReplayRateLimit(ctx, providerKey, model, req, bifrostError)
-		}
 		if attempts <= 0 {
 			return
 		}
@@ -7514,6 +7505,7 @@ func executeRequestWithRetries[T any](
 	// A live native preference gets one bounded same-key retry before ordinary
 	// selection can use its siblings. This spends the existing retry budget.
 	preferredSessionKey := sessionRetryKey(ctx, providerKey, model, req)
+	placed := IsPlacedReplay(ctx)
 	rentedSessionKey := false
 	var nextBackoff time.Duration
 	// The class each dead key died of, so exhaustion can tell an account problem (every
@@ -8086,7 +8078,12 @@ func executeRequestWithRetries[T any](
 		// Without a key provider there is nothing to rotate to, so the failure earns only
 		// the same-key retry it has always earned.
 		shouldRetry := class == schemas.FailureClassTransient || isPerKeyFailure
-		if keyProvider == nil {
+		if placed {
+			// A stored turn or signature is not transferable just because another
+			// key serves this model. Honor temporary retries on this same key.
+			isPerKeyFailure = false
+			shouldRetry = class == schemas.FailureClassTransient || class == schemas.FailureClassRateLimit
+		} else if keyProvider == nil {
 			shouldRetry = retriesWithoutRotation(bifrostError, class)
 		}
 
@@ -8150,7 +8147,7 @@ func executeRequestWithRetries[T any](
 		lastWasEncryptedContentStrip = false
 		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
 		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
-		if !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
+		if !placed && !shouldRetry && recovery == nil && req != nil && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) {
 			original := *req
 			if stripUnverifiableReasoning(ctx, req) {
 				recovery = &reasoningRecovery{keyID: currentKey.ID, original: original, stripped: *req}
@@ -8170,7 +8167,7 @@ func executeRequestWithRetries[T any](
 		// thinking.block_binding "drop_block" (see shouldRetryThinkingWithDropBlock). The flag on
 		// the context is what the provider builders read, for this request only.
 		lastWasThinkingDropBlockRetry = false
-		if !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+		if !placed && !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
 			thinkingBindingErr = bifrostError
 			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
 			lastWasThinkingDropBlockRetry = true
@@ -8779,10 +8776,19 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						continue
 					}
 
+					resolution, _ := req.Context.Value(sessionAffinityResolvedKey).(sessionResolution)
+					owner := resolution.reference.KeyID
+					if resolution.scope == placedInput && (resolution.unavailable || canRotate && resolution.keyID != "" ||
+						owner != "" && (canRotate || len(supportedKeys) == 0 || supportedKeys[0].ID != owner)) {
+						// The native key was removed, or the eligibility decorator
+						// declined it. Never replay state on a random sibling.
+						bifrost.sendWorkerError(req, *providerUtils.NewBifrostBadRequestError("The credential that served this session is unavailable for its stored history. Restore access or send a self-contained request."))
+						continue
+					}
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
 					} else if !canRotate {
-						// Pins and opaque replay keep their key until a permanent refusal.
+						// A placed replay cannot walk to a different credential.
 						// A native session with portable input starts on its warm key, then
 						// lets the retry loop's bounded rent yield to ordinary selection.
 						fixedKey := supportedKeys[0]
@@ -8948,6 +8954,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if result != nil {
 						result.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
 						result.PopulateRoutingInfo(perAttemptRoutingInfo)
+						if event := result.ResponsesStreamResponse; event != nil && event.Type == schemas.ResponsesStreamResponseTypeCompleted && err == nil {
+							placement := schemas.Route{Provider: perAttemptRoutingInfo.Provider, Model: perAttemptRoutingInfo.Model, KeyID: k.ID}
+							bifrost.rememberStoredResponse(ctx, perAttemptRoutingInfo.RequestedModel, placement, event.Response)
+						}
 					}
 					if err != nil {
 						err.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
@@ -9039,7 +9049,6 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// An earlier attempt with injected tools may have switched passthrough off;
 				// this attempt decides afresh from the caller's settings.
 				restoreAnthropicPassthroughAfterInjectedTools(req.Context)
-				req.Context.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 				// Disable Anthropic raw-body passthrough when this attempt's provider/model isn't Anthropic-native.
 				clearAnthropicPassthroughForNonNativeProvider(req.Context, baseProvider, resolvedModel)
 				// Disable it too when this attempt's provider has no native structured outputs.
@@ -9868,19 +9877,15 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
-		chatRequest := preparedRequest.ToChatRequest()
-		if chatRequest != nil {
-			chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, chatRequest)
-			if bifrostError != nil {
-				return nil, bifrostError
-			}
-			responsesResponse := chatCompletionResponse.ToBifrostResponsesResponse()
-			responsesResponse.BackfillParams(original)
-			// RawResponse is still the chat body; integrations must not echo it as Responses.
-			responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
-			providerUtils.RestoreResponsesToolCalls(preparedRequest, responsesResponse)
-			return responsesResponse, nil
+		response, err := providerUtils.ResponsesViaChat(ctx, key, preparedRequest, provider.ChatCompletion)
+		if err != nil {
+			return nil, err
 		}
+		response.BackfillParams(original)
+		// RawResponse is still the chat body; integrations must not echo it as Responses.
+		response.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+		providerUtils.RestoreResponsesToolCalls(preparedRequest, response)
+		return response, nil
 	}
 	responsesResponse, bifrostError := provider.Responses(ctx, key, preparedRequest)
 	if bifrostError != nil {
@@ -9924,13 +9929,7 @@ func (bifrost *Bifrost) dispatchResponsesStream(ctx *schemas.BifrostContext, pro
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
-		chatRequest := preparedRequest.ToChatRequest()
-		if chatRequest != nil {
-			// The providers' chat streaming handler re-assembles Responses events from the
-			// chat chunks when this flag is set, so the caller still gets a Responses stream.
-			ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-			return provider.ChatCompletionStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, chatRequest)
-		}
+		return providerUtils.ResponsesStreamViaChat(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest, provider.ChatCompletionStream)
 	}
 	// The prepared request carries the alias map; the wrapped runner restores the
 	// caller's tool names on every chunk before the post hooks see it.
@@ -12165,17 +12164,21 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Explicit key ID takes priority over key name — pin to that key, no rotation.
 	if ctx != nil {
-		if keyID, ok := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); ok {
-			if keyID = strings.TrimSpace(keyID); keyID != "" {
-				for _, key := range supportedKeys {
-					if key.ID == keyID {
-						logExplicitKeySelection(ctx, key, providerKey)
-						bifrost.resolvePinnedFallbackKey(ctx, providerKey, model, key)
-						return []schemas.Key{key}, false, nil
-					}
-				}
-				return nil, false, fmt.Errorf("no supported key found with id %q for provider: %v and model: %s", keyID, providerKey, model)
+		keyID, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
+		if agentContinuationRoute(ctx) != nil {
+			if r, ok := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); ok && r.reference.KeyID != "" {
+				keyID = r.reference.KeyID
 			}
+		}
+		if keyID = strings.TrimSpace(keyID); keyID != "" {
+			for _, key := range supportedKeys {
+				if key.ID == keyID {
+					logExplicitKeySelection(ctx, key, providerKey)
+					bifrost.resolvePinnedFallbackKey(ctx, providerKey, model, key)
+					return []schemas.Key{key}, false, nil
+				}
+			}
+			return nil, false, fmt.Errorf("no supported key found with id %q for provider: %v and model: %s", keyID, providerKey, model)
 		}
 		if keyName, ok := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string); ok {
 			if keyName = strings.TrimSpace(keyName); keyName != "" {

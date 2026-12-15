@@ -300,11 +300,7 @@ func (p *githubCopilotProvider) Responses(ctx *schemas.BifrostContext, key schem
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	caps := schemas.ResolveModelCaps(p.GetProviderKey(), canonicalModel)
 	if !caps.SupportsResponsesEndpoint(schemas.IsOpenAIModelFamily(ctx, canonicalModel)) {
-		chatResponse, bErr := p.ChatCompletion(ctx, key, request.ToChatRequest())
-		if bErr != nil {
-			return nil, bErr
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, p.ChatCompletion)
 	}
 
 	creds, bErr := resolveCredentials(ctx, key, p.exchangeClient, p.networkConfig.BaseURL, p.logger)
@@ -363,8 +359,7 @@ func (p *githubCopilotProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	caps := schemas.ResolveModelCaps(p.GetProviderKey(), canonicalModel)
 	if !caps.SupportsResponsesEndpoint(schemas.IsOpenAIModelFamily(ctx, canonicalModel)) {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return p.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, p.ChatCompletionStream)
 	}
 
 	creds, bErr := resolveCredentials(ctx, key, p.exchangeClient, p.networkConfig.BaseURL, p.logger)

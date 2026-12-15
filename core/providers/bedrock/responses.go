@@ -2588,6 +2588,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
+	}
 
 	// capModel is the canonical model used only for Anthropic capability gating
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)

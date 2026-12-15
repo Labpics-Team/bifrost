@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"bytes"
 	"strings"
 	"time"
 
@@ -37,25 +38,75 @@ func sessionRetryKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider
 	default:
 		return ""
 	}
-	if hasOpaqueSessionState(req) {
+	if resolved.scope != portableInput {
 		return ""
 	}
 	return resolved.keyID
 }
 
-// Inspect the carriers core already preserves, without rewriting or copying a
-// conversation. Cache-control and plain reasoning text are not opaque state.
-func hasOpaqueSessionState(req *schemas.BifrostRequest) bool {
+// A provider extension of unknown meaning is not proof of a reference. Keep
+// its key preference, but only actual state constrains the whole route.
+type replayScope uint8
+
+const (
+	portableInput replayScope = iota
+	unknownInput
+	placedInput
+)
+
+// RequiresSessionPlacement lets a routing hook preserve a named destination
+// when changing it could sever a continuation before affinity can run.
+func RequiresSessionPlacement(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	return replayOf(ctx, req) == placedInput
+}
+
+func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
 	if req == nil {
-		return false
+		return portableInput
 	}
-	if r := req.ResponsesRequest; r != nil && r.Params != nil {
-		if nonempty(r.Params.PreviousResponseID) || r.Params.Conversation != nil || len(r.Params.ExtraParams) != 0 {
-			return true
-		}
+	scope := portableInput
+	r := req.ResponsesRequest
+	if r == nil {
+		r = req.CountTokensRequest
+	}
+	if req.CompactionRequest != nil && nonempty(req.CompactionRequest.PreviousResponseID) {
+		return placedInput
+	}
+	if r.UsesStoredContext() {
+		return placedInput
+	}
+	if !schemas.IsSessionAffinityActive(ctx) {
+		return portableInput
+	}
+	if r != nil && r.Params != nil {
+		scope = extensionScope(r.Params.ExtraParams)
 		for _, tool := range r.Params.Tools {
-			if tool.Type != schemas.ResponsesToolTypeFunction && tool.Type != schemas.ResponsesToolTypeCustom {
-				return true
+			if tool.ResponsesToolFileSearch != nil && len(tool.VectorStoreIDs) != 0 ||
+				tool.ResponsesToolImageGeneration != nil && tool.InputImageMask != nil && nonempty(tool.InputImageMask.FileID) {
+				return placedInput
+			}
+			if t := tool.ResponsesToolShell; t != nil && t.Environment != nil && (nonempty(t.Environment.ContainerID) || len(t.Environment.FileIDs) != 0) {
+				return placedInput
+			}
+			if t := tool.ResponsesToolCodeInterpreter; t != nil {
+				switch v := t.Container.(type) {
+				case string:
+					if v != "" && v != "auto" {
+						return placedInput
+					}
+				case map[string]any:
+					files, _ := v["file_ids"].([]any)
+					ids, _ := v["file_ids"].([]string)
+					if id, _ := v["id"].(string); id != "" || len(files)+len(ids) > 0 {
+						return placedInput
+					}
+				}
+			}
+			switch tool.Type {
+			case schemas.ResponsesToolTypeFunction, schemas.ResponsesToolTypeCustom, schemas.ResponsesToolTypeNamespace,
+				schemas.ResponsesToolTypeLocalShell, schemas.ResponsesToolTypeApplyPatch, schemas.ResponsesToolTypeToolSearch:
+			default:
+				scope = max(scope, unknownInput)
 			}
 		}
 	}
@@ -64,35 +115,31 @@ func hasOpaqueSessionState(req *schemas.BifrostRequest) bool {
 			m := &(*input)[i]
 			switch responsesItemType(m) {
 			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+			case "item_reference", "compaction", "code_interpreter_call", "file_search_call":
+				return placedInput
 			default:
-				return true // Native tool/resource history stays on its current placement.
+				scope = max(scope, unknownInput)
 			}
 			if isReasoningReference(m) || len(m.ProviderNativeParts) != 0 {
-				return true
+				return placedInput
 			}
 			if m.ResponsesReasoning != nil && nonempty(m.EncryptedContent) {
-				return true
+				return placedInput
 			}
-			if m.ResponsesToolMessage != nil && signatureID(m.CallID) {
-				return true
-			}
-			if m.Content != nil {
-				for _, block := range m.Content.ContentBlocks {
-					if nonempty(block.Signature) || nonempty(block.EncryptedContent) || nonempty(block.FileID) || block.ResponsesOutputMessageContentCompaction != nil {
-						return true
-					}
-				}
+			if m.Content != nil && hasPlacedBlocks(m.Content.ContentBlocks) || hasPlacedToolState(m.ResponsesToolMessage) {
+				return placedInput
 			}
 		}
 	}
 	if req.ChatRequest != nil {
 		if p := req.ChatRequest.Params; p != nil {
-			if p.Container != nil || len(p.ExtraParams) != 0 {
-				return true
+			scope = max(scope, extensionScope(p.ExtraParams))
+			if c := p.Container; c != nil && (nonempty(c.ContainerStr) || c.ContainerObject != nil && nonempty(c.ContainerObject.ID)) {
+				return placedInput
 			}
 			for _, tool := range p.Tools {
 				if tool.Type != schemas.ChatToolTypeFunction && tool.Type != schemas.ChatToolTypeCustom {
-					return true
+					scope = max(scope, unknownInput)
 				}
 			}
 		}
@@ -100,32 +147,82 @@ func hasOpaqueSessionState(req *schemas.BifrostRequest) bool {
 			if m.Content != nil {
 				for _, block := range m.Content.ContentBlocks {
 					if block.File != nil && nonempty(block.File.FileID) || block.ImageURLStruct != nil && nonempty(block.ImageURLStruct.FileID) {
-						return true
+						return placedInput
 					}
 				}
 			}
 			if m.ChatToolMessage != nil && signatureID(m.ToolCallID) {
-				return true
+				return placedInput
 			}
 			if m.ChatAssistantMessage == nil {
 				continue
 			}
 			if m.Audio != nil && m.Audio.ID != "" {
-				return true
+				return placedInput
 			}
 			for _, detail := range m.ReasoningDetails {
 				if nonempty(detail.Signature) || nonempty(detail.Data) {
-					return true
+					return placedInput
 				}
 			}
 			for _, call := range m.ToolCalls {
-				if signatureID(call.ID) || nonempty(call.ThoughtSignature) || len(call.ExtraContent) != 0 {
-					return true
+				extra := bytes.TrimSpace(call.ExtraContent)
+				if signatureID(call.ID) || nonempty(call.ThoughtSignature) ||
+					len(extra) != 0 && !bytes.Equal(extra, []byte("{}")) && !bytes.Equal(extra, []byte("null")) {
+					return placedInput
 				}
 			}
 		}
 	}
+	return scope
+}
+
+func hasPlacedBlocks(blocks []schemas.ResponsesMessageContentBlock) bool {
+	for i := range blocks {
+		b := &blocks[i]
+		if nonempty(b.Signature) || nonempty(b.EncryptedContent) || nonempty(b.FileID) || b.ResponsesOutputMessageContentCompaction != nil {
+			return true
+		}
+	}
 	return false
+}
+
+func hasPlacedToolState(t *schemas.ResponsesToolMessage) bool {
+	if t == nil {
+		return false
+	}
+	if signatureID(t.CallID) || t.EncryptedFunctionArgs != nil && len(*t.EncryptedFunctionArgs) != 0 ||
+		t.Output != nil && (hasPlacedBlocks(t.Output.ResponsesFunctionToolCallOutputBlocks) ||
+			t.Output.ResponsesComputerToolCallOutput != nil && nonempty(t.Output.ResponsesComputerToolCallOutput.FileID)) ||
+		t.ResponsesAdvisorCall != nil && nonempty(t.ResponsesAdvisorCall.EncryptedContent) ||
+		t.ResponsesShellCall != nil && t.Environment != nil && nonempty(t.Environment.ContainerID) {
+		return true
+	}
+	if t.Action != nil && t.Action.ResponsesWebSearchToolCallAction != nil {
+		for _, source := range t.Action.ResponsesWebSearchToolCallAction.Sources {
+			if nonempty(source.EncryptedContent) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extensionScope(extra map[string]any) replayScope {
+	scope := portableInput
+	for field, value := range extra {
+		if value == nil {
+			continue
+		}
+		switch field {
+		case "cached_content", "cachedContent", "continuation_token", "environment_id", "container", "previous_response_id", "conversation":
+			return placedInput
+		case "cache_control", "stop", "seed", "top_p", "top_k", "speed", "response_schema":
+		default:
+			scope = unknownInput
+		}
+	}
+	return scope
 }
 
 func nonempty(s *string) bool { return s != nil && *s != "" }

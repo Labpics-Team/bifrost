@@ -774,6 +774,66 @@ func TestResponses_RoutesSonarFamilyToChatCompletions(t *testing.T) {
 	}
 }
 
+// The same adapter chooses Chat or Responses by model. A continuation must either
+// reach the native endpoint intact or fail before a history-free request goes out.
+func TestResponsesStoredContext(t *testing.T) {
+	for _, tc := range []struct{ field, id string }{
+		{"previous_response_id", "resp_prev"},
+		{"conversation", "conv_prev"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/responses" {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var fields map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || string(fields[tc.field]) != `"`+tc.id+`"` {
+					t.Errorf("lost %s on native route: %s (%v)", tc.field, fields[tc.field], err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"id":"resp_next","object":"response","model":"openai/gpt-5.4","status":"completed","output":[]}`)
+			}))
+			defer server.Close()
+			provider := newTestProvider(t, server.URL)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Perplexity,
+				Model:    "sonar",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue.")},
+				}},
+				Params: &schemas.ResponsesParameters{},
+			}
+			if tc.field == "conversation" {
+				req.Params.Conversation = &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: &tc.id}
+			} else {
+				req.Params.PreviousResponseID = &tc.id
+			}
+			for _, stream := range []bool{false, true} {
+				var err *schemas.BifrostError
+				if stream {
+					_, err = provider.ResponsesStream(ctx, nil, nil, newTestKey(), req)
+				} else {
+					_, err = provider.Responses(ctx, newTestKey(), req)
+				}
+				if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusBadRequest || !err.IsBifrostError {
+					t.Fatalf("stream=%v: expected local 400, got %v", stream, err)
+				}
+			}
+			if ctx.Value(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback) == true {
+				t.Fatal("rejected conversion left the context in chat mode")
+			}
+			req.Model = "openai/gpt-5.4"
+			if resp, err := provider.Responses(ctx, newTestKey(), req); err != nil || resp == nil || resp.ID == nil || *resp.ID != "resp_next" {
+				t.Fatalf("native Responses failed: %v, %v", resp, err)
+			}
+		})
+	}
+}
+
 // TestDecision_PostsToDecisionsAndTakesIDFromHeader pins the native call: the request goes
 // to /v1/decisions with Bearer auth, and the id comes from x-request-id since the body has none.
 func TestDecision_PostsToDecisionsAndTakesIDFromHeader(t *testing.T) {

@@ -146,6 +146,9 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 	if bifrostReq == nil {
 		return nil, nil
 	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
+	}
 
 	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
 

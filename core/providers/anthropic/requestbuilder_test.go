@@ -72,6 +72,21 @@ func TestSafeguardsRequestBuilders(t *testing.T) {
 	}
 }
 
+func TestBuildAnthropicResponsesRequestBodyRejectsStoredContext(t *testing.T) {
+	for _, params := range []*schemas.ResponsesParameters{
+		{PreviousResponseID: schemas.Ptr("resp_prev")},
+		{Conversation: &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("conv_prev")}},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		body, err := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic, Model: "claude-sonnet-4-5", Input: makeSimpleInput("Continue."), Params: params,
+		}, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		if body != nil || err == nil || err.StatusCode == nil || *err.StatusCode != 400 || !strings.Contains(err.Error.Message, "conversation") {
+			t.Fatalf("expected a stored history error, got body %s, error %v", body, err)
+		}
+	}
+}
+
 func TestBuildAnthropicResponsesRequestBody_RawBodyPath(t *testing.T) {
 	t.Run("anthropic_native_uses_resolved_model", func(t *testing.T) {
 		// request.Model is always the alias-resolved value by the time the provider

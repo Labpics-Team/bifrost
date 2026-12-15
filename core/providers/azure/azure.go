@@ -584,11 +584,7 @@ func (provider *AzureProvider) Responses(ctx *schemas.BifrostContext, key schema
 	// A silent or missing row keeps the Responses route, like Bedrock Mantle.
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-		chatResponse, bifrostErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-		if bifrostErr != nil {
-			return nil, bifrostErr
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 
 	// OpenAI-family models use the OpenAI-compatible Azure endpoint via the shared handler.
@@ -668,8 +664,7 @@ func (provider *AzureProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 		// re-assembles Responses events from the chat chunks when this flag is set.
 		canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 		if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
-			ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-			return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+			return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 		}
 
 		authHeader, err := provider.getAzureAuthHeaders(ctx, key, false)

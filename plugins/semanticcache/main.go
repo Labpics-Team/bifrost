@@ -561,7 +561,8 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	}
 
 	large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
-	if plugin.namespaceUnavailable.Load() || large || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil || mustReachProvider(ctx, req) {
+	if plugin.namespaceUnavailable.Load() || large || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil ||
+		bifrost.IsPlacedReplay(ctx) || mustReachProvider(ctx, req) {
 		plugin.clearCacheState(requestID)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
 		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)

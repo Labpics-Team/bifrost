@@ -47,6 +47,7 @@
       "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC"
     ],
     "github.com/maximhq/bifrost/plugins/semanticcache": [
+      "TestPlacedContinuationBypassesResponseCache",
       "TestDirectCachePreservesExactMatching",
       "TestCacheReplayPreservesRawResponsePrecision",
       "TestCacheReplayPreservesResponsesRawResponsePrecision",
@@ -160,7 +161,12 @@
       "TestReasoningRecoveryKeepsFallbackHistory",
       "TestReasoningRecoveryDoesNotChangeNextCredentialsHistory",
       "TestTemporaryRateLimitPreservesResponsesSession",
+      "TestAgentLoopContinuationStaysOnServingFallback",
+      "TestFallbackStopsAfterInjectedToolRan",
       "TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement",
+      "TestSessionStoredContinuation",
+      "TestSessionToolReferences",
+      "TestSessionLocalAnswersDoNotBind",
       "TestExecuteRequestWithRetries_HonorsSelectedKeyRetryHint",
       "TestExecuteRequestWithRetries_CancelDuringRetryHint",
       "TestExecuteRequestWithRetries_HintExceedingWaitBudgetKeepsRefusal",
@@ -231,7 +237,15 @@
       "TestUnifiedModelCatalogPreservesMixedProviderPolicyFailure",
       "TestAdaptivePersistenceFailureDoesNotAbortNativeConfiguration"
     ],
+    "github.com/maximhq/bifrost/core/providers/perplexity": [
+      "TestResponsesStoredContext"
+    ],
+    "github.com/maximhq/bifrost/core/providers/gemini": [
+      "TestGeminiResponsesRejectsStoredConversation",
+      "TestGeminiResponsesPreviousResponseIDUsesInteractions"
+    ],
     "github.com/maximhq/bifrost/core/providers/anthropic": [
+      "TestBuildAnthropicResponsesRequestBodyRejectsStoredContext",
       "TestToAnthropicChatCompletionError",
       "TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage",
       "TestInputTransformations_ResponseRoundTrip",
@@ -254,10 +268,10 @@
       "TestAdaptiveNativeConfigDurability"
     ],
     "github.com/maximhq/bifrost/plugins/routing/adaptive": [
-      "TestAdaptiveChoosesHealthiestProviderAndWeightsKeys",
+      "TestAdaptiveSharesTrafficAcrossUsableProviders",
       "TestAdaptiveRateLimitsKeepNativeAttemptsEligible",
       "TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess",
-      "TestAdaptiveDirectionScoreDoesNotUseKeyUtilization",
+      "TestAdaptiveProviderWeightUsesLiveModelLoad",
       "TestAdaptiveRateLimitsPreserveCapacityThroughCore",
       "TestAdaptiveAllFailedDirectionsPreservePossibleCapacityThroughCore",
       "TestAdaptiveAllFailedDirectionsKeepNativeScope",
@@ -279,6 +293,7 @@
       "TestAdaptiveCooldownMaintenanceDoesNotLoseSuccessBeforeTick",
       "TestAdaptiveProviderDiagnosticRetryRetainsCurrentObservation",
       "TestAdaptiveNativeAffinityKeepsRecoveringKeyDuringLiveRequest",
+      "TestAdaptivePlacedReplayRechecksItsOwnKey",
       "TestAdaptiveProviderRecoveryPreservesConfiguredKeySelection",
       "TestAdaptiveProviderRecoveryPreservesStaticKeyAndAdmission",
       "TestAdaptiveProviderRecoveryStaleCompletionKeepsNewAdmission",

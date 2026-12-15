@@ -202,11 +202,7 @@ func (provider *BasetenProvider) Responses(ctx *schemas.BifrostContext, key sche
 		return nil, bifrostErr
 	}
 	if dedicated {
-		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
-		if err != nil {
-			return nil, err
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+		return providerUtils.ResponsesViaChat(ctx, key, request, provider.ChatCompletion)
 	}
 	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	return openai.HandleOpenAIResponsesRequest(
@@ -234,8 +230,7 @@ func (provider *BasetenProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 		return nil, bifrostErr
 	}
 	if dedicated {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return providerUtils.ResponsesStreamViaChat(ctx, postHookRunner, postHookSpanFinalizer, key, request, provider.ChatCompletionStream)
 	}
 	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	return openai.HandleOpenAIResponsesStreaming(

@@ -3,6 +3,7 @@ package huggingface
 import (
 	"fmt"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -11,6 +12,9 @@ import (
 func ToHuggingFaceResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*HuggingFaceChatRequest, error) {
 	if bifrostReq == nil {
 		return nil, nil
+	}
+	if bifrostReq.UsesStoredContext() {
+		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
 	}
 
 	chatReq := bifrostReq.ToChatRequest()

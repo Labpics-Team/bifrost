@@ -157,20 +157,18 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	if got != nil || out != "history intact" || !slices.Equal(attempts, want) {
 		t.Fatalf("unchanged session retry did not resume with its original history (error %v)", got)
 	}
-	// Raw recovery strips only the wire body. Its 429 cannot preserve a key that
-	// rejected the replay, even though the decoded request still shows the item.
+	// A refused replay must never become a second request without history.
 	rejectReplay.Store(true)
-	throttle.Store(true)
-	if _, got := submit("codex-fixture", true, true); got == nil || got.StatusCode == nil || *got.StatusCode != 429 {
-		t.Fatalf("stripped recovery did not reach the provider's 429: %v", got)
+	if _, got := submit("codex-fixture", true, true); got == nil || got.StatusCode == nil || *got.StatusCode != 400 {
+		t.Fatalf("the original refusal was lost: %v", got)
 	}
-	if key, _ := SessionStateString(kv, binding); key != "" {
-		t.Fatalf("a rate limit after stripping cannot retain the original binding, got %q", key)
+	if key, _ := SessionStateString(kv, binding); key != "a" {
+		t.Fatalf("lost the original placement after a failed continuation, got %q", key)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(hits[len(attempts):], []attempt{{"a", true}, {"a", false}}) {
-		t.Fatalf("expected exactly the original replay and the stripped attempt, got %+v", hits[len(attempts):])
+	if !slices.Equal(hits[len(attempts):], []attempt{{"a", true}}) {
+		t.Fatalf("a refused replay must not be rewritten or repeated: %+v", hits[len(attempts):])
 	}
 }
 
@@ -183,7 +181,7 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		return err
 	}
 
-	t.Run("fallback 401 does not erase the rate-limited primary binding", func(t *testing.T) {
+	t.Run("a successful fallback cannot substitute for a refused encrypted replay", func(t *testing.T) {
 		u := newScenarioUpstream(t)
 		kv := newMockKVStore()
 		router := &scenarioRouter{route: chainOf(provA, provB)}
@@ -198,15 +196,13 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 			t.Fatal("fixture did not bind the primary's key")
 		}
 		u.reply("sk-"+bound, refusal)
-		u.answer("sk-b1", http.StatusUnauthorized)
 		u.clearHits()
 		err = submitReplay(client, sessionCtx("s"), "", "m")
 		requireStatus(t, err, http.StatusTooManyRequests, "")
-		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 1})
+		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
 		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
 		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
 		u.heal("sk-" + bound)
-		u.heal("sk-b1")
 		router.setRoute(chainOf(provB, provA))
 		u.clearHits()
 		served, err = scenarioChat(client, sessionCtx("s"), "", "m")
@@ -215,24 +211,120 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name      string
-		primary   []int
-		wantFirst []string
+		name    string
+		primary []int
+		want    []string
 	}{
-		{"a sibling 429 cannot preserve an invalid credential", []int{http.StatusUnauthorized}, []string{"a", "b"}},
-		{"the bound key's later 401 supersedes its 429", []int{http.StatusTooManyRequests, http.StatusUnauthorized}, []string{"a", "a", "b"}},
+		{"a permanent refusal of protected history does not start a walk", []int{http.StatusUnauthorized}, []string{"a"}},
+		{"the bound key's later 401 supersedes its 429", []int{http.StatusTooManyRequests, http.StatusUnauthorized}, []string{"a", "a"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, hits := threeKeySessionClient(t, map[string][]int{
 				"a": tc.primary, "b": {http.StatusTooManyRequests}, "c": {http.StatusTooManyRequests},
 			}, nil)
 			err := submitReplay(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
-			requireStatus(t, err, http.StatusTooManyRequests, "")
-			if len(*hits) < len(tc.wantFirst) || !slices.Equal((*hits)[:len(tc.wantFirst)], tc.wantFirst) ||
-				slices.Contains((*hits)[len(tc.wantFirst):], "a") {
-				t.Fatalf("unexpected retry sequence %v, want prefix %v and no reuse of a after 401", *hits, tc.wantFirst)
+			requireStatus(t, err, http.StatusUnauthorized, "")
+			if !slices.Equal(*hits, tc.want) {
+				t.Fatalf("unexpected retry sequence %v, want %v", *hits, tc.want)
 			}
-			requireSessionState(t, client.kvStore, "s", SessionStateKindKey, schemas.OpenAI, "gpt-4", "")
+			requireSessionState(t, client.kvStore, "s", SessionStateKindKey, schemas.OpenAI, "gpt-4", "key-a")
 		})
+	}
+}
+
+func TestSessionStoredContinuation(t *testing.T) {
+	for name, params := range map[string]*schemas.ResponsesParameters{
+		"previous":     {PreviousResponseID: schemas.Ptr("resp_stored")},
+		"conversation": {Conversation: &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("conv_stored")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newScenarioUpstream(t)
+			kv := newMockKVStore()
+			router := &scenarioRouter{route: chainOf(provA, provB)}
+			account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+				provA: {scenarioKey("a", 1)}, provB: {scenarioKey("b", 1)},
+			})
+			client := scenarioClient(t, account, router, kv)
+			ctx := sessionCtx("s")
+			defer ctx.Cancel()
+			served, err := scenarioChat(client, ctx, "", "m")
+			requireServed(t, served, err, provA)
+			router.setRoute(chainOf(provB, provA))
+			u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": "60"}})
+			for _, stream := range []bool{false, true} {
+				u.clearHits()
+				req := scenarioRequest("", "m", nil).ToResponsesRequest()
+				req.Params = params
+				if stream {
+					_, err = client.ResponsesStreamRequest(ctx, req)
+				} else {
+					_, err = client.ResponsesRequest(ctx, req)
+				}
+				requireStatus(t, err, http.StatusTooManyRequests, "")
+				requireHits(t, u, map[string]int{"sk-a": 1, "sk-b": 0})
+				requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
+				requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", "a")
+			}
+			// A missing placement is not evidence that B can serve the reference.
+			router.setRoute(chainOf(provB))
+			u.clearHits()
+			req := scenarioRequest("", "m", nil).ToResponsesRequest()
+			req.Params = params
+			_, err = client.ResponsesRequest(ctx, req)
+			requireStatus(t, err, http.StatusBadRequest, "")
+			requireHits(t, u, map[string]int{"sk-a": 0, "sk-b": 0})
+			// No stale constraint on the next self-contained request using ctx.
+			served, err = scenarioChat(client, ctx, "", "m")
+			requireServed(t, served, err, provB)
+			requireHits(t, u, map[string]int{"sk-a": 0, "sk-b": 1})
+		})
+	}
+}
+
+func TestSessionLocalAnswersDoNotBind(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		u := newScenarioUpstream(t)
+		kv := newMockKVStore()
+		router := &scenarioRouter{route: chainOf(provB, provA)}
+		account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+			provA: {scenarioKey("a", 1)}, provB: {scenarioKey("b", 1)},
+		})
+		client, err := Init(context.Background(), schemas.BifrostConfig{
+			Account: account, KVStore: kv, Logger: NewDefaultLogger(schemas.LogLevelError),
+			LLMPlugins: []schemas.LLMPlugin{router, &fallbackAnsweringPlugin{answers: provB}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Shutdown)
+		ctx := sessionCtx("branch")
+		t.Cleanup(ctx.Cancel)
+		run := func() {
+			t.Helper()
+			req := scenarioRequest("", "m", nil)
+			if stream {
+				chunks, e := client.ChatCompletionStreamRequest(ctx, req)
+				if e != nil {
+					t.Fatal(e)
+				}
+				drainChatStream(chunks)
+			} else if _, e := client.ChatCompletionRequest(ctx, req); e != nil {
+				t.Fatal(e)
+			}
+		}
+		run() // B answers locally, no placement.
+		requireSessionState(t, kv, "branch", SessionStateKindRoute, "", "m", "")
+		requireHits(t, u, map[string]int{"sk-a": 0, "sk-b": 0})
+		router.setRoute(chainOf(provA, provB))
+		run() // A actually serves on the same context.
+		key := SessionStateKey(ctx, SessionStateKindRoute, "", "m")
+		_, version, _ := kv.GetWithVersion(key)
+		requireSessionState(t, kv, "branch", SessionStateKindRoute, "", "m", "prov-a/m")
+		u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": "60"}})
+		run() // B answers the fallback locally, leaving A's binding untouched.
+		requireHits(t, u, map[string]int{"sk-a": 2, "sk-b": 0})
+		if _, after, _ := kv.GetWithVersion(key); after != version {
+			t.Fatalf("local fallback moved or refreshed the session, stream=%t", stream)
+		}
 	}
 }

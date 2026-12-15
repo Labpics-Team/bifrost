@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -37,14 +38,17 @@ const (
 
 // sessionResolution is what sessionAffinity settled for a request before it was dispatched.
 type sessionResolution struct {
-	route                      string // the route binding the request followed, as routeString spells it
-	routeVersion               uint64
-	keyRoute                   schemas.Route // the route ResolveKey answered for
-	keyID                      string        // the key binding the request followed on keyRoute
-	keyVersion                 uint64
-	fallbackKeyRoute           schemas.Route // the last fallback's binding was observed, not followed
-	fallbackKeyVersion         uint64
-	encryptedReplayRateLimited bool // the followed key temporarily declined decoded opaque session state
+	route              string // the route binding the request followed, as routeString spells it
+	routeVersion       uint64
+	keyRoute           schemas.Route // the route ResolveKey answered for
+	keyID              string        // the key binding the request followed on keyRoute
+	keyVersion         uint64
+	fallbackKeyRoute   schemas.Route // the last fallback's binding was observed, not followed
+	fallbackKeyVersion uint64
+	reference          schemas.Route // exact owner of an earlier response or tool turn
+	scope              replayScope   // fixed before selecting the route or arming a fallback timer
+	unavailable        bool          // a referenced placement is no longer offered
+	local              bool          // a plugin answered without dispatch
 }
 
 // sessionAffinity is the session affinity Bifrost ships, installed when the configuration
@@ -86,6 +90,9 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	}
 	key := SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
 	bound, version := a.binding(key)
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.reference.Provider != "" {
+		bound = RouteStateValue(r.reference)
+	}
 	if bound == "" {
 		return chain
 	}
@@ -104,6 +111,10 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		return route.Provider == boundRoute.Provider && route.Model == boundRoute.Model
 	})
 	if at < 0 {
+		if IsPlacedReplay(ctx) {
+			a.remember(ctx, func(r *sessionResolution) { r.unavailable = true })
+			return chain
+		}
 		// The chain is what this request may use, so a binding outside it is stale. Dropping it
 		// lets the next served request bind afresh and the session converge there, instead of
 		// scattering across routing's picks until the binding expires.
@@ -148,6 +159,9 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 	}
 	key := SessionStateKey(ctx, SessionStateKindKey, string(provider), model)
 	boundID, version := a.binding(key)
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.reference.Provider != "" {
+		boundID = r.reference.KeyID
+	}
 	if fallbackIndex, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); fallbackIndex > 0 {
 		// Fallbacks choose freely, but may replace only the binding that preceded
 		// their attempt. A concurrent success may already have moved it elsewhere.
@@ -157,7 +171,7 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		})
 		return schemas.Key{}, false
 	}
-	if boundID == "" || (len(eligible) == 1 && eligible[0].ID == boundID) {
+	if boundID == "" || (len(eligible) == 1 && eligible[0].ID == boundID && !IsPlacedReplay(ctx)) {
 		return schemas.Key{}, false
 	}
 	for _, candidate := range eligible {
@@ -171,36 +185,31 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		})
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session reused key %s for %s/%s", candidate.Name, provider, model))
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
-		return candidate, true
+		return candidate, len(eligible) > 1
+	}
+	if IsPlacedReplay(ctx) {
+		a.remember(ctx, func(r *sessionResolution) { r.unavailable = true })
+		return schemas.Key{}, false
 	}
 	a.forget(key, version, fmt.Sprintf("ineligible key binding on %s/%s", provider, model))
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session last used for %s/%s is no longer eligible, so one is being picked", provider, model))
 	return schemas.Key{}, false
 }
 
-// rememberEncryptedReplayRateLimit runs before fallback overwrites the primary's attempt trail.
-// A rate limit from a sibling, or after the original replay was stripped, is not evidence
-// that the bound key merely declined the opaque replay temporarily.
-func rememberEncryptedReplayRateLimit(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, req *schemas.BifrostRequest, err *schemas.BifrostError) {
-	resolved, ok := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	route := schemas.Route{Provider: provider, Model: model}
-	if !ok || resolved.keyID == "" || resolved.keyRoute != route ||
-		!hasOpaqueSessionState(req) || ClassifyFailure(err) != schemas.FailureClassRateLimit {
-		return
+// A cached answer has no serving route, even if a previous attempt on
+// this context selected a key. Only mark a successful short circuit.
+func markLocalAnswer(ctx *schemas.BifrostContext) {
+	if schemas.IsSessionAffinityActive(ctx) {
+		r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+		r.local = true
+		ctx.SetValue(sessionAffinityResolvedKey, r)
 	}
-	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 {
-		return
-	}
-	trail, _ := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
-	last := len(trail) - 1
-	for last >= 0 && trail[last].KeyID != resolved.keyID {
-		last--
-	}
-	if last < 0 || trail[last].FailureClass != schemas.FailureClassRateLimit {
-		return
-	}
-	resolved.encryptedReplayRateLimited = true
-	ctx.SetValue(sessionAffinityResolvedKey, resolved)
+}
+
+// IsPlacedReplay reports whether affinity is resolving a stateful continuation.
+func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	return resolved.scope == placedInput
 }
 
 // Observe implements schemas.SessionAffinity: a served request binds the session to the route
@@ -210,8 +219,7 @@ func rememberEncryptedReplayRateLimit(ctx *schemas.BifrostContext, provider sche
 // requires that the observed version is still current. A binding the request followed and did not serve on is dropped, whether
 // the request failed outright or a fallback rescued it. A failure writes nothing else, and a
 // binding the request did not follow says nothing about the failure and is left alone.
-// When no route serves, cancellation or a temporary limit on the bound key during an opaque
-// replay leaves the binding unchanged.
+// Cancellation and a failed placed replay leave the binding unchanged.
 // A request that carried a direct key
 // and was served by a fallback binds no route: only the first route is tried with the caller's
 // key, so the fallback served on the gateway's keys and says nothing about where the caller's
@@ -223,14 +231,14 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	ttl := sessionTTLFromContext(ctx)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 
-	limited := resolved.encryptedReplayRateLimited
-	if limited {
-		// Do not carry this observation into another request on the same context.
-		resolved.encryptedReplayRateLimited = false
-		ctx.SetValue(sessionAffinityResolvedKey, resolved)
+	// Continuing an earlier branch must not move the latest session preference.
+	if resolved.local || resolved.reference.Provider != "" {
+		return
 	}
-	// A served fallback still becomes the binding, and ordinary failures follow the usual policy.
-	if outcome.Served == nil && (limited || cancelledByCaller(outcome.Err)) {
+	// A refused continuation neither moves nor refreshes its placement.
+	// Availability and access still come from the current eligible pool.
+	if outcome.Served == nil && (resolved.scope == placedInput || cancelledByCaller(outcome.Err) ||
+		resolved.scope == unknownInput && ClassifyFailure(outcome.Err) == schemas.FailureClassRateLimit) {
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
@@ -340,14 +348,80 @@ func ParseRouteState(value string) (schemas.Route, bool) {
 	return schemas.Route{Provider: schemas.ModelProvider(provider), Model: model}, true
 }
 
+// A session can branch. A later turn on B does not move a response stored on A.
+// Remember only stored IDs in the existing scoped, expiring session store. No
+// wire content or secret is retained. The route still needs current admission.
+func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, model string, served schemas.Route, reply *schemas.BifrostResponsesResponse) {
+	if reply == nil || reply.Store == nil || !*reply.Store || !nonempty(reply.ID) || reply.Error != nil ||
+		!schemas.IsSessionAffinityActive(ctx) || bifrost.kvStore == nil || served.Provider == "" {
+		return
+	}
+	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct {
+		return
+	}
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
+		return
+	}
+	owner, err := sonic.MarshalString(served)
+	if err == nil {
+		_, err = bifrost.kvStore.SetNXWithTTL(SessionStateKey(ctx, "response", model, *reply.ID), owner, sessionTTLFromContext(ctx))
+	}
+	if err != nil {
+		bifrost.logger.Warn("could not remember stored response placement: %v", err)
+	}
+}
+
+func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) schemas.Route {
+	if bifrost.kvStore == nil || !schemas.IsSessionAffinityActive(ctx) {
+		return schemas.Route{}
+	}
+	var id *string
+	switch {
+	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+		id = req.ResponsesRequest.Params.PreviousResponseID
+	case req.CompactionRequest != nil:
+		id = req.CompactionRequest.PreviousResponseID
+	case req.CountTokensRequest != nil && req.CountTokensRequest.Params != nil:
+		id = req.CountTokensRequest.Params.PreviousResponseID
+	}
+	if nonempty(id) {
+		var owner schemas.Route
+		if raw, ok := SessionStateString(bifrost.kvStore, SessionStateKey(ctx, "response", model, *id)); ok && sonic.UnmarshalString(raw, &owner) == nil {
+			return owner
+		}
+	}
+	return schemas.Route{}
+}
+
 // resolveSessionRoute asks the session affinity to settle the chain the routing hooks
 // produced for req and applies its answer: the first route becomes the primary, the rest its
 // fallbacks. A request no hook could route is left for validation to refuse.
-func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, requested schemas.Route, req *schemas.BifrostRequest) {
+func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, requested schemas.Route, req *schemas.BifrostRequest) *schemas.BifrostError {
 	// A context can carry what an earlier request on it followed. It is forgotten before anything
 	// else, so whichever way this request goes, including the returns below that never ask the
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
+	if scope := replayOf(ctx, req); scope != portableInput {
+		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: scope, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
+	}
+	bifrost.applySessionRoute(ctx, requested, req)
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	provider, model, fallbacks := req.GetRequestFields()
+	if resolved.unavailable || resolved.reference.Provider != "" && (resolved.reference.Provider != provider || resolved.reference.Model != model) {
+		return providerUtils.NewBifrostBadRequestError("The route that served this session is unavailable for its stored history. Restore that route or send a self-contained request.")
+	}
+	// The native route must be promoted before alternatives are removed. A
+	// fallback-only TTFT timer must never cut off the sole usable placement.
+	if resolved.scope == placedInput {
+		if len(fallbacks) > 0 {
+			req.SetFallbacks(nil)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Kept the route carrying session state. No fallback established access to that state.")
+		}
+	}
+	return nil
+}
+
+func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested schemas.Route, req *schemas.BifrostRequest) {
 	if !schemas.IsSessionAffinityActive(ctx) {
 		// A request that carries a session but switched affinity off is routed as if it had none.
 		// Say so: the session id is on the log record either way, so a trail that stayed silent
@@ -467,6 +541,10 @@ func setRoutingPin(ctx *schemas.BifrostContext, keyID string) {
 // request carried a direct key, which the caller reads before the first fallback clears it.
 func (bifrost *Bifrost) observeSessionOutcome(ctx *schemas.BifrostContext, requested schemas.Route, served *schemas.Route, fallback, directKey bool, err *schemas.BifrostError) {
 	if !schemas.IsSessionAffinityActive(ctx) {
+		return
+	}
+	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.local {
+		bifrost.sessionAffinity.Observe(ctx, requested, schemas.RouteOutcome{})
 		return
 	}
 	outcome := schemas.RouteOutcome{Served: served, Fallback: fallback, DirectKey: directKey, Err: err}
