@@ -1567,6 +1567,31 @@ func (r *BifrostMCPRequest) GetToolArguments() interface{} {
 
 //* Response Structs
 
+// InterruptedChatFinish reports a partial turn, even if a tool's
+// arguments happen to parse. Other providers can signal "stop" or omit
+// the finish reason on an otherwise complete tool call.
+func InterruptedChatFinish(reason *string) bool {
+	return reason != nil && (*reason == "error" || *reason == string(BifrostFinishReasonLength) || *reason == "content_filter" || *reason == "guardrail_intervened")
+}
+
+// ToolCallsInterrupted keeps partial output visible without executing it.
+func (r *BifrostResponsesResponse) ToolCallsInterrupted() bool {
+	if r == nil {
+		return false
+	}
+	if r.Error != nil || r.IncompleteDetails != nil || InterruptedChatFinish(r.StopReason) ||
+		r.Status != nil && *r.Status != "" && *r.Status != ResponsesResponseStatusCompleted {
+		return true
+	}
+	for _, item := range r.Output {
+		if item.Type != nil && (*item.Type == ResponsesMessageTypeFunctionCall || *item.Type == ResponsesMessageTypeCustomToolCall) &&
+			item.Status != nil && *item.Status != "" && *item.Status != ResponsesResponseStatusCompleted {
+			return true
+		}
+	}
+	return false
+}
+
 // BifrostResponse represents the complete result from any bifrost request.
 type BifrostResponse struct {
 	ListModelsResponse            *BifrostListModelsResponse

@@ -2344,6 +2344,12 @@ func hasToolCallsForChatResponse(response *schemas.BifrostChatResponse) bool {
 		return false
 	}
 
+	// The agent collects calls from all choices into one batch.
+	for _, choice := range response.Choices {
+		if schemas.InterruptedChatFinish(choice.FinishReason) {
+			return false
+		}
+	}
 	for _, choice := range response.Choices {
 		// Check finish reason - "tool_calls" explicitly signals tool execution
 		if choice.FinishReason != nil && *choice.FinishReason == "tool_calls" {
@@ -2367,7 +2373,7 @@ func hasToolCallsForChatResponse(response *schemas.BifrostChatResponse) bool {
 }
 
 func hasToolCallsForResponsesResponse(response *schemas.BifrostResponsesResponse) bool {
-	if response == nil || len(response.Output) == 0 {
+	if response == nil || len(response.Output) == 0 || response.ToolCallsInterrupted() {
 		return false
 	}
 

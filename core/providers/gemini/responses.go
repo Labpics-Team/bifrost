@@ -1026,7 +1026,7 @@ func geminiFinishReasonFromResponses(resp *schemas.BifrostResponsesResponse) Fin
 		}
 	}
 	// Incomplete with no reason at all: OTHER is Gemini's "unknown reason", not a clean STOP.
-	if resp.Status != nil && *resp.Status == schemas.ResponsesResponseStatusIncomplete {
+	if resp.Error != nil || resp.Status != nil && *resp.Status == schemas.ResponsesResponseStatusIncomplete {
 		return FinishReasonOther
 	}
 	return FinishReasonStop

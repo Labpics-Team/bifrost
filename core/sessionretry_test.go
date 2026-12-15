@@ -251,6 +251,7 @@ func TestSessionRetryUsesNativeKeyPool(t *testing.T) {
 		pin, stream, wantError bool
 	}{
 		{name: "one retry", retries: 1, wantA: 1, wantB: 1},
+		{name: "rate limit with empty delta", state: "in-band", retries: 1, wantA: 1, wantB: 1},
 		{name: "long hint", hint: "60", retries: 2, wantA: 1, wantB: 1},
 		{name: "zero retries", wantA: 1, wantError: true},
 		{name: "explicit pin", retries: 3, pin: true, wantA: 4, wantError: true},
@@ -280,6 +281,9 @@ func TestSessionRetryUsesNativeKeyPool(t *testing.T) {
 			u.mu.Unlock()
 			if tc.hint != "" {
 				u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": tc.hint}})
+			}
+			if tc.state == "in-band" {
+				u.reply("sk-a", scenarioReply{status: http.StatusOK, body: `{"choices":[{"delta":{},"finish_reason":"error"}],"error":{"code":429,"message":"busy"}}`})
 			}
 			if tc.pin {
 				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "a")
@@ -434,6 +438,65 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				t.Fatal("terminal failure did not reach provider health")
+			}
+		})
+	}
+	// Keep the same retry budget and fallback while changing both protocol
+	// and envelope. A receipt can accompany an error or broken accounting.
+	for _, tc := range []struct {
+		provider    schemas.ModelProvider
+		body, frame string
+	}{
+		{schemas.OpenAI,
+			`{"model":[],"choices":[{"message":{"role":"assistant","content":"receipt-17"}}],"usage":{"prompt_tokens":12,"completion_tokens":"?"}}`,
+			`{"choices":[{"delta":{}},{"index":1,"message":{"role":"assistant","content":[{"type":"text","text":"receipt-17"}]}}],"error":` + fault + `}`},
+		{schemas.Anthropic,
+			`{"model":[],"content":[{"type":"text","text":"receipt-17"}],"usage":{"input_tokens":12,"output_tokens":"?"}}`,
+			`{"type":"error","message":{"usage":{"input_tokens":"?"},"content":[{"type":"text","text":"receipt-17"}]},"error":{"type":"overloaded_error","message":"interrupted"}}`},
+		{schemas.Gemini,
+			`{"modelVersion":[],"candidates":[{"content":{"role":"model","parts":[{"text":"receipt-17"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":"?"}}`,
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"receipt-17"}]},"finishReason":"STOP"}],"error":{"code":503,"message":"interrupted"}}`},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			var posts atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if posts.Add(1) == 1 {
+					writeJSON(w, http.StatusOK, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: error\ndata: "+tc.frame+"\n\n")
+			}))
+			t.Cleanup(up.Close)
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(tc.provider, 1, 100, up.URL)
+			account.SetKeysForProvider(tc.provider, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+			account.configs[tc.provider].NetworkConfig.MaxRetries = 1
+			client := scenarioClient(t, account, nil, newMockKVStore())
+			ctx := sessionCtx("accounting")
+			defer ctx.Cancel()
+			request := func() *schemas.BifrostChatRequest {
+				return scenarioRequest(tc.provider, "m", []schemas.Fallback{{Provider: tc.provider, Model: "backup"}})
+			}
+			reply, err := client.ChatCompletionRequest(ctx, request())
+			if data, _ := schemas.Marshal(reply); err != nil || posts.Load() != 1 || !strings.Contains(string(data), "receipt-17") || reply.Usage == nil || reply.Usage.PromptTokens != 12 {
+				t.Fatalf("got %s, error %v after %d calls", data, err, posts.Load())
+			}
+			next := sessionCtx("interrupted")
+			defer next.Cancel()
+			chunks, err := client.ChatCompletionStreamRequest(next, request())
+			if err != nil || chunks == nil {
+				t.Fatalf("no result, error %v after %d calls", err, posts.Load())
+			}
+			receipts, terminal := 0, false
+			for c := range chunks {
+				if data, _ := schemas.Marshal(c.BifrostChatResponse); strings.Contains(string(data), "receipt-17") {
+					receipts++
+				}
+				terminal = terminal || c.BifrostError != nil
+			}
+			if receipts != 1 || !terminal || posts.Load() != 2 {
+				t.Fatalf("receipts=%d terminal=%t calls=%d", receipts, terminal, posts.Load())
 			}
 		})
 	}

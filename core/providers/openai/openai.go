@@ -1211,6 +1211,14 @@ func HandleOpenAIChatCompletionRequest(
 		rawRequest, rawResponse, bifrostErr = providerUtils.HandleProviderResponseCtx(ctx, body, response, jsonData, sendBackRawRequest, sendBackRawResponse)
 	}
 
+	if bifrostErr != nil && hasChatResult(body) {
+		if customResponseHandler == nil && providerUtils.RecoverGeneration(body, response, &response.Usage, "model", "usage") {
+			bifrostErr = nil
+			response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+		} else {
+			bifrostErr = providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(body, "id").String())
+		}
+	}
 	if bifrostErr != nil {
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
@@ -1231,8 +1239,11 @@ func HandleOpenAIChatCompletionRequest(
 		inBandErr = errorInValidatedChatBody(body)
 	}
 	if inBandErr != nil {
-		logger.Debug("in-band error on a 200 from %s provider: %s", providerName, inBandErr.Error.Message)
-		return nil, providerUtils.EnrichError(ctx, inBandErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
+		if !hasChatResult(body) {
+			logger.Debug("in-band error on a 200 from %s provider: %s", providerName, inBandErr.Error.Message)
+			return nil, providerUtils.EnrichError(ctx, inBandErr, jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
+		}
+		ctx.SetValue(providerUtils.PartialGenerationError, inBandErr)
 	}
 
 	response.ExtraFields.Latency = latency.Milliseconds()
@@ -1248,6 +1259,21 @@ func HandleOpenAIChatCompletionRequest(
 	}
 
 	return response, nil
+}
+
+// A bare finish marker or assistant role can accompany a rejection.
+// Inspect every choice, including result fields added by a relay.
+func hasChatResult(data []byte) bool {
+	for _, choice := range providerUtils.GetJSONField(data, "choices").Array() {
+		for _, field := range []string{"message", "delta"} {
+			for name, value := range choice.Get(field).Map() {
+				if name != "role" && value.String() != "" && value.Raw != "[]" && value.Raw != "{}" {
+					return true
+				}
+			}
+		}
+	}
+	return providerUtils.GetJSONField(data, "usage.completion_tokens").Int() > 0
 }
 
 // ChatCompletionStream handles streaming for OpenAI chat completions.
@@ -1625,6 +1651,14 @@ func HandleOpenAIChatCompletionStreaming(
 				if err := sonic.UnmarshalString(jsonData, &bifrostErr); err == nil {
 					if bifrostErr.Error != nil && bifrostErr.Error.Message != "" {
 						applyStreamErrorStatus(&bifrostErr)
+						if hasChatResult(data) {
+							ctx.SetValue(providerUtils.PartialGenerationError, &bifrostErr)
+							var partial schemas.BifrostChatResponse
+							if sonic.Unmarshal(data, &partial) != nil && !providerUtils.RecoverGeneration(data, &partial, &partial.Usage, "model", "usage") ||
+								!providerUtils.SendInterruptedResult(ctx, postHookRunner, responseChan, postHookSpanFinalizer, &partial, responsesStreamState) {
+								bifrostErr = *providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(data, "id").String())
+							}
+						}
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, &bifrostErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
 						return
@@ -1656,8 +1690,16 @@ func HandleOpenAIChatCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
-					continue
+					if !hasChatResult(data) {
+						logger.Warn("Failed to parse stream response: %v", umErr)
+						continue
+					}
+					if !providerUtils.RecoverGeneration(data, &response, &response.Usage, "model", "usage") {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						failure := providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(data, "id").String())
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+						return
+					}
 				}
 			}
 
@@ -5365,7 +5407,7 @@ func missingResponsesResult(body []byte) *schemas.BifrostError {
 	if err := unreadableResponsesResult(body); err != nil {
 		return err
 	}
-	return unknownResponsesResult("")
+	return providerUtils.UnreadableGenerationResult("")
 }
 
 // Compaction replaces the client's history. Never publish an empty replacement,

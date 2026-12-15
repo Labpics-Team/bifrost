@@ -155,7 +155,7 @@ func (s *injectedChatStream) onChunk(resp *schemas.BifrostChatResponse, final bo
 	// An interrupted generation may carry a partial call, even alongside valid
 	// JSON for another call. Preserve the provider terminal state and do not run
 	// tools or open another model turn after it.
-	interrupted := s.finish != nil && (*s.finish == string(schemas.BifrostFinishReasonLength) || *s.finish == "content_filter")
+	interrupted := schemas.InterruptedChatFinish(s.finish)
 	if !interrupted && len(injected) > 0 && s.depth < s.set.maxDepth {
 		s.more = true
 		s.usage = schemas.MergeBifrostLLMUsage(s.usage, s.turnUsage)
@@ -938,7 +938,7 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 		turnUsage = ev.Response.Usage.ToBifrostLLMUsage()
 	}
 	s.usage = schemas.MergeBifrostLLMUsage(s.usage, turnUsage)
-	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 && s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
+	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 && !ev.Response.ToolCallsInterrupted() && s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
 		s.more = true
 		if s.set.callerAgentMode && s.sentCall {
 			s.pendingClient = ev

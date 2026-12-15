@@ -21,21 +21,10 @@ func unreadableResponsesResult(data []byte) *schemas.BifrostError {
 	result := gjson.ParseBytes(data)
 	for _, payload := range []gjson.Result{result.Get("response"), result} {
 		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
-			return unknownResponsesResult(id.Str)
+			return providerUtils.UnreadableGenerationResult(id.Str)
 		}
 	}
 	return nil
-}
-
-func unknownResponsesResult(id string) *schemas.BifrostError {
-	message := "Unrecognized Responses result. Check the provider for completed work before resubmitting."
-	if id != "" {
-		message = fmt.Sprintf("Could not read the provider result. Check response %q for completed work before resubmitting.", id)
-	}
-	err := providerUtils.NewBifrostOperationError(message, nil)
-	err.StatusCode = schemas.Ptr(fasthttp.StatusBadGateway)
-	err.AllowFallbacks = schemas.Ptr(false)
-	return err
 }
 
 // ResponsesFailure normalizes an unsuccessful Responses object for observers.

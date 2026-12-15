@@ -458,7 +458,7 @@ func runInjectedChatLoop(
 				}
 			}
 		}
-		if len(injected) == 0 || depth >= set.maxDepth {
+		if len(injected) == 0 || depth >= set.maxDepth || schemas.InterruptedChatFinish(resp.Choices[0].FinishReason) {
 			if len(injected) > 0 {
 				withoutInjectedCalls(resp, 0, client)
 			}
@@ -512,7 +512,7 @@ func runInjectedResponsesLoop(
 				injected = append(injected, call)
 			}
 		}
-		if len(injected) == 0 || depth >= set.maxDepth {
+		if len(injected) == 0 || depth >= set.maxDepth || resp.ToolCallsInterrupted() {
 			output := make([]schemas.ResponsesMessage, 0, len(priorItems)+len(resp.Output))
 			output = append(output, priorItems...)
 			for _, item := range resp.Output {
@@ -613,7 +613,9 @@ func withoutInjectedCalls(resp *schemas.BifrostChatResponse, choice int, client 
 			kept.ToolCalls = nil
 			cleaned.ChatAssistantMessage = &kept
 		}
-		resp.Choices[choice].FinishReason = new(string(schemas.BifrostFinishReasonStop))
+		if !schemas.InterruptedChatFinish(resp.Choices[choice].FinishReason) {
+			resp.Choices[choice].FinishReason = new(string(schemas.BifrostFinishReasonStop))
+		}
 	} else {
 		kept := *msg.ChatAssistantMessage
 		kept.ToolCalls = client

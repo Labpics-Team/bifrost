@@ -5983,7 +5983,7 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 		// output cap or a content filter carries only incomplete_details. Reporting
 		// end_turn there hides the truncation from the client (#6782).
 		anthropicResp.StopReason = reason
-	} else {
+	} else if bifrostResp.Error == nil {
 		anthropicResp.StopReason = AnthropicStopReasonEndTurn
 		for _, block := range contentBlocks {
 			if block.Type == AnthropicContentBlockTypeToolUse {

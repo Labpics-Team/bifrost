@@ -3135,6 +3135,94 @@ func CheckGenerationBody(body []byte) *schemas.BifrostError {
 	return nil
 }
 
+// RecoverGeneration retries only the decode, never the request. The caller
+// selects the protocol's two metadata fields. The entire result still has
+// to decode strictly, even when both the model and the counters are broken.
+func RecoverGeneration[T, U any](data []byte, target *T, usage **U, modelField, usageField string) bool {
+	if !gjson.ValidBytes(data) {
+		return false
+	}
+	model := gjson.GetBytes(data, modelField)
+	counts := gjson.GetBytes(data, usageField)
+	if model.Exists() && model.Type != gjson.String {
+		data, _ = sjson.DeleteBytes(data, modelField)
+	} else if !counts.Exists() {
+		return false
+	}
+	if counts.Exists() {
+		data, _ = sjson.DeleteBytes(data, usageField)
+	}
+	var clean T
+	if sonic.Unmarshal(data, &clean) != nil {
+		return false
+	}
+	*target = clean
+	if counts.IsObject() {
+		// encoding/json keeps other reported counters on a type mismatch.
+		_ = json.Unmarshal([]byte(counts.Raw), usage)
+	}
+	return true
+}
+
+// UnreadableGenerationResult stops both retry and fallback when an
+// upstream has returned work that the gateway cannot safely decode.
+func UnreadableGenerationResult(id string) *schemas.BifrostError {
+	message := "Unrecognized generation result. Check the provider for completed work before resubmitting."
+	if id != "" {
+		message = fmt.Sprintf("Could not read the provider result. Check response %q for completed work before resubmitting.", id)
+	}
+	err := NewBifrostOperationError(message, nil)
+	err.StatusCode = schemas.Ptr(fasthttp.StatusBadGateway)
+	err.AllowFallbacks = schemas.Ptr(false)
+	return err
+}
+
+// PartialGenerationError is set before converting a result which also
+// reports an error. Conversion can fail, but the work still happened.
+const PartialGenerationError schemas.BifrostContextKey = "bifrost-partial-generation-error"
+
+// SendInterruptedResult delivers a mixed error frame's content through
+// the usual hooks, followed by the caller's terminal error.
+func SendInterruptedResult(ctx *schemas.BifrostContext, post schemas.PostHookRunner, out chan *schemas.BifrostStreamChunk, finalize func(context.Context), result *schemas.BifrostChatResponse, state *schemas.ChatToResponsesStreamState) bool {
+	if result == nil || len(result.Choices) == 0 {
+		return false
+	}
+	for i := range result.Choices {
+		c := &result.Choices[i]
+		c.FinishReason = nil
+		if c.ChatStreamResponseChoice == nil && c.ChatNonStreamResponseChoice != nil && c.Message != nil {
+			// A full message can carry text blocks. Chat deltas carry a string.
+			if content := c.Message.Content; content != nil && len(content.ContentBlocks) != 0 {
+				var text strings.Builder
+				for _, block := range content.ContentBlocks {
+					if block.Type != schemas.ChatContentBlockTypeText || block.Text == nil {
+						return false
+					}
+					text.WriteString(*block.Text)
+				}
+				c.Message.Content = &schemas.ChatMessageContent{ContentStr: schemas.Ptr(text.String())}
+			}
+			var delta schemas.ChatStreamResponseChoiceDelta
+			raw, err := sonic.Marshal(c.Message)
+			if err != nil || sonic.Unmarshal(raw, &delta) != nil {
+				return false
+			}
+			c.ChatStreamResponseChoice = &schemas.ChatStreamResponseChoice{Delta: &delta}
+		}
+		c.ChatNonStreamResponseChoice = nil
+	}
+	result.Object = "chat.completion.chunk"
+	if state == nil {
+		ProcessAndSendResponse(ctx, post, GetBifrostResponseForStreamResponse(nil, result, nil, nil, nil, nil), out, finalize)
+		return true
+	}
+	chunks := result.ToBifrostResponsesStreamResponse(state)
+	for _, chunk := range chunks {
+		ProcessAndSendResponse(ctx, post, GetBifrostResponseForStreamResponse(nil, nil, chunk, nil, nil, nil), out, finalize)
+	}
+	return len(chunks) != 0
+}
+
 // HandleProviderResponseCtx is HandleProviderResponse with a context, so the JSON
 // parse is timed as the "response-parse" overhead phase for the log detail view.
 // Used at the primary completion call sites (chat / responses / text) where parse

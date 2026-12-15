@@ -6461,7 +6461,7 @@ func TestExecuteRequestWithRetries_StopsAfterInjectedToolRan(t *testing.T) {
 // The first turn can run a tool without emitting any client-visible text.
 // A later failure must stop the chain even when that turn ran on a fallback.
 func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
-	var actions, reserveHits atomic.Int32
+	var actions, reserveHits, interrupted atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		stream := gjson.GetBytes(body, "stream").Bool()
@@ -6475,6 +6475,16 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 				return
 			}
 			writeJSON(w, 200, `{"id":"c2","object":"chat.completion","model":"reserve","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		case "interrupted":
+			if interrupted.Add(1) > 2 {
+				writeJSON(w, 503, `{"error":{"message":"unexpected turn"}}`)
+				return
+			}
+			if strings.Contains(r.URL.Path, "responses") {
+				writeJSON(w, 200, `{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"interrupted"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"receipt"}]},{"type":"function_call","call_id":"call_1","name":"increment","arguments":"{}"}]}`)
+				return
+			}
+			writeJSON(w, 200, `{"choices":[{"index":0,"message":{"role":"assistant","content":"receipt","tool_calls":[{"id":"call_1","type":"function","function":{"name":"increment","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"error":{"code":"server_error","message":"interrupted"}}`)
 		case "action":
 			if gjson.GetBytes(body, `messages.#(role=="tool")`).Exists() {
 				writeJSON(w, 503, `{"error":{"message":"failed after action","type":"server_error"}}`)
@@ -6501,6 +6511,24 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 		actions.Add(1)
 		return "done", nil
 	}, schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "increment"}}))
+
+	t.Run("interruption before action", func(t *testing.T) {
+		ctx := sessionCtx("interrupted")
+		defer ctx.Cancel()
+		req := scenarioRequest(schemas.OpenAI, "interrupted", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "reserve"}})
+		reply, err := client.ChatCompletionRequest(ctx, req)
+		require.Nil(t, err)
+		require.Equal(t, "receipt", chatMessageText(firstChatMessage(reply)))
+		require.Equal(t, "error", *reply.Choices[0].FinishReason)
+		require.Nil(t, firstChatMessage(reply).ChatAssistantMessage)
+		response, err := client.ResponsesRequest(ctx, req.ToResponsesRequest())
+		require.Nil(t, err)
+		require.Equal(t, "failed", *response.Status)
+		require.Len(t, response.Output, 1)
+		require.Equal(t, int32(2), interrupted.Load())
+		require.Zero(t, actions.Load())
+		require.Zero(t, reserveHits.Load())
+	})
 
 	for _, stream := range []bool{false, true} {
 		for _, primary := range []string{"action", "unavailable"} {
@@ -6673,7 +6701,7 @@ func (u *scenarioUpstream) serve(w http.ResponseWriter, r *http.Request) {
 			serveMidStreamFailure(w, body.Model)
 			return
 		}
-		if reply.status == 0 || reply.status == http.StatusOK {
+		if reply.status == 0 || reply.status == http.StatusOK && reply.body == "" {
 			if body.Stream {
 				serveStream(w, body.Model)
 				return

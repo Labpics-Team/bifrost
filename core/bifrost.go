@@ -6103,10 +6103,15 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 
 // The outcome reported to health and affinity is independent of whether
 // the provider returned an HTTP error or a failed job in a valid response.
-func observedAttemptError(result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
+func observedAttemptError(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
 	if err == nil && result != nil {
 		if event := result.ResponsesStreamResponse; event != nil {
 			return openai.ResponsesStreamFailure(event)
+		}
+		if ctx != nil {
+			if failure, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError); failure != nil {
+				return failure
+			}
 		}
 		return openai.ResponsesFailure(result.ResponsesResponse)
 	}
@@ -6119,7 +6124,8 @@ const bodyDispatchedKey schemas.BifrostContextKey = "bifrost-body-dispatched"
 // job may exist. A streamed request body also cannot be sent twice.
 func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
 	return err != nil && err.ExtraFields.ProviderJob != nil ||
-		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || ctx.Value(bodyDispatchedKey) == true)
+		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || ctx.Value(bodyDispatchedKey) == true ||
+			ctx.Value(providerUtils.PartialGenerationError) != nil)
 }
 
 func shouldContinueWithFallbacks(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
@@ -6275,6 +6281,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// Try the primary provider first
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
+	ctx.SetValue(providerUtils.PartialGenerationError, nil)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6521,6 +6528,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// Try the primary provider first
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
+	ctx.SetValue(providerUtils.PartialGenerationError, nil)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -8980,7 +8988,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				streamEnded.Store(false)
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					if attempt != nil {
-						attempt.Observe(result, observedAttemptError(result, err))
+						attempt.Observe(result, observedAttemptError(nil, result, err))
 					}
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -9095,7 +9103,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
 					defer func() {
-						attempt.Observe(response, observedAttemptError(response, responseErr))
+						attempt.Observe(response, observedAttemptError(req.Context, response, responseErr))
 						attempt.End()
 					}()
 				}
@@ -9117,7 +9125,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		}
 
 		if affinityPoolSize > 1 {
-			if failure := observedAttemptError(result, bifrostError); failure != nil {
+			if failure := observedAttemptError(req.Context, result, bifrostError); failure != nil {
 				recordSessionRefusal(req.Context, affinityPoolSize, failure)
 			}
 		}
@@ -9873,7 +9881,15 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 // wire; original is the caller's request, used only to backfill echoed params, so a
 // turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
 // caller sent.
-func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (result *schemas.BifrostChatResponse, failure *schemas.BifrostError) {
+	// Mark interrupted turns before either tool loop can act on partial calls.
+	defer func() {
+		if result != nil && ctx.Value(providerUtils.PartialGenerationError) != nil {
+			for i := range result.Choices {
+				result.Choices[i].FinishReason = schemas.Ptr("error")
+			}
+		}
+	}()
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
@@ -9888,6 +9904,9 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			responsesResponse, bifrostError := provider.Responses(ctx, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
+			}
+			if err := openai.ResponsesFailure(responsesResponse); err != nil {
+				ctx.SetValue(providerUtils.PartialGenerationError, err)
 			}
 			providerUtils.RestoreResponsesToolCalls(responsesRequest, responsesResponse)
 			chatResponse := responsesResponse.ToBifrostChatResponse()
@@ -9909,7 +9928,22 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 }
 
 // dispatchResponses is the Responses API parallel of dispatchChat.
-func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest, original *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest, original *schemas.BifrostResponsesRequest) (result *schemas.BifrostResponsesResponse, failure *schemas.BifrostError) {
+	defer func() {
+		err, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError)
+		if result == nil || err == nil || err.Error == nil {
+			return
+		}
+		result.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+		result.StopReason = nil
+		result.Error = &schemas.ResponsesResponseError{Message: err.Error.Message}
+		if err.Error.Code != nil {
+			result.Error.Code = *err.Error.Code
+		}
+		if err.Error.Type != nil {
+			result.Error.Type = *err.Error.Type
+		}
+	}()
 	responsesRequest = applyKeyServiceTierResponses(ctx, &key, responsesRequest)
 	// Prepared BEFORE the chat-fallback branch: ToChatRequest keeps only function
 	// tools, so a namespace that reached it unflattened would be dropped silently.

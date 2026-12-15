@@ -492,6 +492,9 @@ func (r *responsesAPIAdapter) hasToolCalls(response interface{}) bool {
 
 func (r *responsesAPIAdapter) extractToolCalls(response interface{}) []schemas.ChatAssistantMessageToolCall {
 	responsesResponse := response.(*schemas.BifrostResponsesResponse)
+	if responsesResponse.ToolCallsInterrupted() {
+		return nil
+	}
 	// Convert to Chat format and extract tool calls using existing logic
 	chatResponse := responsesResponse.ToBifrostChatResponse()
 	return extractToolCalls(chatResponse)
