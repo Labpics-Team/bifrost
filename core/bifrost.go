@@ -5637,6 +5637,15 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	reqProvider, reqModel, _ := req.GetRequestFields()
 
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
+	// Native Responses sockets bypass the HTTP worker. A stored reply still
+	// belongs to the same branch, whichever transport produced it.
+	websocket := req.RequestType == schemas.WebSocketResponsesRequest
+	requested := schemas.Route{Provider: reqProvider, Model: reqModel}
+	if websocket && preReq != nil && shortCircuit == nil && preReq.ResponsesRequest.HasConversationReference() {
+		if err := bifrost.resolveSessionRoute(ctx, requested, preReq); err != nil {
+			shortCircuit = &schemas.LLMPluginShortCircuit{Error: err}
+		}
+	}
 	if preReq == nil && shortCircuit == nil {
 		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
 		bifrostErr.PopulateExtraFields(req.RequestType, reqProvider, reqModel, reqModel)
@@ -5695,6 +5704,18 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 		// can read requestType/provider/model from the chunk or error.
+		if websocket && result != nil && err == nil && IsFinalChunk(ctx) {
+			event := result.ResponsesStreamResponse
+			if event != nil && (event.Type == schemas.ResponsesStreamResponseTypeCompleted || event.Type == schemas.ResponsesStreamResponseTypeIncomplete) {
+				keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
+				served := schemas.Route{Provider: wsProvider, Model: wsModel, KeyID: keyID}
+				bifrost.rememberStoredResponse(ctx, reqModel, served, event.Response)
+				if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.referenceKey != "" {
+					_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+					bifrost.observeSessionOutcome(ctx, requested, &served, false, direct, nil)
+				}
+			}
+		}
 		if result != nil {
 			result.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
 		}
@@ -12232,7 +12253,8 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 		for i := range supportedKeys {
 			if pref.KeyID != "" && supportedKeys[i].ID == pref.KeyID {
 				socketKey = &supportedKeys[i]
-				if !pref.OtherModel {
+				resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+				if !pref.OtherModel && resolved.reference.KeyID == "" {
 					return []schemas.Key{*socketKey}, false, nil
 				}
 				break

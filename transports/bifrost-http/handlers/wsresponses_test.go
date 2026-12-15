@@ -752,6 +752,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	fake := &fakeOpenAIResponses{replies: []string{
 		`{"type":"response.completed","response":{"id":"resp_local","store":false}}`,
 		`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+		`{"type":"response.completed","response":{"id":"resp_saved","store":true}}`,
 	}}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.KVStore = store
@@ -762,8 +763,10 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	const next = `{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":false,"input":"more"}`
 	for i, frame := range []string{
 		`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`,
-		next, next,
+		next,
+		`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`,
 		`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`,
+		`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_saved","input":"return"}`,
 	} {
 		before := session.Upstream()
 		h.handleResponseCreate(session, headers, []byte(frame))
@@ -779,7 +782,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b"}, fake.wsAuth)
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
 	require.Empty(t, fake.httpBodies)
 }
 
