@@ -84,7 +84,10 @@ test('resolved incidents retain visible causes independently of generic summarie
     closed_at: '2026-11-21T10:01:00Z', resolved_at: '2026-11-21T10:01:00Z',
     summary: 'The route recovered.', action: 'Normal selection resumed.', checks: 3, failed_checks: 1, refused_again: 0,
   }
-  await page.route('**/api/adaptive-routing/incidents?*', route => route.fulfill({ json: { incidents: [incident], total: 1 } }))
+  await page.route('**/api/adaptive-routing/incidents?*', route => route.fulfill({ json: {
+    incidents: [incident], total: 27,
+    summary: { window_total: 27, needs_attention: 4, ongoing: 7, resolved: 20, median_resolved_ms: 722000, longest_ongoing_ms: 20820000 },
+  } }))
   await page.route('**/api/adaptive-routing/incidents/resolved-incident?*', route => route.fulfill({ json: {
     incident, events: [
       { id: 'event-1', timestamp: incident.opened_at, kind: 'opened', failure_class: 'rate_limit', message: 'A route was held.' },
@@ -92,13 +95,26 @@ test('resolved incidents retain visible causes independently of generic summarie
     ],
   } }))
   await page.goto('/workspace/adaptive-routing/incidents')
-  await expect(page.getByTestId('adaptive-incident-cause')).toHaveText('Rate limit reached')
-  await expect(page.getByTestId('adaptive-incident-row')).toContainText('The route serves normally again.')
+  const metrics = page.getByTestId('adaptive-incident-metrics')
+  await expect(metrics).toContainText('27')
+  await expect(metrics.getByRole('button', { name: /Needs attention/i })).toContainText('4')
+  await expect(metrics).toContainText('12m2s')
+  await expect(metrics).toContainText('5h47m')
+  await expect(page.getByTestId('adaptive-incidents-filters')).toBeVisible()
+  await expect(page.getByTestId('adaptive-incidents-from')).toHaveCount(0)
+  await expect(page.getByRole('columnheader', { name: 'Status', exact: true })).toBeVisible()
+  await expect(page.getByTestId('adaptive-incident-cause')).toHaveText('Rate limited')
+  const row = page.getByTestId('adaptive-incident-row')
+  await expect(row).not.toContainText('The route serves normally again.')
+  await expect(row.getByRole('cell').nth(2)).toHaveText('Resolved', { useInnerText: true })
+  await expect(row.getByRole('cell').first().locator('time').last()).toHaveText(/^\d{2}:\d{2}$/)
+  await expect(row).toContainText('Held the key')
   await page.getByTestId('adaptive-incident-open').click()
   const detail = page.getByTestId('adaptive-incident-detail')
-  await expect(detail.locator('dd').filter({ hasText: 'Rate limit reached' })).toBeVisible()
-  await expect(detail.getByTestId('adaptive-incident-event-cause').first()).toHaveText('Failure class: Rate limit reached')
-  await expect(detail.getByTestId('adaptive-incident-event-cause').last()).toHaveText('Failure class: new_provider_failure')
+  await expect(detail).toContainText('The route serves normally again.')
+  await expect(detail.locator('dd').filter({ hasText: 'Rate limited' })).toBeVisible()
+  await expect(detail.getByTestId('adaptive-incident-event-cause').first()).toHaveText('Cause: Rate limited')
+  await expect(detail.getByTestId('adaptive-incident-event-cause').last()).toHaveText('Cause: new_provider_failure')
   await expect(detail).toContainText('No request ID was recorded.')
   await page.screenshot({ path: testInfo.outputPath('resolved-incident-causes.png'), fullPage: true })
 })
@@ -304,6 +320,7 @@ test('incident list keeps the overlap date mode when a bound is cleared or edite
     return route.fulfill({ json: { incidents: [heldIncident], total: 1 } })
   })
   await page.goto('/workspace/adaptive-routing/incidents?live=false&overlap=true&from=2026-12-04T10%3A00%3A00Z&to=2026-12-04T14%3A00%3A00Z')
+  await page.getByTestId('adaptive-incidents-period').click()
   const start = page.getByTestId('adaptive-incidents-from')
   const end = page.getByTestId('adaptive-incidents-to')
   await expect(start).toHaveAccessibleName('Overlapping from')
@@ -445,9 +462,10 @@ test('Russian incident text follows system codes and preserves provider text and
     ],
   } }))
   await page.goto('/workspace/adaptive-routing/incidents?live=false')
-  await expect(page.getByTestId('adaptive-incident-row')).toContainText('Маршрут больше не наблюдается. Восстановление не подтверждено.')
+  await expect(page.getByTestId('adaptive-incident-row')).not.toContainText('Восстановление не подтверждено.')
   await page.getByTestId('adaptive-incident-open').click()
   const detail = page.getByTestId('adaptive-incident-detail')
+  await expect(detail).toContainText('Маршрут больше не наблюдается. Восстановление не подтверждено.')
   await expect(detail).toContainText('В течение часа реальный трафик не подтвердил восстановление.')
   await expect(detail).toContainText('Наблюдаемое состояние маршрута изменилось:')
   await expect(detail).toContainText('Provider diagnostic in original language')

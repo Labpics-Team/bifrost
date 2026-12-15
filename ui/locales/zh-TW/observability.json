@@ -148,7 +148,8 @@
 			"newest": "最新優先",
 			"oldest": "最早優先",
 			"attention": "需關注優先",
-			"longest": "最長優先"
+			"longest": "最長優先",
+			"shortest": "時間由短到長"
 		},
 		"filterFields": {
 			"provider": "供應商",
@@ -172,8 +173,29 @@
 			"transient": "供應商暫時故障",
 			"unknown": "未知故障",
 			"timeout": "請求逾時",
-			"cancelled": "請求已取消"
-		}
+			"cancelled": "請求已取消",
+			"all_keys": "所有金鑰均失敗",
+			"some_keys": "部分金鑰失敗",
+			"error_rate": "錯誤率超過閾值",
+			"latency": "延遲顯著高於正常水準",
+			"performance": "延遲或錯誤率升高"
+		},
+		"checkAccess": "檢查金鑰或配額",
+		"noAction": "無需操作",
+		"everyModel": "所有模型",
+		"needsAttention": "需要關注",
+		"medianResolution": "解決時間中位數",
+		"longestOngoing": "進行中最長時間",
+		"ongoing": "進行中",
+		"allTime": "所有時間",
+		"keyHeld": "金鑰暫停",
+		"lowerScore": "評分降低",
+		"routeFailed": "路由無法使用",
+		"routeDegraded": "路由健康狀況下降",
+		"outOf": "/",
+		"stillOpen": "進行中",
+		"confirmedResolved": "已解決",
+		"checkCount": "檢查次數"
 	},
 	"labels": {
 		"total": "總計",

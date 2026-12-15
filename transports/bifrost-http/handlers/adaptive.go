@@ -142,12 +142,12 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 		return query, err
 	}
 	switch query.Sort {
-	case "", "newest", "oldest", "attention", "longest":
+	case "", "newest", "oldest", "attention", "longest", "shortest":
 	default:
 		return query, errors.New("invalid incident sort")
 	}
 	switch query.Status {
-	case "", "needs_attention", "mitigated", "recovering", "resolved", "waiting_for_traffic", "no_longer_observed":
+	case "", "ongoing", "needs_attention", "mitigated", "recovering", "resolved", "waiting_for_traffic", "no_longer_observed":
 	default:
 		return query, errors.New("invalid incident status")
 	}
@@ -164,6 +164,21 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 	if value := string(args.Peek("to")); value != "" {
 		if query.To, err = time.Parse(time.RFC3339, value); err != nil {
 			return query, errors.New("to must be an RFC3339 timestamp")
+		}
+	}
+	if period := string(args.Peek("period")); period != "" {
+		if !query.From.IsZero() || !query.To.IsZero() || query.Overlap {
+			return query, errors.New("use either a period or explicit dates")
+		}
+		switch period {
+		case "6h":
+			query.Window = 6 * time.Hour
+		case "24h":
+			query.Window = 24 * time.Hour
+		case "7d":
+			query.Window = 7 * 24 * time.Hour
+		default:
+			return query, errors.New("invalid incident period")
 		}
 	}
 	if query.Overlap && (query.From.IsZero() || query.To.IsZero()) {

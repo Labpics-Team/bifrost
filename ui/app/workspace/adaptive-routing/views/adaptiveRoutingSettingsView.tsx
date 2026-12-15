@@ -15,7 +15,6 @@ import type { AdaptiveRoutingConfig } from "@/lib/types/adaptiveRouting";
 import { adaptiveRoutingConfigSchema } from "@/lib/types/schemas";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Link } from "@tanstack/react-router";
 import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -61,7 +60,6 @@ export default function AdaptiveRoutingSettingsView() {
 
 function AdaptiveRoutingSettingsForm({ config, configured }: { config: AdaptiveRoutingConfig; configured: boolean }) {
 	const { t } = useTranslation("observability");
-	const { t: shell } = useTranslation("shell");
 	const { t: common } = useTranslation("common");
 	const canUpdate = useRbac(RbacResource.AdaptiveRouter, RbacOperation.Update);
 	const [save, { isLoading: isSaving }] = useUpdateAdaptiveRoutingConfigMutation();
@@ -126,7 +124,7 @@ function AdaptiveRoutingSettingsForm({ config, configured }: { config: AdaptiveR
 									control={form.control}
 									name="reroute_target"
 									render={({ field }) => (
-										<FormItem className="mt-4 space-y-2 border-t pt-4">
+										<FormItem className="mt-4 flex flex-wrap items-center justify-between gap-3 space-y-0 border-t pt-4">
 											<FormLabel>{t("adaptiveRouting.redirectTo")}</FormLabel>
 											<Select
 												value={field.value}
@@ -204,10 +202,7 @@ function AdaptiveRoutingSettingsForm({ config, configured }: { config: AdaptiveR
 						<AlertDescription>{form.formState.errors.root.message}</AlertDescription>
 					</Alert>
 				)}
-				<div className="flex items-center justify-between gap-3 pb-4">
-					<Button asChild variant="outline">
-						<Link to="/workspace/adaptive-routing">{shell("nav.adaptiveRoutingDashboard")}</Link>
-					</Button>
+				<div className="flex justify-end pb-4">
 					<Button type="submit" disabled={!canUpdate || isSaving || (configured && !hasChanges)} data-testid="adaptive-routing-save">
 						{isSaving ? common("loading") : common("save")}
 					</Button>

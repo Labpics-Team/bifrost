@@ -148,7 +148,8 @@
 			"newest": "新しい順",
 			"oldest": "古い順",
 			"attention": "対応が必要な順",
-			"longest": "長い順"
+			"longest": "長い順",
+			"shortest": "短い順"
 		},
 		"filterFields": {
 			"provider": "プロバイダー",
@@ -172,8 +173,29 @@
 			"transient": "プロバイダーの一時的な障害",
 			"unknown": "不明な障害",
 			"timeout": "タイムアウト",
-			"cancelled": "リクエストがキャンセルされました"
-		}
+			"cancelled": "リクエストがキャンセルされました",
+			"all_keys": "すべてのキーで障害",
+			"some_keys": "一部のキーで障害",
+			"error_rate": "エラー率がしきい値を超過",
+			"latency": "レイテンシが通常より大幅に上昇",
+			"performance": "レイテンシまたはエラー率が上昇"
+		},
+		"checkAccess": "キーまたはクォータを確認",
+		"noAction": "対応は不要です",
+		"everyModel": "全モデル",
+		"needsAttention": "要対応",
+		"medianResolution": "解決時間の中央値",
+		"longestOngoing": "継続中の最長時間",
+		"ongoing": "対応中",
+		"allTime": "全期間",
+		"keyHeld": "キーを保留",
+		"lowerScore": "スコアを引き下げ",
+		"routeFailed": "ルートを利用不可",
+		"routeDegraded": "ルートの状態が悪化",
+		"outOf": "/",
+		"stillOpen": "対応中",
+		"confirmedResolved": "解決済み",
+		"checkCount": "確認回数"
 	},
 	"labels": {
 		"total": "合計",

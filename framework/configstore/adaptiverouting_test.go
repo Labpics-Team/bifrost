@@ -290,6 +290,58 @@ func TestAdaptiveStoreIncidentWindowUsesLifetime(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidIncidentQuery)
 }
 
+// A page boundary must not change the population behind the four figures.
+func TestAdaptiveStoreIncidentSummary(t *testing.T) {
+	s, _ := adaptiveTestStore(t, filepath.Join(t.TempDir(), "config.db"))
+	ctx := context.Background()
+	now := time.Now().UTC()
+	m := AdaptiveMutation{Revision: 1}
+	for _, row := range []struct {
+		id, provider, status string
+		age, duration        time.Duration
+	}{
+		{"expired", "p", "resolved", 9 * time.Hour, time.Minute},
+		{"still-open", "p", "mitigated", 12 * time.Hour, 0},
+		{"ignored", "q", "needs_attention", time.Hour, 0},
+		{"priority", "p", "needs_attention", 16 * time.Hour, 0},
+		{"stale", "p", "no_longer_observed", time.Hour, time.Minute},
+		{"overlap", "p", "resolved", 6*time.Hour + time.Minute, 2 * time.Minute},
+		{"recent", "p", "resolved", time.Hour, 4 * time.Minute},
+	} {
+		start := now.Add(-row.age)
+		i := Incident{ID: row.id, Provider: row.provider, Scope: "provider_model", Status: row.status, OpenedAt: start, UpdatedAt: start}
+		if row.duration != 0 {
+			end := start.Add(row.duration)
+			i.ClosedAt, i.UpdatedAt = &end, end
+			if row.status == "resolved" {
+				i.ResolvedAt = &end
+			}
+		}
+		m.UpsertIncidents = append(m.UpsertIncidents, i)
+	}
+	require.NoError(t, s.Apply(ctx, m))
+	q := IncidentQuery{Provider: "p", Window: 6 * time.Hour, Sort: "attention", Limit: 1}
+	var order []string
+	for range 6 {
+		page, err := s.ListIncidents(ctx, q)
+		require.NoError(t, err)
+		require.Len(t, page.Incidents, 1)
+		order = append(order, page.Incidents[0].ID)
+		require.EqualValues(t, 5, page.Total)
+		require.EqualValues(t, 6, page.Summary.WindowTotal)
+		require.EqualValues(t, 1, page.Summary.NeedsAttention)
+		require.EqualValues(t, 2, page.Summary.Ongoing)
+		require.EqualValues(t, 2, page.Summary.Resolved)
+		require.Equal(t, (3 * time.Minute).Milliseconds(), *page.Summary.MedianResolvedMS)
+		require.InDelta(t, (16 * time.Hour).Milliseconds(), *page.Summary.LongestOngoingMS, 10000)
+		q.Cursor = page.NextCursor
+		if q.Cursor == "" {
+			break
+		}
+	}
+	require.Equal(t, []string{"priority", "still-open", "stale", "recent", "overlap"}, order)
+}
+
 func TestAdaptiveStoreQueriesAndRetention(t *testing.T) {
 	s, _ := adaptiveTestStore(t, filepath.Join(t.TempDir(), "config.db"))
 	ctx := context.Background()
@@ -345,6 +397,17 @@ func TestAdaptiveStoreQueriesAndRetention(t *testing.T) {
 	page, err := s.ListIncidents(ctx, IncidentQuery{Sort: "attention"})
 	require.NoError(t, err)
 	require.Equal(t, "a", page.Incidents[2].ID)
+	require.Equal(t, int64(2), page.Summary.Ongoing)
+	require.Equal(t, int64(1), page.Summary.Resolved)
+	require.NotNil(t, page.Summary.MedianResolvedMS)
+	require.Equal(t, end.Sub(closed.OpenedAt).Milliseconds(), *page.Summary.MedianResolvedMS)
+	require.NotNil(t, page.Summary.LongestOngoingMS)
+	ongoing, err := s.ListIncidents(ctx, IncidentQuery{Status: "ongoing", Sort: "shortest", Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, ongoing.Incidents, 1)
+	require.Equal(t, int64(2), ongoing.Total)
+	require.Equal(t, int64(3), ongoing.Summary.WindowTotal)
+	require.Nil(t, ongoing.Summary.MedianResolvedMS)
 	page, err = s.ListIncidents(ctx, IncidentQuery{Sort: "longest"})
 	require.NoError(t, err)
 	require.Len(t, page.Incidents, 3)
