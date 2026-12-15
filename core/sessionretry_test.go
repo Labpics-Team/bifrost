@@ -123,6 +123,20 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 	}
 }
 
+// Expire TTFT while the first event is being projected from a whole HTTP
+// result. The upstream has already answered; no fallback may run now.
+type expireOnProjection struct {
+	streamHookRecorder
+	seen atomic.Bool
+}
+
+func (p *expireOnProjection) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if deadline := providerUtils.AttemptAbortFromContext(ctx); deadline != nil && resp != nil && !p.seen.Swap(true) {
+		deadline.Expire()
+	}
+	return resp, err, nil
+}
+
 // A zero retry budget limits this request. A later turn still gets to
 // use the native pool when the preferred key could not accept this one.
 func TestSessionPoolAfterRefusal(t *testing.T) {
@@ -137,9 +151,19 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 		{"unknown response", 429, true, 1}, {"conversation", 429, true, 1},
 		{"failed fallback", 429, false, 0}, {"failed job", 200, false, 0},
 		{"wrapped failed job", 429, false, 0},
+		{"stream failed job", 200, false, 0}, {"stream wrapped failed job", 429, false, 0},
+		{"stream receipt", 200, false, 0}, {"stream wrapped receipt", 429, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := tc.name == "failed job" || tc.name == "wrapped failed job"
+			receipt := strings.HasSuffix(tc.name, "receipt")
+			job := receipt || strings.HasSuffix(tc.name, "failed job")
+			stream := strings.HasPrefix(tc.name, "stream ")
+			deadline := &expireOnProjection{}
+			var hooks []schemas.LLMPlugin
+			if stream {
+				hooks = append(hooks, deadline)
+			}
+			const complete = `{"id":"resp_ok","object":"response","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`
 			var a, b, fallback atomic.Int32
 			u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
@@ -152,9 +176,16 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 					return
 				}
 				if r.Header.Get("Authorization") == "Bearer sk-a" {
-					a.Add(1)
+					if a.Add(1) > 1 && receipt {
+						writeJSON(w, 200, complete)
+						return
+					}
 					if job {
-						reply := `{"id":"resp_started","object":"response","status":"failed","error":{"code":"rate_limit_exceeded","message":"Rejected"},"output":[]}`
+						output := "[]"
+						if receipt {
+							output = `[{"type":"mcp_call","id":"mcp_17","name":"submit","arguments":"{}","server_label":"local","status":"completed","output":"receipt-17"}]`
+						}
+						reply := `{"id":"resp_started","object":"response","status":"failed","error":{"code":"rate_limit_exceeded","message":"Rejected"},"output":` + output + `}`
 						if tc.code != 200 {
 							reply = `{"error":{"code":"rate_limit_error","message":"Relay quota"},"response":` + reply + `}`
 						}
@@ -167,7 +198,7 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 					return
 				}
 				b.Add(1)
-				writeJSON(w, 200, `{"id":"resp_ok","object":"response","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
+				writeJSON(w, 200, complete)
 			}))
 			t.Cleanup(u.Close)
 			account := NewMockAccount()
@@ -183,7 +214,7 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 				return keys[len(keys)-1], nil
 			}
 			client, err := Init(t.Context(), schemas.BifrostConfig{
-				Account: account, KVStore: kv, KeySelector: selector,
+				Account: account, KVStore: kv, KeySelector: selector, LLMPlugins: hooks,
 				Logger: NewDefaultLogger(schemas.LogLevelError), ProviderAttemptObserver: observer,
 			})
 			if err != nil {
@@ -217,13 +248,42 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 				} else if tc.code == 503 {
 					req.Input = append(req.Input, schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeItemReference), ID: schemas.Ptr("msg_stored")})
 				}
-				reply, requestErr := client.ResponsesRequest(ctx, req)
+				var reply *schemas.BifrostResponsesResponse
+				var requestErr *schemas.BifrostError
+				if stream {
+					ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, time.Minute)
+					chunks, err := client.ResponsesStreamRequest(ctx, req)
+					if err != nil || chunks == nil {
+						t.Fatalf("turn %d: stream error: %v", i, err)
+					}
+					for chunk := range chunks {
+						if chunk.BifrostError != nil {
+							requestErr = chunk.BifrostError
+						}
+						if event := chunk.BifrostResponsesStreamResponse; event != nil && event.Response != nil {
+							reply = event.Response
+						}
+					}
+				} else {
+					reply, requestErr = client.ResponsesRequest(ctx, req)
+				}
 				if i == 0 && tc.retries == 0 {
 					if job {
 						if requestErr != nil || reply == nil || reply.Error == nil || reply.Error.Code != "rate_limit_exceeded" || fallback.Load() != 0 {
 							t.Fatalf("failed job was replayed or hidden: %v %v", reply, requestErr)
 						}
-						if len(observer.done) != 1 || (<-observer.done).failure != schemas.FailureClassRateLimit {
+						if (len(reply.Output) != 0) != receipt {
+							t.Fatalf("unexpected returned work: %v", reply.Output)
+						}
+						if stream && !deadline.seen.Load() {
+							t.Fatal("no active first-token deadline at projection")
+						}
+						select {
+						case attempt := <-observer.done:
+							if attempt.failure != schemas.FailureClassRateLimit || observer.begin.Load() != 1 {
+								t.Fatalf("provider failure = %v, attempts = %d", attempt.failure, observer.begin.Load())
+							}
+						case <-time.After(time.Second):
 							t.Fatal("terminal error did not reach provider health")
 						}
 					} else if tc.name == "failed fallback" {
@@ -237,12 +297,16 @@ func TestSessionPoolAfterRefusal(t *testing.T) {
 					len(reply.Output[0].Content.ContentBlocks) != 1 || reply.Output[0].Content.ContentBlocks[0].Text == nil || *reply.Output[0].Content.ContentBlocks[0].Text != "ok" {
 					t.Fatalf("turn %d: reply=%v error=%v", i, reply, requestErr)
 				}
-				if a.Load() != 1 || int(b.Load()) != i+tc.retries {
+				wantA, wantB := 1, i+tc.retries
+				if receipt {
+					wantA, wantB = i+1, 0
+				}
+				if int(a.Load()) != wantA || int(b.Load()) != wantB {
 					t.Fatalf("turn %d: calls A=%d B=%d", i, a.Load(), b.Load())
 				}
 			}
 			want := "b"
-			if tc.branch {
+			if tc.branch || receipt {
 				want = "a"
 			}
 			requireSessionState(t, kv, "turn", SessionStateKindKey, schemas.OpenAI, "m", want)

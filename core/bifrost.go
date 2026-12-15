@@ -6136,6 +6136,9 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 // The outcome reported to health and affinity is independent of whether
 // the provider returned an HTTP error or a failed job in a valid response.
 func observedAttemptError(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
+	if err == nil && result == nil && ctx != nil {
+		err, _ = ctx.Value(openai.BufferedResponseFailure).(*schemas.BifrostError)
+	}
 	if err == nil && result != nil {
 		if event := result.ResponsesStreamResponse; event != nil {
 			return openai.ResponsesStreamFailure(event)
@@ -6154,10 +6157,16 @@ const bodyDispatchedKey schemas.BifrostContextKey = "bifrost-body-dispatched"
 
 // Even before the first output token a tool may have run or a background
 // job may exist. A streamed request body also cannot be sent twice.
-func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
+func hasWorkToPreserve(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
 	return err != nil && err.ExtraFields.ProviderJob != nil ||
 		ctx != nil && (ctx.Value(schemas.BifrostContextKeyInjectedToolsExecuted) == true || ctx.Value(bodyDispatchedKey) == true ||
 			ctx.Value(providerUtils.PartialGenerationError) != nil)
+}
+
+// A finished job without output still ends this request. Unlike a tool
+// receipt or a running job it does not pin the next turn to a refused key.
+func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
+	return hasWorkToPreserve(ctx, err) || ctx != nil && ctx.Value(openai.BufferedResponseFailure) != nil
 }
 
 func shouldContinueWithFallbacks(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
@@ -6314,6 +6323,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(providerUtils.PartialGenerationError, nil)
+	ctx.ClearValue(openai.BufferedResponseFailure)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -6561,7 +6571,11 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 	}
 	defer func() {
 		if native == nil || !native.handled {
-			bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
+			failure := observedAttemptError(ctx, nil, bifrostErr)
+			if failure != nil {
+				served = nil
+			}
+			bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, failure)
 		}
 	}()
 	stampRequestedRoute(ctx, requested)
@@ -6576,6 +6590,7 @@ func (bifrost *Bifrost) dispatchStream(ctx *schemas.BifrostContext, req *schemas
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 	ctx.ClearValue(bodyDispatchedKey)
 	ctx.SetValue(providerUtils.PartialGenerationError, nil)
+	ctx.ClearValue(openai.BufferedResponseFailure)
 	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	// Ensure request ID is set in context before PreHooks
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {

@@ -78,6 +78,24 @@ func interruptedResponsesResult(failure *schemas.BifrostError) *schemas.BifrostR
 	return r
 }
 
+// BufferedResponseFailure records a failed whole reply with no returned
+// work. It ends the current stream without pinning the next turn.
+const BufferedResponseFailure schemas.BifrostContextKey = "bifrost-buffered-response-failure"
+
+func bufferedResponseEvents(ctx *schemas.BifrostContext, r *schemas.BifrostResponsesResponse) []schemas.BifrostResponsesStreamResponse {
+	// The provider has already answered. Projecting it through post-hooks
+	// must not turn a first-token timeout into another provider call.
+	providerUtils.AttemptAbortFromContext(ctx).Disarm()
+	if failure := ResponsesFailure(r); failure != nil {
+		if r.HasCommittedOutput() {
+			ctx.SetValue(providerUtils.PartialGenerationError, failure)
+		} else {
+			ctx.SetValue(BufferedResponseFailure, failure)
+		}
+	}
+	return providerUtils.ResponsesEvents(r)
+}
+
 // ResponsesFailure normalizes an unsuccessful Responses object for observers.
 // A reply with an ID may already represent work. Reporting the failure must
 // not cause the request to be sent again.

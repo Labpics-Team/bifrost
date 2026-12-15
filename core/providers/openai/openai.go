@@ -2455,7 +2455,8 @@ func HandleOpenAIResponsesStreaming(
 		if result := interruptedHTTPResponse(ctx, failure); result != nil {
 			recordResponsesServerToolUsage(result, jsonBody)
 			result.ExtraFields.Latency = latency.Milliseconds()
-			events := providerUtils.ResponsesEvents(result)
+			defer providerUtils.EnsureStreamFinalizerCalled(ctx, postHookSpanFinalizer)
+			events := bufferedResponseEvents(ctx, result)
 			out := make(chan *schemas.BifrostStreamChunk, len(events))
 			providerUtils.SendResponsesEvents(ctx, postHookRunner, out, postHookSpanFinalizer, events, postResponseConverter)
 			close(out)
@@ -2554,7 +2555,7 @@ func HandleOpenAIResponsesStreaming(
 					if sendBackRawRequest {
 						providerUtils.ParseAndSetRawRequest(&result.ExtraFields, jsonBody)
 					}
-					providerUtils.SendResponsesEvents(ctx, postHookRunner, responseChan, postHookSpanFinalizer, providerUtils.ResponsesEvents(result), postResponseConverter)
+					providerUtils.SendResponsesEvents(ctx, postHookRunner, responseChan, postHookSpanFinalizer, bufferedResponseEvents(ctx, result), postResponseConverter)
 					return
 				}
 			}
