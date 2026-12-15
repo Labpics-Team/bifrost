@@ -58,7 +58,14 @@ func latencyFactor(ratio float64) float64 {
 	return 0.5 + 0.5/math.Sqrt(max(1, ratio))
 }
 
-// A transient cooldown excludes traffic only until its deadline. Expiry is not
+// A cooldown may defer to an untried route or one still accepting
+// work. Once every choice has refused, old failures cannot prove that
+// the most recently tried route is the only one with capacity.
+func (r *route) accepting() bool {
+	return r == nil || r.Consecutive == 0
+}
+
+// A transient cooldown defers traffic until its deadline. Expiry is not
 // a successful observation: the key stays recovering until real outcomes earn
 // back its share, even when restored from an older checkpoint.
 func (r *route) failed(now time.Time) bool {
@@ -113,8 +120,8 @@ func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline flo
 	return score
 }
 
-// lastResortScoreLocked describes usable evidence after ordinary health
-// selection has exhausted its pool. A temporary refusal does not establish
+// lastResortScoreLocked describes usable evidence when the whole pool
+// is refusing work. A temporary refusal does not establish
 // the same absence of capacity as a rejected credential or model. No hold
 // is released and no ordinary eligibility is granted by this calculation.
 func (c *Controller) lastResortScoreLocked(id routeID, now time.Time) float64 {

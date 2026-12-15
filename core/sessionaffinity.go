@@ -43,12 +43,15 @@ type sessionResolution struct {
 	keyRoute           schemas.Route // the route ResolveKey answered for
 	keyID              string        // the key binding the request followed on keyRoute
 	keyVersion         uint64
+	reselectKey        bool          // the primary refused and an untried alternative remains
 	fallbackKeyRoute   schemas.Route // the last fallback's binding was observed, not followed
 	fallbackKeyVersion uint64
 	reference          schemas.Route // exact owner of an earlier response or tool turn
-	scope              replayScope   // fixed before selecting the route or arming a fallback timer
-	unavailable        bool          // a referenced placement is no longer offered
-	local              bool          // a plugin answered without dispatch
+	referenceKey       string
+	referenceVersion   uint64
+	scope              replayScope // fixed before selecting the route or arming a fallback timer
+	unavailable        bool        // a referenced placement is no longer offered
+	local              bool        // a plugin answered without dispatch
 }
 
 // sessionAffinity is the session affinity Bifrost ships, installed when the configuration
@@ -218,18 +221,38 @@ func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 	return resolved.scope != portableInput
 }
 
-// Observe implements schemas.SessionAffinity: a served request binds the session to the route
-// and key that served it. A binding the request followed is refreshed when it served and
-// replaced when something else did; a session with no binding takes the first that lands. A
-// fallback that served replaces the key binding it observed on its provider. Each change
-// requires that the observed version is still current. A binding the request followed and did not serve on is dropped, whether
-// the request failed outright or a fallback rescued it. A failure writes nothing else, and a
-// binding the request did not follow says nothing about the failure and is left alone.
-// Cancellation and a failed placed replay leave the binding unchanged.
-// A request that carried a direct key
-// and was served by a fallback binds no route: only the first route is tried with the caller's
-// key, so the fallback served on the gateway's keys and says nothing about where the caller's
-// key works.
+// Save primary evidence before a fallback replaces the attempt trail.
+// This never grants a retry. Only the next turn can make a fresh pick.
+func recordSessionRefusal(ctx *schemas.BifrostContext, poolSize int, err *schemas.BifrostError) {
+	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 || cannotReplay(ctx, err) || cancelledByCaller(err) {
+		return
+	}
+	r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	trail, _ := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
+	if len(trail) == 0 || trail[0].KeyID != r.keyID {
+		return
+	}
+	first := trail[0]
+	// A terminal Responses object has no HTTP failure in the retry loop.
+	if len(trail) == 1 && first.FailureClass == "" && !err.IsBifrostError {
+		first.FailureClass, first.StatusCode = ClassifyFailure(err), err.StatusCode
+	}
+	if !first.FailureClass.IsPerKey() &&
+		!(first.FailureClass == schemas.FailureClassTransient && first.StatusCode != nil && *first.StatusCode >= 500) {
+		return
+	}
+	tried := make(map[string]bool)
+	for _, attempt := range trail {
+		tried[attempt.KeyID] = true
+	}
+	if len(tried) < poolSize {
+		r.reselectKey = true
+		ctx.SetValue(sessionAffinityResolvedKey, r)
+	}
+}
+
+// Observe updates the binding the request actually followed. A stored
+// response has a separate preference from the latest turn of its session.
 func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
 	if a == nil || a.kv == nil || ctx == nil {
 		return
@@ -237,13 +260,28 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	ttl := sessionTTLFromContext(ctx)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 
-	// Continuing an earlier branch must not move the latest session preference.
-	if resolved.local || resolved.reference.Provider != "" {
+	if resolved.local || cancelledByCaller(outcome.Err) {
 		return
 	}
-	// A refused continuation neither moves nor refreshes its placement.
-	// Availability and access still come from the current eligible pool.
-	if outcome.Served == nil && (resolved.scope != portableInput || cancelledByCaller(outcome.Err)) {
+	if outcome.Served == nil && resolved.scope != portableInput && (!resolved.reselectKey || outcome.Err == nil || cannotReplay(ctx, outcome.Err)) {
+		return
+	}
+	if resolved.referenceKey != "" && !outcome.DirectKey {
+		// A successful continuation can establish an unknown branch after
+		// a restart. A refusal can only clear its credential, never the route.
+		owner := resolved.reference
+		if outcome.Served != nil {
+			owner = *outcome.Served
+		}
+		if owner.Provider != "" {
+			owner.KeyID = outcome.KeyID
+			if raw, err := sonic.MarshalString(owner); err == nil {
+				a.settle(resolved.referenceKey, raw, "", resolved.referenceVersion, ttl)
+			}
+			return
+		}
+	}
+	if resolved.reference.Provider != "" {
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
@@ -252,7 +290,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		}
 	}
 	if outcome.Served == nil {
-		if resolved.route != "" && requested.Provider == "" {
+		if resolved.scope == portableInput && resolved.route != "" && requested.Provider == "" {
 			if a.forget(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model), resolved.routeVersion, fmt.Sprintf("route binding to %s", resolved.route)) {
 				ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the session forgets it and the next request follows the routing decision", requested.Model))
 			}
@@ -376,26 +414,37 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 	}
 }
 
-func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) schemas.Route {
+func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) sessionResolution {
 	if bifrost.kvStore == nil || !schemas.IsSessionAffinityActive(ctx) {
-		return schemas.Route{}
+		return sessionResolution{}
 	}
 	var id *string
+	var conversation *schemas.ResponsesResponseConversation
 	switch {
 	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
-		id = req.ResponsesRequest.Params.PreviousResponseID
+		id, conversation = req.ResponsesRequest.Params.PreviousResponseID, req.ResponsesRequest.Params.Conversation
 	case req.CompactionRequest != nil:
 		id = req.CompactionRequest.PreviousResponseID
 	case req.CountTokensRequest != nil && req.CountTokensRequest.Params != nil:
-		id = req.CountTokensRequest.Params.PreviousResponseID
+		id, conversation = req.CountTokensRequest.Params.PreviousResponseID, req.CountTokensRequest.Params.Conversation
 	}
-	if nonempty(id) {
-		var owner schemas.Route
-		if raw, ok := SessionStateString(bifrost.kvStore, SessionStateKey(ctx, "response", model, *id)); ok && sonic.UnmarshalString(raw, &owner) == nil {
-			return owner
+	kind := "response"
+	if !nonempty(id) && conversation != nil {
+		kind, id = "conversation", conversation.ResponsesResponseConversationStr
+		if c := conversation.ResponsesResponseConversationStruct; c != nil {
+			id = &c.ID
 		}
 	}
-	return schemas.Route{}
+	if !nonempty(id) {
+		return sessionResolution{}
+	}
+	key := SessionStateKey(ctx, kind, model, *id)
+	value, version, err := bifrost.kvStore.GetWithVersion(key)
+	var owner schemas.Route
+	if raw, ok := sessionStateValue(value); err == nil && ok && sonic.UnmarshalString(raw, &owner) == nil {
+		return sessionResolution{reference: owner, referenceKey: key, referenceVersion: version}
+	}
+	return sessionResolution{referenceKey: key}
 }
 
 // resolveSessionRoute asks the session affinity to settle the chain the routing hooks
@@ -407,7 +456,9 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
 	if scope := sessionReplayScope(ctx, req); scope != portableInput {
-		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: scope, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
+		resolved := bifrost.storedResponseOwner(ctx, requested.Model, req)
+		resolved.scope = scope
+		ctx.SetValue(sessionAffinityResolvedKey, resolved)
 	}
 	bifrost.applySessionRoute(ctx, requested, req)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)

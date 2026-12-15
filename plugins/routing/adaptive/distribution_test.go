@@ -50,6 +50,76 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 	t.Logf("200 native attempts, no waits or gateway refusals: %v, priority checks: %v", counts, probes)
 }
 
+// Count useful work over successive changes in capacity. A temporary
+// failure on A clears just as B starts refusing traffic. Both have refused
+// their latest attempt, so waiting on A would waste a whole window.
+func TestAdaptiveSustainedCapacityThroughRecovery(t *testing.T) {
+	for _, scope := range []string{"key", "provider", "keyless"} {
+		t.Run(scope, func(t *testing.T) {
+			c, now := providerController()
+			a, b := routeID{"p1", "m", "a"}, routeID{"p1", "m", "b"}
+			switch scope {
+			case "provider":
+				b.Provider = "p2"
+				for range 3 {
+					observe(c, a.Provider, "m", "b", responseError(503))
+				}
+				observe(c, b.Provider, "m", "a", responseError(429))
+			case "keyless":
+				c.keyless = func(schemas.ModelProvider) bool { return true }
+				a.KeyID, b.Provider, b.KeyID = "", "p2", ""
+			}
+			for range 3 {
+				observe(c, a.Provider, "m", a.KeyID, responseError(503))
+			}
+			observe(c, b.Provider, "m", b.KeyID, responseError(429))
+			pick := func(ctx *schemas.BifrostContext) routeID {
+				if scope == "key" {
+					k, err := c.SelectKey(ctx, testKeys, "p1", "m")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return routeID{"p1", "m", k.ID}
+				}
+				req := routeRequest("")
+				if err := c.Route(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				p, _, _ := req.GetRequestFields()
+				if p == b.Provider {
+					return b
+				}
+				if p != a.Provider {
+					t.Fatalf("unavailable provider %s", p)
+				}
+				return a
+			}
+			for window := range 8 {
+				const size = 100
+				served := 0
+				for i := range size {
+					// Permute the same evenly spaced draws in every window.
+					c.draw = func() float64 { return (float64(i*37%size) + 0.5) / size }
+					ctx := testContext()
+					id := pick(ctx)
+					var err *schemas.BifrostError
+					if (id == a) == (window%2 == 0) {
+						served++
+					} else {
+						err = responseError(429)
+					}
+					*now = now.Add(25 * time.Millisecond)
+					observeWithContext(c, ctx, id.Provider, "m", id.KeyID, err)
+					ctx.Cancel()
+				}
+				if served <= size/2 {
+					t.Fatalf("window %d served %d/%d, failed to beat an even split", window, served, size)
+				}
+			}
+		})
+	}
+}
+
 func TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess(t *testing.T) {
 	c, now := testController()
 	for range 3 {

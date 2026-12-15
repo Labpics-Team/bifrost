@@ -6076,6 +6076,15 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 	return &fallbackReq
 }
 
+// The outcome reported to health and affinity is independent of whether
+// the provider returned an HTTP error or a failed job in a valid response.
+func observedAttemptError(result *schemas.BifrostResponse, err *schemas.BifrostError) *schemas.BifrostError {
+	if err == nil && result != nil {
+		return openai.ResponsesFailure(result.ResponsesResponse)
+	}
+	return err
+}
+
 // Even before the first output token a tool may have run or a background
 // job may exist. A streamed request body also cannot be sent twice.
 func cannotReplay(ctx *schemas.BifrostContext, err *schemas.BifrostError) bool {
@@ -6194,6 +6203,12 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	servedFallback := false
 	defer func() {
 		if served != nil && resp != nil && resp.ResponsesResponse != nil {
+			// A terminal failure can be a valid HTTP 200 response. Return it
+			// intact, without treating it as proof of access to the history.
+			if failed := openai.ResponsesFailure(resp.ResponsesResponse); failed != nil {
+				bifrost.observeSessionOutcome(ctx, requested, nil, servedFallback, directKey, failed)
+				return
+			}
 			placement := *served
 			placement.KeyID, _ = ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 			bifrost.rememberStoredResponse(ctx, requested.Model, placement, resp.ResponsesResponse)
@@ -8640,6 +8655,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// It is nil when no key is required (e.g. providerRequiresKey=false) or for multi-key
 		// batch/file/container operations that manage their own key lists.
 		var keyProvider func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error)
+		var affinityPoolSize int
 
 		if providerRequiresKey(config.CustomProviderConfig) {
 			// ListModels needs all enabled/supported keys so providers can aggregate
@@ -8780,6 +8796,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						resolution, _ := req.Context.Value(sessionAffinityResolvedKey).(sessionResolution)
 						softPreference := len(rest) > 0 && resolution.keyID == fixedKey.ID && resolution.keyRoute == (schemas.Route{Provider: provKey, Model: mdl})
 						if softPreference {
+							if resolution.scope != portableInput {
+								affinityPoolSize = len(supportedKeys)
+							}
 							// Used keys re-enter only when the native pool completes a round;
 							// their per-request Retry-After deadlines still apply.
 							rest = supportedKeys
@@ -9043,7 +9062,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
 					defer func() {
-						attempt.Observe(response, responseErr)
+						attempt.Observe(response, observedAttemptError(response, responseErr))
 						attempt.End()
 					}()
 				}
@@ -9061,6 +9080,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if fallback := bifrost.lastKnownListModelsResponse(req.Context, provider.GetProviderKey(), req.BifrostRequest.ListModelsRequest, bifrostError); fallback != nil {
 					result, bifrostError = fallback, nil
 				}
+			}
+		}
+
+		if affinityPoolSize > 1 {
+			if failure := observedAttemptError(result, bifrostError); failure != nil {
+				recordSessionRefusal(req.Context, affinityPoolSize, failure)
 			}
 		}
 

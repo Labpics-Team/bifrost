@@ -89,7 +89,8 @@ Explicit caller/rule key pins and direct credentials retain their native
 precedence. Core owns the retry budget and native SessionAffinity owns binding
 updates. Observations from other traffic cannot displace an eligible session before
 its own attempt. A key refusal can use the normal sibling pool on the same
-route. A failed stored continuation neither moves nor refreshes the binding.
+route. After a temporary refusal, an untried key can serve a later turn
+without moving the stored history to a different provider.
 See [session affinity](/providers/session-affinity#key-level).
 
 With adaptive key selection on, errors have the strongest influence, then
@@ -114,7 +115,7 @@ chooses the primary by weight. A slightly slower provider can still serve new
 sessions. First-response latency is compared across providers for the requested
 model. Each provider contributes the average health of its usable keys.
 Held keys stay out of this average. A partial failure remains visible in incidents.
-Adaptive key selection also excludes keys in cooldown. With static key
+A cooldown defers to keys still accepting work. With static key
 selection, the average follows configured weights because a key in cooldown
 can still receive traffic. If all unheld weights are zero, each unheld key
 has equal weight.
@@ -126,9 +127,9 @@ their own active attempts. A larger key count implies no extra quota.
 The request's own fallbacks keep their order and generated alternatives
 follow in descending health order. Key selection runs within the chosen provider.
 
-When all eligible directions have zero ordinary weight, an unnamed request
-still has a native primary attempt. Its last-resort selection uses the same
-distinction between possible capacity and confirmed refusals as key selection.
+When every eligible choice has refused its latest request, a temporary
+failure elsewhere may have cleared. New work can reach that key or provider
+before the cooldown ends. Confirmed access refusals remain a last resort.
 The effective native key-pool policy (including configured-weight mode) still
 applies inside each provider. Due checks keep their priority. The all-failed
 choice does not generate additional failing fallbacks or redirect an explicitly

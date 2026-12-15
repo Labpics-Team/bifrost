@@ -2194,7 +2194,7 @@ func HandleOpenAIResponsesRequest(
 		_, diagnostic := fields["request_id"]
 		switch {
 		case decodeErr == nil && response.Error != nil && (len(fields) == 1 || len(fields) == 2 && diagnostic):
-			bifrostErr = responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: response})
+			bifrostErr = ResponsesFailure(response)
 		case decodeErr == nil && fields != nil && len(fields) == 0:
 			bifrostErr = providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderResponseEmpty, io.ErrUnexpectedEOF)
 		default:

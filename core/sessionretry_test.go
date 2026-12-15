@@ -103,9 +103,130 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 				t.Fatalf("stored branch sent to wrong key: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 			}
 			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "m", "a")
-			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), "m", &schemas.BifrostRequest{ResponsesRequest: next}); owner.Provider != "" {
+			if owner := client.storedResponseOwner(sessionCtx(name+"-other"), "m", &schemas.BifrostRequest{ResponsesRequest: next}); owner.reference.Provider != "" {
 				t.Fatal("response placement leaked across sessions")
 			}
+		})
+	}
+}
+
+// A zero retry budget limits this request. A later turn still gets to
+// use the native pool when the preferred key could not accept this one.
+func TestSessionPoolAfterRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    int
+		branch  bool
+		retries int
+	}{
+		{"signature", 429, false, 0}, {"item reference", 503, false, 0},
+		{"stored", 429, true, 0}, {"stored rotation", 429, true, 1},
+		{"unknown response", 429, true, 1}, {"conversation", 429, true, 1},
+		{"failed fallback", 429, false, 0}, {"failed job", 200, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a, b, fallback atomic.Int32
+			u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(body), "original-cipher") || tc.branch && !strings.Contains(string(body), "resp_old") {
+					t.Errorf("history changed: %s", body)
+				}
+				if gjson.GetBytes(body, "model").String() == "backup" {
+					fallback.Add(1)
+					writeJSON(w, 503, `{"error":{"message":"Unavailable","type":"server_error"}}`)
+					return
+				}
+				if r.Header.Get("Authorization") == "Bearer sk-a" {
+					a.Add(1)
+					if tc.code == 200 {
+						writeJSON(w, 200, `{"id":"resp_started","object":"response","status":"failed","error":{"code":"rate_limit_exceeded","message":"Rejected"},"output":[]}`)
+					} else if tc.code == 429 {
+						writeJSON(w, 429, azureRateLimitBody)
+					} else {
+						writeJSON(w, tc.code, `{"error":{"message":"Unavailable","type":"server_error"}}`)
+					}
+					return
+				}
+				b.Add(1)
+				writeJSON(w, 200, `{"id":"resp_ok","object":"response","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
+			}))
+			t.Cleanup(u.Close)
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, u.URL)
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = tc.retries
+			kv := newMockKVStore()
+			observer := &recordingProviderObserver{done: make(chan *recordedProviderAttempt, 16)}
+			selector := func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+				if b.Load() > 0 { // only a confirmed binding can keep B now
+					return keys[0], nil
+				}
+				return keys[len(keys)-1], nil
+			}
+			client, err := Init(t.Context(), schemas.BifrostConfig{
+				Account: account, KVStore: kv, KeySelector: selector,
+				Logger: NewDefaultLogger(schemas.LogLevelError), ProviderAttemptObserver: observer,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			bind := sessionCtx("turn")
+			defer bind.Cancel()
+			if err := kv.SetWithTTL(SessionStateKey(bind, SessionStateKindKey, string(schemas.OpenAI), "m"), "a", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "stored" || tc.name == "stored rotation" {
+				client.rememberStoredResponse(bind, "m", schemas.Route{Provider: schemas.OpenAI, Model: "m", KeyID: "a"},
+					&schemas.BifrostResponsesResponse{Store: schemas.Ptr(true), ID: schemas.Ptr("resp_old")})
+			}
+			for i := range 5 {
+				ctx := sessionCtx("turn")
+				defer ctx.Cancel()
+				req := newEncryptedReasoningRequest("original-cipher").ResponsesRequest
+				req.Provider, req.Model = schemas.OpenAI, "m"
+				if tc.name == "failed fallback" || tc.name == "failed job" {
+					req.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "backup"}}
+				} else if tc.name == "conversation" {
+					conv := &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: schemas.Ptr("resp_old")}
+					if i%2 != 0 {
+						conv = &schemas.ResponsesResponseConversation{ResponsesResponseConversationStruct: &schemas.ResponsesResponseConversationStruct{ID: "resp_old"}}
+					}
+					req.Params = &schemas.ResponsesParameters{Conversation: conv}
+				} else if tc.branch {
+					req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_old")}
+				} else if tc.code == 503 {
+					req.Input = append(req.Input, schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeItemReference), ID: schemas.Ptr("msg_stored")})
+				}
+				reply, requestErr := client.ResponsesRequest(ctx, req)
+				if i == 0 && tc.retries == 0 {
+					if tc.code == 200 {
+						if requestErr != nil || reply == nil || reply.Error == nil || reply.Error.Code != "rate_limit_exceeded" || fallback.Load() != 0 {
+							t.Fatalf("failed job was replayed or hidden: %v %v", reply, requestErr)
+						}
+						if len(observer.done) != 1 || (<-observer.done).failure != schemas.FailureClassRateLimit {
+							t.Fatal("terminal error did not reach provider health")
+						}
+					} else if tc.name == "failed fallback" {
+						if requestErr == nil || fallback.Load() != 1 {
+							t.Fatalf("error=%v fallback=%d", requestErr, fallback.Load())
+						}
+					} else {
+						requireStatus(t, requestErr, tc.code, "")
+					}
+				} else if requestErr != nil || reply == nil || len(reply.Output) != 1 || reply.Output[0].Content == nil ||
+					len(reply.Output[0].Content.ContentBlocks) != 1 || reply.Output[0].Content.ContentBlocks[0].Text == nil || *reply.Output[0].Content.ContentBlocks[0].Text != "ok" {
+					t.Fatalf("turn %d: reply=%v error=%v", i, reply, requestErr)
+				}
+				if a.Load() != 1 || int(b.Load()) != i+tc.retries {
+					t.Fatalf("turn %d: calls A=%d B=%d", i, a.Load(), b.Load())
+				}
+			}
+			want := "b"
+			if tc.branch {
+				want = "a"
+			}
+			requireSessionState(t, kv, "turn", SessionStateKindKey, schemas.OpenAI, "m", want)
 		})
 	}
 }

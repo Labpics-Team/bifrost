@@ -140,9 +140,13 @@ def handler_for(fixture):
             if outcome == "error":
                 return self.send_json({"error": {"code": "server_error", "message": "Overloaded"}, "request_id": "req_fixture"})
             text = "continued safely"
-            reply = {"id": "resp_ok", "object": "response", "model": body["model"], "created_at": int(time.time()),
-                     "status": "completed", "output": [{"id": "msg_ok", "type": "message", "role": "assistant", "status": "completed",
+            turn = len(fixture.requests)
+            reply = {"id": f"resp_{turn}", "object": "response", "model": body["model"], "created_at": int(time.time()),
+                     "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1024}, "output_tokens": 2, "total_tokens": 1202},
+                     "status": "completed", "output": [{"id": f"msg_{turn}", "type": "message", "role": "assistant", "status": "completed",
                                                       "content": [{"type": "output_text", "text": text, "annotations": []}]}]}
+            if outcome == "transformed":
+                reply["input_transformations"] = [{"type": "reasoning", "id": "rs_1", "action": "removed", "reason": "prefix_mismatch"}]
             if not body.get("stream"):
                 return self.send_json(reply)
             self.send_response(200)
@@ -164,7 +168,7 @@ def handler_for(fixture):
             if outcome == "missing":
                 send("response.created", 0, response={"id": "resp_fail", "object": "response", "status": "in_progress", "background": False})
             else:
-                send("response.output_text.delta", 0, output_index=0, content_index=0, item_id="msg_ok", delta=text)
+                send("response.output_text.delta", 0, output_index=0, content_index=0, item_id=f"msg_{turn}", delta=text)
             if outcome == "success":
                 send("response.completed", 1, response=reply)
             elif outcome == "partial":

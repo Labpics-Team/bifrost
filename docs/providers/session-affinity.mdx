@@ -66,7 +66,7 @@ If no key has access, restore access to the project that owns the state. If that
 
 For example, in Codex CLI, open the old thread with `codex resume`, select `/export` → **Save to file**, then `/new`. Ask the new session to read the saved Markdown as context and verify the last completed action. Only share the transcript with a destination authorized to see it.
 
-A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers its provider, model and managed key under a hash scoped to the caller, session, requested model and response ID. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
+A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers its provider, model and managed key under a hash scoped to the caller, session, requested model and response ID. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A successful continuation can also identify the placement of a conversation or an older response. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
 
 Plain text, ordinary function declarations and cache hints alone do not require a fixed credential. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
 
@@ -89,7 +89,7 @@ The transitions below apply only while the binding version observed by the reque
 | Bound key rejected outright (credential, quota, model access, retired model, region), a sibling key on the same provider served | TTL refreshed | Moved to the sibling key that served |
 | Served by the first provider on the caller's direct key | Written or refreshed (bare model only) | Not written |
 | Served on a pinned key (`x-bf-api-key-id`, `x-bf-api-key`, or a routing-rule pin) | Follows the provider-level rules above; the pin stays with its provider | Primary: written only if none exists. Fallback: updates the binding version captured before dispatch |
-| A continuation requiring its placement failed | Unchanged, TTL not refreshed | Unchanged, TTL not refreshed |
+| A continuation requiring its placement failed | Kept | Kept unless the preferred key temporarily refused work and the pool had untried keys |
 | Other failure after following the binding              | Deleted, the next request follows the routing decision                 | Deleted, a key is picked normally on the next request                |
 | Cancelled by the caller after following the binding    | Unchanged, the failure is not the provider's                           | Unchanged                                                            |
 | Request failed on every attempt without following a binding | Untouched                                                              | Untouched                                                            |
@@ -210,7 +210,7 @@ The same session is bound to Azure and `prod-eu-2`.
 
 ### A temporary rate limit
 
-The bound key returns a rate limit. If the configured retry budget allows it, core can try an eligible sibling. Two keys may share the same quota. If all attempts fail, the client sees the refusal. A failed stored continuation keeps its binding without extending the TTL.
+The bound key returns a rate limit. If the configured retry budget allows it, core can try an eligible sibling. Two keys may share the same quota. If all attempts fail, the client sees the refusal. If the preferred key returned a rate limit or a transient server error and some eligible keys were never tried, the next turn can pick a key normally on the same route. A later success establishes the preference. No extra retry is granted.
 
 ## Limits to know
 

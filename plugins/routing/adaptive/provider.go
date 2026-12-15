@@ -17,7 +17,8 @@ type direction struct {
 	score       float64
 	reliability float64
 	inflight    int
-	lastResort  float64 // Used only when no direction has ordinary weight.
+	lastResort  float64 // Used only when no direction is accepting work.
+	accepting   bool
 	latency     float64
 	due         *condition
 	recover     *route
@@ -186,6 +187,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		id := routeID{Provider: provider, Model: model}
 		d.score = c.healthScoreLocked(id, now, 0)
 		d.reliability = c.routes[id].reliability()
+		d.accepting = d.score > 0 && c.routes[id].accepting()
 		d.lastResort = c.lastResortScoreLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
@@ -262,6 +264,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.score += share * score
 		if score > 0 {
 			d.reliability += share * r.reliability()
+			d.accepting = d.accepting || r.accepting()
 		}
 		if r != nil {
 			d.inflight += r.Inflight
@@ -386,7 +389,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		// Ranking orders fallbacks. Sharing the primary keeps a small
 		// difference in latency or past failures from starving a provider.
 		weight := direction.weight
-		if directions[0].score == 0 {
+		if !slices.ContainsFunc(directions, func(d direction) bool { return d.accepting }) {
 			weight = func(d direction) float64 { return d.lastResort }
 		}
 		at := weightedIndex(directions, weight, c.draw())

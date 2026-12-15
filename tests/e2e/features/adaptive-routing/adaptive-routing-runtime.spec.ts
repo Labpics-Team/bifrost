@@ -235,6 +235,22 @@ test('a removed credential hands off intact history only before the answer start
   expect([...resumed.keys].sort()).toEqual(['left', 'right'])
   expect((await resumed.reply.json()).output[0].content[0].text).toBe('continued safely')
   const bound = resumed.keys[1]
+  // Reuse the actual output, including previous tool work, on each turn.
+  // Even an accepted response may report that the model removed context.
+  let previous = await resumed.reply.json()
+  let history = [...input]
+  for (let turn = 0; turn < 6; turn++) {
+    history = [...history, ...previous.output, { type: 'message', role: 'user', content: `step ${turn}` }]
+    const { reply, keys } = await send([turn === 2 ? 'transformed' : 'success'], { input: history })
+    expect(keys).toEqual([bound])
+    expect((await status()).requests.at(-1).body.input).toEqual(history)
+    previous = await reply.json()
+    expect(previous.output[0].content[0].text).toBe('continued safely')
+    expect(previous.usage.input_tokens_details.cached_tokens).toBe(1024)
+    if (turn === 2) {
+      expect(previous.input_transformations).toMatchObject([{ id: 'rs_1', action: 'removed', reason: 'prefix_mismatch' }])
+    }
+  }
   // The same adapter and session can receive Chat between Responses turns.
   const cache = { prompt_cache_key: data.prompt_cache_key, prompt_cache_retention: '24h' }
   const beforeChat = (await status()).requests.length
