@@ -566,8 +566,12 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 			processed, postErr := hooks.PostHookRunner(ctx, resp, terminalErr)
 			if (postErr == nil || postErr == terminalErr) && processed != nil && processed.ResponsesStreamResponse != nil {
-				data, err = wsClientEvent(data, processed.ResponsesStreamResponse)
-				if err != nil {
+				// A retained terminal error already travels inside this event.
+				postErr = nil
+				output := processed.ResponsesStreamResponse
+				if isTerminalStreamType(output.Type) != isTerminal {
+					postErr = newBifrostError(500, "server_error", "A plugin changed the response stream boundary")
+				} else if data, err = wsClientEvent(data, output); err != nil {
 					postErr = newBifrostError(500, "server_error", "Failed to encode the processed response event")
 				}
 			} else if postErr == nil {
@@ -576,7 +580,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 				}
 				postErr = newBifrostError(500, "server_error", "A plugin did not return a terminal response")
 			}
-			if postErr != nil && postErr != terminalErr {
+			if postErr != nil {
 				// The provider has already seen this turn. A plugin decision
 				// is neither a provider failure nor a reason to resend it.
 				if !isTerminal {

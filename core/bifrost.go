@@ -7134,7 +7134,6 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
-			markLocalAnswer(ctx)
 			return newBifrostMessageChan(ctx, resp), nil
 		}
 		// Handle short-circuit with stream
@@ -7239,7 +7238,6 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
-			markLocalAnswer(ctx)
 			return newBifrostMessageChan(ctx, resp), nil
 		}
 	}

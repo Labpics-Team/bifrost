@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -713,6 +714,8 @@ func (p *wsRoutingRule) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bif
 	if r := req.ResponsesRequest; r != nil && len(r.Input) == 2 {
 		r.Input[1].Content.ContentStr = schemas.Ptr("edited")
 		r.Params.Instructions = schemas.Ptr("new policy")
+		r.Params.User = schemas.Ptr("updated-user")
+		r.Params.ContextManagement = nil
 		delete(r.Params.ExtraParams, "discard")
 		r.Input = append([]schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("prepended")}}}, r.Input...)
 	}
@@ -727,6 +730,14 @@ func (p *wsRoutingRule) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.B
 		event := resp.ResponsesStreamResponse
 		if event.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
 			return nil, nil, nil // hidden by the plugin, still executed
+		}
+		switch p.block {
+		case "suppress-error":
+			return nil, err, nil
+		case "reopen":
+			event.Type = schemas.ResponsesStreamResponseTypeOutputTextDelta
+		case "early":
+			event.Type = schemas.ResponsesStreamResponseTypeCompleted
 		}
 		if string(event.Type) == p.block {
 			return nil, newBifrostError(400, "plugin_refusal", "withheld"), nil
@@ -799,6 +810,37 @@ func TestResponsesWSHonorsPostHooks(t *testing.T) {
 	}
 }
 
+func TestResponsesWSPostHookBoundaries(t *testing.T) {
+	for _, op := range []string{"early", "reopen", "suppress-error"} {
+		t.Run(op, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			switch op {
+			case "early":
+				fake.prelude = []string{`{"type":"response.output_text.delta","delta":"start"}`}
+			case "suppress-error":
+				fake.replies = []string{`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"interrupted"},"metadata":{"hidden":"private"}}}`}
+			}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}, block: op}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+			select {
+			case msg := <-relayed:
+				require.NotContains(t, msg, "private")
+				require.Contains(t, msg, `"type":"error"`)
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing terminal error")
+			}
+			require.Equal(t, int32(1), rule.finished.Load())
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
+}
+
 func TestResponsesWSHiddenActionPreventsReplay(t *testing.T) {
 	fake := &fakeOpenAIResponses{
 		prelude: []string{`{"type":"response.output_item.done","item":{"type":"mcp_call","id":"mcp_1","status":"completed","output":"receipt-only-17"}}`},
@@ -855,10 +897,30 @@ func TestResponsesWSLocalAnswer(t *testing.T) {
 	}
 	require.NotNil(t, session.ResponsesPreference(schemas.OpenAI, "shared", nil).RefusedOn)
 	require.Equal(t, int32(1), rule.finished.Load())
+	for _, status := range []string{schemas.ResponsesResponseStatusQueued, schemas.ResponsesResponseStatusInProgress} {
+		rule.answer = &schemas.BifrostResponsesResponse{ID: new("resp_pending"), Status: &status}
+		h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+		terminal := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, terminal, `"type":"error"`)
+		require.Contains(t, terminal, "response_pending")
+		require.Contains(t, terminal, "resp_pending")
+		require.Contains(t, terminal, status)
+	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Empty(t, fake.wsBodies)
 	require.Empty(t, fake.httpBodies)
+}
+
+// A second, untyped copy would shadow a hook's edit or removal on the wire.
+func TestResponsesWSTypedParametersHaveOneSource(t *testing.T) {
+	typ := reflect.TypeFor[schemas.ResponsesParameters]()
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" && !responsesParamsKnownFields[name] {
+			t.Errorf("%s would also be in ExtraParams", name)
+		}
+	}
 }
 
 func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
@@ -872,7 +934,7 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 			var setup fasthttp.RequestCtx
 			setup.Request.SetRequestURI("/v1/responses?target=shared")
 			headers := captureSessionHeaders(&setup)
-			first := `{"type":"response.create","model":"alias","store":false,"discard":true,"input":[
+			first := `{"type":"response.create","model":"alias","store":false,"discard":true,"context_management":[{"type":"compaction"}],"user":"old-user","input":[
 				{"type":"reasoning","encrypted_content":"opaque","summary":[],"id":"rs_original","vendor_field":{"v":1}},
 				{"type":"message","role":"user","content":"ORIGINAL"}
 			]}`
@@ -896,6 +958,9 @@ func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
 				require.Contains(t, body, "edited")
 				require.Contains(t, body, "prepended")
 				require.Contains(t, body, "new policy")
+				require.Contains(t, body, "updated-user")
+				require.NotContains(t, body, "old-user")
+				require.NotContains(t, body, "context_management")
 			}
 			if bridge {
 				require.Empty(t, fake.wsBodies)

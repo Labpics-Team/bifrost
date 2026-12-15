@@ -161,6 +161,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"stream":                 true,
 	"background":             true,
 	"background_options":     true,
+	"context_management":     true,
 	"conversation":           true,
 	"include":                true,
 	"instructions":           true,
@@ -184,6 +185,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"tool_choice":            true,
 	"tools":                  true,
 	"truncation":             true,
+	"user":                   true,
 
 	"include_server_side_tool_invocations": true,
 }

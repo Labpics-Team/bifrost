@@ -950,6 +950,7 @@ func TestStreamFinalErrorRecovery(t *testing.T) {
 			// Post-hooks run in reverse order: record the error, then recover it.
 			client := newStreamTestClient(t, account, errorRecoveringPlugin{}, recorder)
 			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.WebSocketResponsesRequest)
 			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
 				Provider: schemas.OpenAI,
 				Model:    "gpt-4o-mini",
@@ -966,6 +967,9 @@ func TestStreamFinalErrorRecovery(t *testing.T) {
 					t.Fatalf("unexpected recovered chunk: %+v", chunk)
 				}
 				chunks++
+			}
+			if !IsLocalAnswer(ctx) {
+				t.Fatal("plugin recovery must not bind to the rejected upstream")
 			}
 			pre, errs, _, _ := recorder.snapshot()
 			if chunks != 1 || pre != 1 || len(errs) != 1 {

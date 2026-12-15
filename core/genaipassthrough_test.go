@@ -170,6 +170,9 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 	var hits atomic.Int32
 	var reject atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/generate-only/") {
+			t.Errorf("operation reached incompatible route: %s", r.URL)
+		}
 		hits.Add(1)
 		var body map[string]any
 		err := json.NewDecoder(r.Body).Decode(&body)
@@ -198,7 +201,7 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 	account.configs[native].NetworkConfig.MaxRetries = 0
 	account.SetKeysForProvider(native, []schemas.Key{scenarioKey("g1", 1)})
 	const generateOnly schemas.ModelProvider = "generate-only"
-	account.AddProviderWithBaseURL(generateOnly, 4, 256, server.URL)
+	account.AddProviderWithBaseURL(generateOnly, 4, 256, server.URL+"/generate-only")
 	account.SetCustomProviderConfig(generateOnly, &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: &schemas.AllowedRequests{Responses: true}})
 	account.SetKeysForProvider(generateOnly, []schemas.Key{scenarioKey("g2", 1)})
 	client := scenarioClient(t, account, nil, newMockKVStore())

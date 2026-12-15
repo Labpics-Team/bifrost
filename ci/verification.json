@@ -87,6 +87,7 @@
       "TestResponsesWSLocalAnswer",
       "TestResponsesWSHonorsPostHooks",
       "TestResponsesWSHiddenActionPreventsReplay",
+      "TestResponsesWSPostHookBoundaries",
       "TestResponsesWSDoesNotRepeatAcceptedTurn",
       "TestConvertEventToRequestKeepsAccessPrograms",
       "TestNativeBetaHeaders",
