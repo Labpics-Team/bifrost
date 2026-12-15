@@ -24,18 +24,22 @@ func RequiresSessionPlacement(ctx *schemas.BifrostContext, req *schemas.BifrostR
 	return sessionReplayScope(ctx, req) != portableInput
 }
 
+func responseInput(req *schemas.BifrostRequest) *schemas.BifrostResponsesRequest {
+	if req.ResponsesRequest != nil {
+		return req.ResponsesRequest
+	}
+	return req.CountTokensRequest
+}
+
 func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
 	if req == nil {
 		return portableInput
 	}
-	r := req.ResponsesRequest
-	if r == nil {
-		r = req.CountTokensRequest
-	}
+	r := responseInput(req)
 	if req.CompactionRequest != nil && nonempty(req.CompactionRequest.PreviousResponseID) {
 		return placedInput
 	}
-	if r.HasConversationReference() {
+	if r.HasConversationReference() || genAIContextField(ctx, r) != "" {
 		return placedInput
 	}
 	// Item references require a provider lookup even when the client

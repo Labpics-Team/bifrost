@@ -597,14 +597,18 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 
 func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested schemas.Route, req *schemas.BifrostRequest) {
 	pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
-	if !schemas.IsSessionAffinityActive(ctx) && pref.SocketOnly == nil {
+	active := schemas.IsSessionAffinityActive(ctx) || pref.SocketOnly != nil
+	field := genAIContextField(ctx, responseInput(req))
+	if !active {
 		// A request that carries a session but switched affinity off is routed as if it had none.
 		// Say so: the session id is on the log record either way, so a trail that stayed silent
 		// here reads as though affinity was consulted and had nothing to add.
 		if sessionIDFromContext(ctx) != "" {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Request carries a session but asked not to follow it, so the routing decision stands for %s", requested.Model))
 		}
-		return
+		if field == "" {
+			return
+		}
 	}
 	provider, model, fallbacks := req.GetRequestFields()
 	if provider == "" {
@@ -629,7 +633,18 @@ func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested
 	for _, fallback := range fallbacks {
 		chain = append(chain, schemas.Route{Provider: fallback.Provider, Model: fallback.Model, KeyID: strings.TrimSpace(fallback.KeyID)})
 	}
-	resolved := bifrost.sessionAffinity.ResolveRoute(ctx, requested, chain)
+	resolved := chain
+	if active {
+		resolved = bifrost.sessionAffinity.ResolveRoute(ctx, requested, chain)
+	}
+	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); field != "" && !direct && len(resolved) > 1 {
+		if i := slices.IndexFunc(resolved, func(route schemas.Route) bool {
+			return bifrost.routeCarriesGenAIContext(ctx, req, route, field)
+		}); i > 0 {
+			resolved = resolved[i:]
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Skipped routes unable to carry "+field+".")
+		}
+	}
 	if len(resolved) == 0 || slices.Equal(resolved, chain) {
 		return
 	}

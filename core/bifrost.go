@@ -8432,30 +8432,114 @@ func disableAnthropicPassthrough(ctx *schemas.BifrostContext) {
 // this only after key-level alias resolution: the family predicates read the resolved alias.
 // Re-runs per attempt, so a fallback after a Gemini primary is caught. No-op outside the GenAI
 // integration.
-func clearGenAIPassthroughForNonGoogleProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string, responses *schemas.BifrostResponsesRequest) {
+func clearGenAIPassthroughForNonGoogleProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string, responses *schemas.BifrostResponsesRequest) *schemas.BifrostError {
 	if integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); integrationType != "genai" {
-		return
+		return nil
 	}
-	if baseProvider == schemas.Gemini {
+	field := genAIContextField(ctx, responses)
+	if servesGenAIBody(ctx, baseProvider, requestType, model, responses, field) {
 		restoreGenAIPassthrough(ctx)
-		return
-	}
-	if baseProvider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) != nil {
+	} else {
 		suspendGenAIPassthrough(ctx)
-		return
+		if field != "" {
+			return genAIContextError(field)
+		}
 	}
-	// A Vertex Interactions read, cancel or delete names no model; it is still Google's own call.
-	if baseProvider == schemas.Vertex &&
+	return genAITranslationRefusal(ctx)
+}
+
+func genAIContextError(field string) *schemas.BifrostError {
+	return providerUtils.NewBifrostBadRequestError(field + " refers to stored context. Use the original generateContent route or send the complete conversation including tool results.")
+}
+
+// Typed requests also carry these references. They need a compatible wire
+// even when the client has disabled affinity or raw body passthrough.
+func genAIContextField(ctx *schemas.BifrostContext, r *schemas.BifrostResponsesRequest) string {
+	if r != nil && r.Params != nil && len(r.Params.ExtraParams) != 0 && ctx != nil &&
+		ctx.Value(schemas.BifrostContextKeyIntegrationType) == "genai" && ctx.Value(schemas.BifrostContextKeyInteractionsAPI) != true {
+		if id, _ := schemas.SafeExtractString(r.Params.ExtraParams["cached_content"]); id != "" {
+			return "cachedContent"
+		}
+		if id, _ := schemas.SafeExtractString(r.Params.ExtraParams["continuation_token"]); id != "" {
+			return "continuationToken"
+		}
+	}
+	return ""
+}
+
+func servesGenAIBody(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string, responses *schemas.BifrostResponsesRequest, field string) bool {
+	// Neither Interactions nor Vertex countTokens carries a named cache.
+	if field == "cachedContent" {
+		if requestType == schemas.CountTokensRequest && baseProvider == schemas.Vertex ||
+			requestType != schemas.CountTokensRequest && gemini.ShouldUseGeminiInteractions(ctx, responses) {
+			return false
+		}
+	}
+	// A numeric Vertex deployment can explicitly select Anthropic. Image and
+	// video families use different operations and cannot carry this prompt.
+	if field != "" && baseProvider == schemas.Vertex && (schemas.IsAnthropicModelFamily(ctx, model) ||
+		requestType != schemas.CountTokensRequest && (schemas.IsImagenModelFamily(ctx, model) || schemas.IsVeoModelFamily(ctx, model))) {
+		return false
+	}
+	// A Vertex Interactions read, cancel or delete names no model.
+	return baseProvider == schemas.Gemini || baseProvider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) == nil &&
 		(isBatchRequestType(requestType) || isFileRequestType(requestType) || isCachedContentRequestType(requestType) ||
 			isResponsesLifecycleRequestType(requestType) ||
 			gemini.IsGeminiInteractionsAgent(model) || gemini.IsGeminiInteractionsAgentRequest(ctx, responses) ||
 			schemas.IsGeminiModelFamily(ctx, model) || schemas.IsGemmaModelFamily(ctx, model) ||
 			schemas.IsImagenModelFamily(ctx, model) || schemas.IsVeoModelFamily(ctx, model) ||
-			schemas.IsAllDigitsASCII(model)) {
-		restoreGenAIPassthrough(ctx)
-		return
+			schemas.IsAllDigitsASCII(model))
+}
+
+// A single alias can select different protocols on different keys. Inspect the
+// same resolved family as the worker without publishing a tentative alias.
+func carriesGenAIContext(base schemas.ModelProvider, req *schemas.BifrostRequest, model, field string, key *schemas.Key) bool {
+	if base != schemas.Gemini && base != schemas.Vertex {
+		return false
 	}
-	suspendGenAIPassthrough(ctx)
+	var alias *schemas.BifrostContext
+	if cfg := key.Aliases.ResolveConfig(model); cfg != nil {
+		alias = schemas.NewBifrostContextWithValue(context.Background(), schemas.NoDeadline, schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: cfg})
+		defer alias.Cancel()
+		model = cfg.ModelID
+	}
+	r := *responseInput(req)
+	r.Model = model
+	return servesGenAIBody(alias, base, req.RequestType, model, &r, field)
+}
+
+// Skip only an incompatible prefix of an offered chain. In particular, a
+// local conversion error must never hide the first real provider's error.
+func (bifrost *Bifrost) routeCarriesGenAIContext(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, route schemas.Route, field string) bool {
+	base, needsKey := bifrost.providerKeyRequirements(route.Provider)
+	if base != schemas.Gemini && base != schemas.Vertex {
+		return false
+	}
+	var ids []string
+	var restricted bool
+	if grant := ctx.Grant(); grant != nil {
+		if access := grant.Access(); access != nil {
+			if !access.IsModelAllowed(string(route.Provider), route.Model) {
+				return false
+			}
+			ids, restricted = access.KeysForModel(string(route.Provider), route.Model)
+		}
+	}
+	if !needsKey {
+		return route.KeyID == "" && !restricted && carriesGenAIContext(base, req, route.Model, field, &schemas.Key{})
+	}
+	keys, err := bifrost.getAllSupportedKeys(ctx, route.Provider, base)
+	if err != nil {
+		return false
+	}
+	for i := range keys {
+		key := &keys[i]
+		if (route.KeyID == "" || key.ID == route.KeyID) && (!restricted || slices.Contains(ids, key.ID)) &&
+			keySupportsModel(base, key, route.Model) && carriesGenAIContext(base, req, route.Model, field, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // genAITranslationRefusal refuses a translated attempt of a GenAI Interactions request that holds something
@@ -8964,8 +9048,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Disable it too when this attempt's provider has no native structured outputs.
 				clearAnthropicPassthroughForUnsupportedStructuredOutput(req.Context, baseProvider, &req.BifrostRequest)
 				// Disable GenAI raw-body passthrough when this attempt's provider isn't Google's.
-				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
-				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
+				if refusal := clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, responseInput(&req.BifrostRequest)); refusal != nil {
 					return nil, refusal
 				}
 				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
@@ -9132,8 +9215,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Disable it too when this attempt's provider has no native structured outputs.
 				clearAnthropicPassthroughForUnsupportedStructuredOutput(req.Context, baseProvider, &req.BifrostRequest)
 				// Disable GenAI raw-body passthrough when this attempt's provider isn't Google's.
-				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
-				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
+				if refusal := clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, responseInput(&req.BifrostRequest)); refusal != nil {
 					return nil, refusal
 				}
 				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
@@ -12400,9 +12482,22 @@ func narrowVertexInteractionsKeys(ctx *schemas.BifrostContext, baseProvider sche
 	return vertex.InteractionsKeys(keys, model, project, location)
 }
 
-// narrowContinuationKeys keeps the keys that reach the stored turn a Responses request continues, for a
-// provider that keeps one in the place that made it. Every other request gets keys back as they are.
+// narrowContinuationKeys narrows the worker's own pool to keys that can
+// address the supplied context. A single pinned key is checked at dispatch.
 func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError) {
+	if len(keys) < 2 {
+		return keys, nil
+	}
+	if field := genAIContextField(ctx, responseInput(req)); field != "" {
+		base, _ := ctx.Value(schemas.BifrostContextKeyBaseProviderType).(schemas.ModelProvider)
+		_, model, _ := req.GetRequestFields()
+		keys = slices.DeleteFunc(keys, func(key schemas.Key) bool {
+			return !carriesGenAIContext(base, req, model, field, &key)
+		})
+		if len(keys) == 0 {
+			return nil, genAIContextError(field)
+		}
+	}
 	if len(keys) < 2 || req.ResponsesRequest == nil {
 		return keys, nil
 	}

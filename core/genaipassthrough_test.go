@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -160,6 +161,162 @@ func TestGenAIFallbackToAnotherProviderIsConverted(t *testing.T) {
 	}
 	// The upstream reads "model" from the body: a converted request carries m, the Gemini body none.
 	requireHits(t, u, map[string]int{"sk-b1|m": 1, "sk-b1|": 0})
+}
+
+// A named cache and a long-decode continuation contain part of the input.
+// They can travel through a typed native fallback even without raw passthrough.
+func TestGenAIHistoryAcrossRoutes(t *testing.T) {
+	const native schemas.ModelProvider = "native"
+	var hits atomic.Int32
+	var reject atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !strings.Contains(string(body), "context-ref") {
+			t.Errorf("missing context on %s: %s (%v)", r.URL, body, err)
+		}
+		if strings.Contains(r.URL.Path, "countTokens") {
+			writeJSON(w, 200, `{"totalTokens":1147,"cachedContentTokenCount":1024}`)
+			return
+		}
+		if reject.Load() && !strings.Contains(r.URL.Path, "backup") {
+			writeJSON(w, 429, `{"error":{"message":"provider refusal","status":"RESOURCE_EXHAUSTED","code":429}}`)
+			return
+		}
+		writeJSON(w, 200, `{"candidates":[{"content":{"role":"model","parts":[{"text":"resumed"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer server.Close()
+	u := newScenarioUpstream(t)
+	account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provB: {scenarioKey("b1", 1)}})
+	account.AddProviderWithBaseURL(native, 4, 256, server.URL)
+	account.SetCustomProviderConfig(native, &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini})
+	account.configs[native].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(native, []schemas.Key{scenarioKey("g1", 1)})
+	client := scenarioClient(t, account, nil, newMockKVStore())
+	for _, field := range []string{"cached_content", "continuation_token"} {
+		for _, id := range []string{"", "warm"} {
+			for _, inferred := range []bool{false, true} {
+				invoke := func(code int, count bool, fallbacks ...schemas.Fallback) {
+					t.Helper()
+					ctx := sessionCtx(id)
+					defer ctx.Cancel()
+					ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
+					req := scenarioRequest(provB, "m", fallbacks).ToResponsesRequest()
+					req.Params = &schemas.ResponsesParameters{ExtraParams: map[string]any{field: "context-ref"}}
+					before := hits.Load()
+					var err *schemas.BifrostError
+					if count {
+						reply, e := client.CountTokensRequest(ctx, req)
+						err = e
+						if err == nil && (reply == nil || reply.TotalTokens == nil || *reply.TotalTokens != 1147) {
+							t.Fatal("incomplete token count")
+						}
+					} else {
+						reply, e := client.ResponsesRequest(ctx, req)
+						err = e
+						if err == nil && (reply == nil || len(reply.Output) != 1) {
+							t.Fatal("missing generation")
+						}
+					}
+					got := 200
+					if err != nil {
+						got = 0
+						if err.StatusCode != nil {
+							got = *err.StatusCode
+						}
+					}
+					if got != code || int(hits.Load()-before) != min(1, len(fallbacks)) {
+						t.Fatalf("%s session=%q count=%v inferred=%v: native hits=%d status=%d want %d error=%v", field, id, count, inferred, hits.Load()-before, got, code, err)
+					}
+				}
+				next := schemas.Fallback{Provider: native, Model: "m", Inferred: inferred}
+				for _, count := range []bool{false, true} {
+					invoke(400, count)
+					invoke(200, count, next)
+				}
+				reject.Store(true)
+				invoke(429, false, next, schemas.Fallback{Provider: native, Model: "backup"})
+				reject.Store(false)
+			}
+		}
+	}
+	requireHits(t, u, map[string]int{"sk-b1": 0})
+}
+
+func TestGenAIContextFollowsAlias(t *testing.T) {
+	ctx := sessionCtx("test")
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
+	for _, tc := range []struct {
+		alias string
+		base  schemas.ModelProvider
+		other schemas.AliasConfig
+	}{
+		{"model", schemas.Gemini, schemas.AliasConfig{ModelID: "deep-research-preview-04-2026"}},
+		{"gemini-alias", schemas.Vertex, schemas.AliasConfig{ModelID: "claude-next"}},
+		{"numeric", schemas.Vertex, schemas.AliasConfig{ModelID: "1234567", ModelFamily: schemas.Ptr(schemas.ModelFamilyAnthropic)}},
+		{"endpoint", schemas.Vertex, schemas.AliasConfig{ModelID: "gemini-next", VertexAliasCfg: &schemas.VertexAliasCfg{VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "2222", Format: schemas.VertexEndpointOpenAIChat}}}},
+	} {
+		ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
+		key := func(id string, alias schemas.AliasConfig) schemas.Key {
+			return schemas.Key{ID: id, Aliases: schemas.KeyAliases{tc.alias: alias}}
+		}
+		for _, typ := range []schemas.RequestType{schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.CountTokensRequest} {
+			r := &schemas.BifrostResponsesRequest{Model: tc.alias, Params: &schemas.ResponsesParameters{ExtraParams: map[string]any{"cached_content": "context-ref"}}}
+			req := &schemas.BifrostRequest{RequestType: typ, ResponsesRequest: r}
+			if typ == schemas.CountTokensRequest {
+				req.ResponsesRequest = nil
+				req.CountTokensRequest = r
+			}
+			keys := []schemas.Key{key("other", tc.other), key("native", schemas.AliasConfig{ModelID: "gemini-next"})}
+			got, err := narrowContinuationKeys(ctx, nil, req, keys)
+			if typ == schemas.CountTokensRequest {
+				if tc.base == schemas.Vertex && err == nil || tc.base == schemas.Gemini && len(got) != 2 {
+					t.Errorf("%s count: %d keys, %v", tc.alias, len(got), err)
+				}
+			} else if err != nil || len(got) != 1 || got[0].ID != "native" {
+				t.Errorf("%s %s: %d keys, %v", tc.alias, typ, len(got), err)
+			}
+			if r.Model != tc.alias || schemas.GetResolvedAlias(ctx) != nil {
+				t.Fatal("tentative alias escaped key selection")
+			}
+		}
+	}
+}
+
+type genAIGrant struct {
+	*stubGrant
+}
+
+type genAIKeys struct{ schemas.Access }
+
+func (genAIKeys) IsModelAllowed(string, string) bool { return true }
+
+func (genAIKeys) KeysForModel(string, string) ([]string, bool) {
+	return []string{"agent", "empty"}, true
+}
+
+func (g genAIGrant) Access() schemas.Access { return genAIKeys{} }
+
+// A compatible alias outside the caller's grant can't occupy the only attempt.
+func TestGenAIContextEligibleKeys(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.Gemini, 4, 256)
+	agent := scenarioKey("agent", 1)
+	agent.Aliases = schemas.KeyAliases{"m": {ModelID: "deep-research-preview-04-2026"}}
+	account.SetKeysForProvider(schemas.Gemini, []schemas.Key{agent, {ID: "empty", Models: schemas.WhiteList{"*"}}, scenarioKey("native", 1)})
+	client := scenarioClient(t, account, nil, newMockKVStore())
+	ctx := sessionCtx("test")
+	defer ctx.Cancel()
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Model: "m"}}
+	route := schemas.Route{Provider: schemas.Gemini, Model: "m"}
+	if !client.routeCarriesGenAIContext(ctx, req, route, "cachedContent") {
+		t.Fatal("the native key is available")
+	}
+	ctx.SetGrant(genAIGrant{stubGrant: &stubGrant{}})
+	if client.routeCarriesGenAIContext(ctx, req, route, "cachedContent") {
+		t.Fatal("an inaccessible key blocked the compatible fallback")
+	}
 }
 
 // TestGenAIInteractionsNativeCapturesRawResponse pins that the native Interactions path gets
