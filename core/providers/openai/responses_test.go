@@ -15,6 +15,97 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+func TestNativeResponsesReplayStatus(t *testing.T) {
+	// Replay the items a client actually receives, including the exact arguments
+	// string before the next turn's encrypted reasoning.
+	done := func(item string) string {
+		t.Helper()
+		var event schemas.BifrostResponsesStreamResponse
+		require.NoError(t, sonic.UnmarshalString(`{"type":"response.output_item.done","output_index":0,"sequence_number":1,"item":`+item+`}`, &event))
+		wire, err := sonic.Marshal(event.WithDefaults())
+		require.NoError(t, err)
+		var received struct {
+			Item json.RawMessage `json:"item"`
+		}
+		require.NoError(t, json.Unmarshal(wire, &received))
+		require.JSONEq(t, item, string(received.Item))
+		return string(received.Item)
+	}
+	const call = `{"type":"function_call","id":"fc_a","status":"completed","namespace":"files","name":"read","call_id":"call_a","arguments":"{\"path\": \"a.txt\"}"}`
+	const result = `{"type":"function_call_output","call_id":"call_a","output":"ok"}`
+	const reasoning = `{"type":"reasoning","id":"rs_b","status":"completed","summary":[],"encrypted_content":"opaque"}`
+	const custom = `{"type":"custom_tool_call","id":"ctc_c","call_id":"call_c","name":"edit","input":"line 1\nline 2"}`
+	const output = `{"type":"custom_tool_call_output","call_id":"call_c","output":"ok"}`
+	const want = "[" + call + "," + result + "," + reasoning + "," + custom + "," + output + "]"
+	input := "[" + done(call) + "," + result + "," + done(reasoning) + "," + done(custom) + "," + output + "]"
+
+	var request OpenAIResponsesRequest
+	require.NoError(t, sonic.UnmarshalString(`{"model":"gpt-6.2-astra","input":`+input+`}`, &request))
+	req := request.ToBifrostResponsesRequest(nil)
+	for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.OpenAI, "custom-openai"} {
+		t.Run(string(provider), func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			if provider == "custom-openai" {
+				ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+			}
+			req.Provider = provider
+			wire, err := sonic.Marshal(ToOpenAIResponsesRequest(ctx, req))
+			require.NoError(t, err)
+			var payload struct {
+				Input json.RawMessage `json:"input"`
+			}
+			require.NoError(t, json.Unmarshal(wire, &payload))
+			expected := want
+			if provider == schemas.Azure {
+				expected = strings.ReplaceAll(want, `,"status":"completed"`, "")
+			}
+			require.JSONEq(t, expected, string(payload.Input))
+			original, err := sonic.Marshal(req.Input)
+			require.NoError(t, err)
+			require.JSONEq(t, want, string(original))
+		})
+	}
+
+	for _, tc := range []struct {
+		kind, id, status, want string
+	}{
+		{"function_call", "fc_a", "in_progress", "in_progress"},
+		{"function_call", "fc_a", "incomplete", "incomplete"},
+		{"reasoning", "rs_b", "in_progress", "in_progress"},
+		{"reasoning", "rs_b", "incomplete", "incomplete"},
+		{"function_call", "fc_a", "failed", ""},
+		{"reasoning", "rs_b", "queued", ""},
+		{"custom_tool_call", "ctc_c", "completed", ""},
+		{"function_call", "fc_", "completed", ""},
+		{"reasoning", "rs_", "completed", ""},
+		{"function_call", "rs_b", "completed", ""},
+		{"reasoning", "fc_a", "completed", ""},
+		{"function_call", "", "completed", ""},
+		{"reasoning", "rs_b", "", ""},
+	} {
+		t.Run(tc.kind+"/"+tc.id+"/"+tc.status, func(t *testing.T) {
+			item := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageType(tc.kind))}
+			if tc.id != "" {
+				item.ID = &tc.id
+			}
+			if tc.status != "" {
+				item.Status = &tc.status
+			}
+			converted := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI, Model: "gpt-5.4", Input: []schemas.ResponsesMessage{item},
+			})
+			require.Len(t, converted.Input.OpenAIResponsesRequestInputArray, 1)
+			got := converted.Input.OpenAIResponsesRequestInputArray[0].Status
+			if tc.want == "" {
+				require.Nil(t, got)
+			} else {
+				require.Equal(t, &tc.want, got)
+			}
+		})
+	}
+}
+
 func TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID(t *testing.T) {
 	const body = `{"model":"gpt-6.1-sol","input":[{"role":"user","content":"Hello"},{"type":"function_call_output","name":"aaaaaa","output":"hi"}]}`
 	var request OpenAIResponsesRequest

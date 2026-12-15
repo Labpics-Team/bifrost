@@ -624,6 +624,23 @@ func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	return false
 }
 
+// OpenAI accepts status on function_call and reasoning replay, but not custom_tool_call.
+func hasOpenAIReplayID(message *schemas.ResponsesMessage) bool {
+	if message.Type == nil || message.ID == nil {
+		return false
+	}
+	var prefix string
+	switch *message.Type {
+	case schemas.ResponsesMessageTypeFunctionCall:
+		prefix = "fc_"
+	case schemas.ResponsesMessageTypeReasoning:
+		prefix = "rs_"
+	default:
+		return false
+	}
+	return strings.HasPrefix(*message.ID, prefix) && len(*message.ID) > len(prefix)
+}
+
 func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) *OpenAIResponsesRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
@@ -822,9 +839,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			message.Role = nil
 		}
 
-		// Gemini streaming sets status on all item types, but OpenAI rejects status on input.
-		// Strip it, with four exceptions. message is a value copy, so the caller's input is
-		// untouched.
+		// Gemini streaming sets status on all item types. Keep it only where replay allows it.
+		validReplayStatus := message.Status != nil &&
+			(*message.Status == "completed" || *message.Status == "in_progress" || *message.Status == "incomplete")
 		switch {
 		case message.Type != nil && (*message.Type == schemas.ResponsesMessageTypeApplyPatchCall ||
 			*message.Type == schemas.ResponsesMessageTypeApplyPatchCallOutput):
@@ -840,10 +857,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// A web_search_call that keeps its native "ws_" id is OpenAI's own item, where
 			// id and status are both required on replay ("Missing required parameter:
 			// input[N].status" otherwise). Foreign ids and statuses (Gemini) are still stripped.
+		case baseProvider == schemas.OpenAI && validReplayStatus && hasOpenAIReplayID(&message):
+			// Dropping a status can invalidate the prefix bound to later encrypted reasoning.
 		case message.Type != nil && *message.Type == schemas.ResponsesMessageTypeMessage &&
 			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant &&
-			message.ID != nil && *message.ID != "" && message.Status != nil &&
-			(*message.Status == "completed" || *message.Status == "in_progress" || *message.Status == "incomplete"):
+			message.ID != nil && *message.ID != "" && validReplayStatus:
 			// An assistant message that keeps its id is a ResponseOutputMessageParam, where
 			// id and status are both required. Dropping only the status leaves an item that
 			// matches neither input shape, and strict validators reject it.
