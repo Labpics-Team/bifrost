@@ -54,9 +54,9 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		if !excluded {
 			if adaptive {
 				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
-				// A continuation may be the only traffic that can recheck
-				// its own key. ResolveKey still has to claim that exact check.
-				excluded = d.denied || (d.known && d.lastResort == 0 && !(placed && d.due != nil && route.KeyID == ""))
+				// Stored state has exactly one owner. Only access and model
+				// eligibility can invalidate it; health ranks alternatives.
+				excluded = d.denied || (d.known && (!d.eligible || !placed && d.score == 0))
 			} else {
 				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
 				hasNoSelectableKey := restricted && len(keys) == 0 && (a.keyless == nil || !a.keyless(route.Provider))
@@ -107,14 +107,10 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 	lease, checking := ctx.Value(probeContextKey{}).(probeReservation)
 	a.mu.Lock()
 	held := a.holdLocked(id, now) != nil
-	admitted := held && checking && lease.routeID == id && a.reservationCurrentLocked(lease, now)
+	r := a.routes[id]
+	failed := a.Config().RouteSelectionEnabled && r != nil && r.failed(now)
 	a.mu.Unlock()
-	if held {
-		// A placed replay cannot enter SelectKey, which normally claims
-		// due checks. Respect an existing admission or claim this key only.
-		if bifrost.IsPlacedReplay(ctx) {
-			return key, admitted || a.reserveCondition(ctx, id)
-		}
+	if (held || failed) && !bifrost.IsPlacedReplay(ctx) {
 		// Native Observe will settle the binding from the actual outcome.
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Session preference for %s on %s/%s is unavailable; selecting an eligible key", key.Name, provider, model))
 		return schemas.Key{}, false

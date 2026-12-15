@@ -3,6 +3,7 @@ package adaptive
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"sort"
@@ -63,6 +64,7 @@ type RouteStatus struct {
 	Inflight        int                   `json:"inflight"`
 	LastSeen        time.Time             `json:"last_seen"`
 	LastObserved    time.Time             `json:"last_observed,omitempty"`
+	HeldAt          *time.Time            `json:"held_at,omitempty"`
 	HoldUntil       *time.Time            `json:"hold_until,omitempty"`
 	FailureClass    schemas.FailureClass  `json:"failure_class,omitempty"`
 	CheckInProgress bool                  `json:"check_in_progress,omitempty"`
@@ -97,6 +99,7 @@ type Controller struct {
 	stop               context.CancelFunc
 	wg                 sync.WaitGroup
 	config             configValue
+	retention          time.Duration // History retention takes effect at startup.
 	mu                 sync.Mutex
 	routes             map[routeID]*route
 	now                func() time.Time
@@ -110,6 +113,7 @@ type Controller struct {
 func New(config Config) *Controller {
 	c := &Controller{routes: make(map[routeID]*route), conditions: make(map[routeID]*condition), releasedHolds: make(map[routeID]releasedHold), keyStates: make(map[routeID]*keyState), incidents: make(map[routeID]*Incident), persistence: PersistenceStatus{Healthy: true}, now: time.Now}
 	c.draw = rand.Float64
+	c.retention = time.Duration(config.HistoryRetentionDays) * 24 * time.Hour
 	c.providerRevisions = make(map[schemas.ModelProvider]string)
 	c.pendingResets = make(map[routeID]uint64)
 	c.resetWake = make(chan struct{}, 1)
@@ -271,36 +275,30 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		return c.keyWeightLocked(id, now, baseline)
 	}
 	selected := weightedIndex(keys, weight, c.draw())
-	if selected < 0 && adaptive {
-		// If transient failures exhaust adaptive weight, try the configured
-		// weights without including a key that the provider refused.
-		adaptive = false
-		selected = weightedIndex(keys, weight, c.draw())
-	}
 	if selected < 0 {
-		var earliest *condition
-		unheld := 0
-		for i, key := range keys {
-			h := c.holdLocked(routeID{provider, model, key.ID}, now)
-			if h == nil {
-				unheld++
-				if rand.IntN(unheld) == 0 {
-					selected = i
-				}
-			} else if unheld == 0 && (earliest == nil || h.HoldUntil.Before(earliest.HoldUntil)) {
-				earliest = h
-				selected = i
+		// Exhaustion never blocks dispatch. Prefer unheld keys, then
+		// temporary refusals, then any eligible key. No extra retry.
+		selected = weightedIndex(keys, func(key schemas.Key) float64 {
+			if c.holdLocked(routeID{provider, model, key.ID}, now) == nil {
+				return 1
 			}
-		}
-		if unheld != 0 {
+			return 0
+		}, c.draw())
+		if selected >= 0 {
 			c.mu.Unlock()
 			return keys[selected], nil
+		}
+		selected = weightedIndex(keys, func(key schemas.Key) float64 {
+			return c.lastResortScoreLocked(routeID{provider, model, key.ID}, now)
+		}, c.draw())
+		if selected < 0 {
+			selected = rand.IntN(len(keys))
 		}
 		// Hold membership and early admission use the same snapshot. Never
 		// wait for the lifecycle writer while selecting a key.
 		id := routeID{provider, model, keys[selected].ID}
-		if !earliest.ProbeUntil.After(now) && c.lifeMu.TryLock() {
-			c.admitConditionLocked(ctx, id, earliest, now)
+		if hold := c.holdLocked(id, now); !hold.ProbeUntil.After(now) && c.lifeMu.TryLock() {
+			c.admitConditionLocked(ctx, id, hold, now)
 			c.lifeMu.Unlock()
 		}
 		c.mu.Unlock()
@@ -447,7 +445,85 @@ func (c *Controller) BeginProviderAttempt(ctx *schemas.BifrostContext, info sche
 	if h := c.holdLocked(id, now); h != nil {
 		a.holdID = h.ID
 	}
+	a.recordDecisionLocked(info, now)
 	return a
+}
+
+const alb = schemas.LoadBalancerMetadataPrefix
+
+// Record the actual pool after governance, pins and session placement. The
+// native logging hook reads one immutable snapshot per attempt. Core clears
+// provider metadata before a fallback.
+func (a *attempt) recordDecisionLocked(info schemas.ProviderAttemptInfo, now time.Time) {
+	c, ctx := a.controller, a.ctx
+	previous, _ := ctx.Value(schemas.BifrostContextKeyLoadBalancerAttempt).(map[string]string)
+	meta := maps.Clone(previous)
+	if meta == nil {
+		meta = make(map[string]string)
+	}
+	cfg := c.config.load()
+	var health healthSummary
+	a.noAlternative = !info.HasFallback && (len(info.Candidates) > 0 || info.KeyID == "")
+	for i := range info.Candidates {
+		id := routeID{info.Provider, info.Model, info.Candidates[i].ID}
+		state := "unknown"
+		if r := c.routes[id]; r != nil {
+			state = c.stateLocked(r, now)
+		}
+		held := c.holdLocked(id, now) != nil
+		health.add(state, held || state == "failed")
+		if id.KeyID != info.KeyID && !held && (!cfg.RouteSelectionEnabled || state != "failed") {
+			a.noAlternative = false
+		}
+	}
+	if info.SessionRoute {
+		meta[alb+"decision"] = "session_affinity"
+	}
+	if direction := health.state(); direction != "" {
+		if direction == "recovering" {
+			direction = "degraded"
+		}
+		meta[alb+"direction_state"] = direction
+		if direction == "failed" && meta[alb+"decision"] == "pinned" {
+			meta[alb+"decision"] = "pinned_kept_failed"
+		}
+	}
+	if info.KeyID != "" {
+		state := c.stateLocked(a.route, now)
+		if state == "held" {
+			state = "failed"
+		}
+		meta[alb+"route_state"] = state
+		rule, _ := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
+		id, name := primaryPin(ctx)
+		trail, _ := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
+		var decision string
+		switch {
+		case rule != "":
+			decision = "rule_pinned"
+		case id != "" || name != "":
+			decision = "caller_pinned"
+		case a.holdID != "" && a.probeID != 0:
+			decision = "recheck"
+		case a.probeID != 0:
+			decision = "probe"
+		case len(info.Candidates) == 1:
+			decision = "single"
+		case len(trail) > 1 && trail[len(trail)-2].TriggeredRotation:
+			decision = "failover"
+		case info.SessionKey:
+			// Native affinity chose the key. EE has no separate key code for it.
+			delete(meta, alb+"key_decision")
+		case !cfg.RouteSelectionEnabled:
+			decision = "static"
+		default:
+			decision = "weighted"
+		}
+		if decision != "" {
+			meta[alb+"key_decision"] = decision
+		}
+	}
+	ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, meta)
 }
 
 type attempt struct {
@@ -463,6 +539,7 @@ type attempt struct {
 	observed                      bool
 	hasResponse                   bool
 	ignore                        bool
+	noAlternative                 bool
 	key                           *keyState
 	keyEpoch, modelEpoch, probeID uint64
 	holdID                        string
@@ -527,6 +604,8 @@ func holdDuration(class schemas.FailureClass, failures int, retryAfter int64) ti
 		cap = 5 * time.Minute
 	case schemas.FailureClassModelGone:
 		cap = 30 * time.Minute
+	case schemas.FailureClassRateLimit:
+		cap = 2 * time.Minute
 	default:
 		return 0
 	}
@@ -621,7 +700,7 @@ func (c *Controller) complete(a *attempt, failure schemas.FailureClass, retryAft
 	}
 	keyName := r.KeyName
 	c.mu.Unlock()
-	if r.KeyID != "" && (failure.IsPermanentPerKey() || a.holdID != "") {
+	if r.KeyID != "" && (failure.IsPerKey() || a.holdID != "") {
 		c.completeConditions(a, failure, retryAfter, now)
 	}
 	if before != after || incidentNeedsUpdate {
@@ -665,8 +744,8 @@ func (c *Controller) statusLocked(r *route, now time.Time, baseline float64) Rou
 }
 
 func (status *RouteStatus) applyHold(h *condition, now time.Time) {
-	until := h.HoldUntil
-	status.HoldUntil = &until
+	since, until := h.HeldAt, h.HoldUntil
+	status.HeldAt, status.HoldUntil = &since, &until
 	status.FailureClass = h.HoldClass
 	status.CheckInProgress = h.ProbeID != 0 && h.ProbeUntil.After(now)
 	status.IncidentID = h.IncidentID

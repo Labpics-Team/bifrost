@@ -3,7 +3,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { getProviderLabel } from "@/lib/constants/logs";
 import { useLocale } from "@/lib/i18n/useLocale";
 import { useGetAdaptiveRoutingIncidentQuery } from "@/lib/store/apis/adaptiveRoutingApi";
-import { ChevronLeft, ChevronRight, FileText } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, CircleDot, Lock, Unlock, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -44,7 +44,7 @@ export function IncidentDetail({
 	const query = useGetAdaptiveRoutingIncidentQuery(
 		{ id, cursor, limit: 25 },
 		{
-			pollingInterval: live ? 5000 : 0,
+			pollingInterval: live ? 60_000 : 0,
 			skipPollingIfUnfocused: true,
 		},
 	);
@@ -94,22 +94,32 @@ export function IncidentDetail({
 						{incident ? `${getProviderLabel(incident.provider)} · ${incident.model || t("labels.allModels")}` : id}
 					</SheetDescription>
 				</div>
-				<div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
+				<div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
 					<RoutingQueryState loading={!detail && query.isFetching} error={query.error} retry={() => void query.refetch()} />
 					{incident && (
 						<>
-							<div className="space-y-3">
+							<div className="space-y-3 rounded-sm border p-4">
 								<IncidentStatus status={incident.status} />
 								<p className="font-medium">
 									<IncidentSummary incident={incident} />
 								</p>
 								<p className="text-muted-foreground text-sm">
-									<IncidentAction incident={incident} />
+									{incident.status === "needs_attention" &&
+									(incident.failure_class === "credential" || incident.failure_class === "quota") ? (
+										t("adaptiveRouting.actions.check_credentials")
+									) : (
+										<IncidentAction incident={incident} />
+									)}
 								</p>
 								{!incident.closed_at && incident.state === "held" && detail?.condition_id && (
-									<ReleaseHoldButton conditionId={detail.condition_id} modelScoped={incident.scope === "key_model"} />
+									<div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border p-3 text-sm">
+										<span>
+											{incident.key_name || incident.key_id} · <IncidentCause cause={incident.failure_class} />
+										</span>
+										<ReleaseHoldButton conditionId={detail.condition_id} modelScoped={incident.scope === "key_model"} />
+									</div>
 								)}
-								<dl className="grid grid-cols-2 gap-4 text-sm">
+								<dl className="grid grid-cols-2 gap-4 border-t pt-3 text-sm sm:grid-cols-3">
 									{(
 										[
 											["cause", <IncidentCause key="cause" cause={incident.failure_class} />],
@@ -157,31 +167,57 @@ export function IncidentDetail({
 								</div>
 								<p className="text-muted-foreground text-xs">{t("adaptiveRouting.requestRetention")}</p>
 							</section>
-							<section className="space-y-4">
-								<h3 className="text-sm font-semibold">{t("adaptiveRouting.events")}</h3>
-								<ol className="space-y-4 border-l pl-4" data-testid="adaptive-incident-events">
-									{detail?.events.map((event) => (
-										<li key={event.id} className="space-y-1">
-											<div className="text-muted-foreground text-xs tabular-nums">{date(event.timestamp)}</div>
-											<p className="text-sm">
-												<IncidentEventMessage event={event} />
-											</p>
-											{event.failure_class && (
-												<p className="text-muted-foreground text-xs" data-testid="adaptive-incident-event-cause">
-													{t("adaptiveRouting.cause")}: <IncidentCause cause={event.failure_class} />
-												</p>
-											)}
-											{event.request_id && (
-												<a
-													href={incidentRequestHref(event.request_id, event.timestamp)}
-													className="text-primary inline-block max-w-full truncate font-mono text-xs underline-offset-4 hover:underline"
-													title={event.request_id}
-												>
-													{event.request_id}
-												</a>
-											)}
-										</li>
-									))}
+							<section className="rounded-sm border">
+								<h3 className="border-b px-4 py-3 text-sm font-semibold">{t("adaptiveRouting.events")}</h3>
+								<ol className="mx-5 my-2" data-testid="adaptive-incident-events">
+									{detail?.events.map((event) => {
+										const Icon =
+											event.kind === "held" || event.kind === "held_again"
+												? Lock
+												: event.kind === "manual_release" || event.kind === "hold_released"
+													? Unlock
+													: event.kind === "check_started"
+														? RefreshCw
+														: CircleDot;
+										const at = new Date(event.timestamp);
+										const label = at.toLocaleTimeString(locale);
+										return (
+											<li
+												key={event.id}
+												className="relative ms-1 grid grid-cols-[1fr_auto] items-start gap-x-3 border-s py-2 ps-5 text-sm last:border-transparent"
+											>
+												<Icon aria-hidden className="text-muted-foreground bg-card absolute -start-2 top-2.5 size-4 p-0.5" />
+												<div className="min-w-0">
+													<div className="font-medium break-words">
+														<IncidentEventMessage event={event} />
+													</div>
+													{event.failure_class && (
+														<span className="text-muted-foreground text-xs" data-testid="adaptive-incident-event-cause">
+															<span className="sr-only">{t("adaptiveRouting.cause")}: </span>
+															<IncidentCause cause={event.failure_class} />
+														</span>
+													)}
+												</div>
+												<div className="text-muted-foreground flex items-center gap-2 text-xs tabular-nums">
+													<time dateTime={event.timestamp} title={date(event.timestamp)}>
+														{at.toLocaleDateString(locale) === new Date(incident.opened_at).toLocaleDateString(locale)
+															? label
+															: date(event.timestamp)}
+													</time>
+													{event.request_id && (
+														<a
+															href={incidentRequestHref(event.request_id, event.timestamp)}
+															aria-label={t("adaptiveRouting.viewLogs") + " · " + label}
+															title={event.request_id}
+															className="hover:text-foreground rounded-sm p-1"
+														>
+															<FileText className="size-4" />
+														</a>
+													)}
+												</div>
+											</li>
+										);
+									})}
 								</ol>
 								{detail && !detail.events.length && <p className="text-muted-foreground text-sm">{t("adaptiveRouting.noEvents")}</p>}
 							</section>

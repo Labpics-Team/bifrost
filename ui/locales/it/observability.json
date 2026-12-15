@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "Il ripristino è in attesa di traffico reale."
 		},
 		"actions": {
-			"held": "La chiave resta sospesa finché una richiesta reale non la verifica.",
+			"noAlternative": "Nessuna alternativa disponibile",
+			"held": "Chiave bloccata",
 			"check_credentials": "Controlla le credenziali o la quota nelle impostazioni del fornitore, oppure sblocca la chiave per verificarla ora.",
 			"recovering": "Le richieste reali riuscite ripristinano la sua quota di traffico.",
-			"failed": "Le alternative funzionanti ricevono traffico mentre questa rotta viene verificata.",
-			"degraded": "La sua quota di traffico è ridotta finché le osservazioni non migliorano."
+			"failed": "Fuori rotazione",
+			"degraded": "Priorità ridotta"
 		},
 		"eventMessages": {
 			"configuration_changed": "La configurazione è cambiata; la rotta precedente non è più osservata.",
@@ -44,7 +45,7 @@
 		"history": "Registrare la cronologia di instradamento",
 		"historyHelp": "Registra eventi degli incidenti. La cronologia sopravvive ai riavvii; i log delle richieste hanno conservazione separata.",
 		"retention": "Conservazione cronologia (giorni)",
-		"retentionHelp": "Conserva gli incidenti chiusi da 1 a 30 giorni. Gli incidenti aperti vengono mantenuti.",
+		"retentionHelp": "Conserva gli incidenti chiusi da 1 a 30 giorni. Gli incidenti aperti vengono mantenuti. Le modifiche si applicano al riavvio.",
 		"snapshot": "Salvare lo stato di instradamento ogni (secondi)",
 		"snapshotHelp": "Salva statistiche limitate ogni 5–86.400 secondi. Sospensioni e transizioni vengono salvate subito.",
 		"saved": "Impostazioni di instradamento salvate e applicate.",
@@ -148,7 +149,8 @@
 			"newest": "Più recenti prima",
 			"oldest": "Più vecchi prima",
 			"attention": "Attenzione prima",
-			"longest": "Più lunghi prima"
+			"longest": "Più lunghi prima",
+			"shortest": "Prima i più brevi"
 		},
 		"filterFields": {
 			"provider": "Provider",
@@ -173,7 +175,15 @@
 			"unknown": "Errore sconosciuto",
 			"timeout": "Tempo di attesa scaduto",
 			"cancelled": "Richiesta annullata"
-		}
+		},
+		"releaseAll": "Rilascia tutte",
+		"releaseAllHelp": "Rilasciare tutte le chiavi per tutti i modelli? Un nuovo rifiuto può bloccare di nuovo una chiave.",
+		"heldHelp": "Se il blocco riguarda un solo modello, la chiave resta disponibile per gli altri.",
+		"noHolds": "Nessuna chiave bloccata",
+		"incidents": "Incidenti",
+		"needsAttention": "Richiedono attenzione",
+		"medianResolution": "Tempo mediano di risoluzione",
+		"longestOngoing": "Il più lungo in corso"
 	},
 	"labels": {
 		"total": "Totale",

@@ -7,7 +7,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
+func TestAdaptiveAllHeldRateLimitsDistributeNativeAttempts(t *testing.T) {
 	c, now := testController()
 	keys := []schemas.Key{{ID: "a", Weight: 1}, {ID: "b", Weight: 1}, {ID: "revoked", Weight: 1}}
 	for _, k := range keys[:2] {
@@ -17,7 +17,10 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 	observe(c, "p", "m", "revoked", responseError(401))
 	counts := map[string]int{}
 	probes := map[string]int{}
-	hold := c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID
+	holds := map[string]string{}
+	for _, k := range keys {
+		holds[k.ID] = c.holdLocked(routeID{"p", "m", k.ID}, *now).ID
+	}
 	var pending []schemas.ProviderAttempt
 	for i := range 200 {
 		c.draw = func() float64 { return (float64(i) + 0.5) / 200 }
@@ -32,7 +35,7 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 		}
 		a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", Key: key, KeyID: key.ID})
 		if a == nil {
-			t.Fatal("native dispatch lost actual attempt")
+			t.Fatal("native fail-open lost actual attempt")
 		}
 		pending = append(pending, a)
 	}
@@ -42,10 +45,12 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 		}
 	}()
 	if counts["a"] < 40 || counts["b"] < 40 || counts["revoked"] != 0 {
-		t.Fatalf("dispatch suppressed possible capacity or preferred known refusal: %v", counts)
+		t.Fatalf("all-held dispatch suppressed useful alternatives or preferred known refusal: %v", counts)
 	}
-	if len(probes) != 0 || len(c.conditions) != 1 || c.holdLocked(routeID{"p", "m", "revoked"}, *now).ID != hold {
-		t.Fatalf("rate limits created holds/checks or changed the credential refusal: %v", probes)
+	for _, k := range keys {
+		if probes[k.ID] > 1 || c.holdLocked(routeID{"p", "m", k.ID}, *now).ID != holds[k.ID] {
+			t.Fatalf("ordinary traffic rewrote the hold or multiplied priority checks: %v", probes)
+		}
 	}
 	t.Logf("200 native attempts, no waits or gateway refusals: %v, priority checks: %v", counts, probes)
 }
@@ -119,50 +124,48 @@ func TestAdaptiveSharesTrafficAcrossUsableProviders(t *testing.T) {
 	share("healthy", 49, 51)
 	observe(c, "p1", "m", "b", responseError(401))
 	share("held sibling", 49, 51)
+	observe(c, "p1", "m", "a", responseError(503))
+	share("one outage", 1, 48)
 	observe(c, "p1", "m", "a", responseError(429))
-	share("one rate limit", 1, 48)
-	for range 7 {
-		observe(c, "p1", "m", "a", nil)
-	}
-	share("healthy with residual error", 45, 50)
-	for range 8 {
-		observe(c, "p1", "m", "a", responseError(429))
-	}
-	share("persistent rate limits", 1, 10)
-}
-
-func TestAdaptiveProviderWeightUsesLiveModelLoad(t *testing.T) {
-	c, now := providersWithLatencyGap("p2")
-	ctx := testContext()
-	before := c.direction(ctx, nil, "p1", "m", "")
-	other := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p1", Model: "other", KeyID: "a"})
-	defer other.End()
-	if got := c.direction(ctx, nil, "p1", "m", "").weight(); got != before.weight() {
-		t.Fatalf("load on another model changed weight: %f -> %f", before.weight(), got)
-	}
-
-	// The same draw shifts to p2 only while the faster p1 is busy.
-	c.draw = func() float64 { return 0.49 }
-	pick := func(want schemas.ModelProvider) {
-		t.Helper()
+	for range 50 {
 		req := routeRequest("")
 		if err := c.Route(testContext(), req); err != nil {
 			t.Fatal(err)
 		}
-		if p, _, _ := req.GetRequestFields(); p != want {
-			t.Fatalf("selected %s, want %s", p, want)
+		if provider, _, fallbacks := req.GetRequestFields(); provider != "p2" || len(fallbacks) != 0 {
+			t.Fatal("held provider remained in ordinary rotation")
 		}
 	}
-	pick("p1")
-	a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "b"})
-	defer a.End()
-	pick("p2")
-	busy := c.direction(ctx, nil, "p1", "m", "")
-	if busy.score != before.score || busy.weight() >= before.weight() || c.keyWeightLocked(routeID{"p1", "m", "b"}, *now, 0) >= before.score {
-		t.Fatalf("load should change provider and key weights without changing health: %+v", busy)
+}
+
+func TestAdaptiveDirectionScoreDoesNotUseKeyUtilization(t *testing.T) {
+	c, _ := providerController()
+	ctx := testContext()
+	for _, key := range testKeys {
+		observe(c, "p1", "m", key.ID, nil)
+		observe(c, "p2", "m", key.ID, nil)
 	}
-	a.End()
-	pick("p1")
+	before := c.direction(ctx, nil, "p1", "m", "").score
+	var attempts []schemas.ProviderAttempt
+	for range 100 {
+		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
+		if a == nil {
+			t.Fatal("attempt lost")
+		}
+		attempts = append(attempts, a)
+	}
+	defer func() {
+		for _, a := range attempts {
+			a.End()
+		}
+	}()
+	if after := c.direction(ctx, nil, "p1", "m", "").score; after != before {
+		t.Fatalf("key utilization became a second provider-level penalty: %f -> %f", before, after)
+	}
+	id := routeID{"p1", "m", "a"}
+	if c.keyWeightLocked(id, c.now(), 0) >= before {
+		t.Fatal("key selection lost the native utilization signal")
+	}
 }
 
 func TestAdaptiveAllFailedDirectionsKeepNativeScope(t *testing.T) {

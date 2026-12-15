@@ -72,18 +72,18 @@ func TestAdaptiveRoutingAPISettingsArePersistentAndExplicit(t *testing.T) {
 	RegisterAdaptiveRoutingRoutes(r, c)
 	resp := adaptiveRequest(r, "GET", "/api/adaptive-routing/status", "")
 	var status struct{ Enabled bool }
-	if err := json.Unmarshal(resp.Body(), &status); err != nil || status.Enabled {
+	if err := json.Unmarshal(resp.Body(), &status); err != nil || !status.Enabled {
 		t.Fatalf("unexpected initial state: %s", resp.Body())
 	}
 	resp = adaptiveRequest(r, "PUT", "/api/adaptive-routing/config", `{"direction_selection_enabled":true}`)
-	if resp.StatusCode() != 400 || c.Enabled() {
+	if resp.StatusCode() != 400 || c.Config() != adaptive.DefaultConfig() {
 		t.Fatal("partial replacement accepted")
 	}
-	config := adaptive.DefaultConfig()
+	config := adaptive.DisabledConfig()
 	data, _ := json.Marshal(config)
 	s.fail = true
 	resp = adaptiveRequest(r, "PUT", "/api/adaptive-routing/config", string(data))
-	if resp.StatusCode() != 500 || c.Enabled() {
+	if resp.StatusCode() != 500 || c.Config() != adaptive.DefaultConfig() {
 		t.Fatal("failed write changed routing")
 	}
 	s.fail = false
@@ -94,6 +94,15 @@ func TestAdaptiveRoutingAPISettingsArePersistentAndExplicit(t *testing.T) {
 	loaded, err := adaptive.NewFromStore(context.Background(), s, nil)
 	if err != nil || loaded.Config() != config {
 		t.Fatalf("settings did not survive reload: %v", err)
+	}
+	for _, body := range []string{
+		`{"history_retention_days":7,"snapshot_persist_interval_seconds":300}`,
+		`{"reroute_target":"","history_retention_days":7,"snapshot_persist_interval_seconds":300}`,
+	} {
+		resp := adaptiveRequest(r, "PUT", "/api/adaptive-routing/config", body)
+		if resp.StatusCode() != 200 || c.Config().RerouteTarget != "pool" || c.Config().HistoryEnabled {
+			t.Fatalf("full replacement did not normalize the target: %s", resp.Body())
+		}
 	}
 }
 

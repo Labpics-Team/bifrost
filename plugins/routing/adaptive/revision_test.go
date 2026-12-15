@@ -83,8 +83,11 @@ func TestAdaptiveDisabledRestartRestoresLifecycleRevision(t *testing.T) {
 	if err := first.ResetProvider("p"); err != nil {
 		t.Fatal(err)
 	}
+	if err := first.Save(ctx, DisabledConfig()); err != nil {
+		t.Fatal(err)
+	}
 	loaded, err := NewFromStore(ctx, s, nil)
-	if err != nil || loaded.Enabled() {
+	if err != nil || !loaded.Enabled() || loaded.Config() != DisabledConfig() {
 		t.Fatalf("restart unexpectedly enabled selection: %v", err)
 	}
 	if err := loaded.Restore(ctx); err != nil {

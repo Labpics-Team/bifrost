@@ -38,7 +38,7 @@ func (c *Controller) deferDiagnostic(a *attempt, request string, now time.Time, 
 		}
 	}
 	c.pendingDiagnostics[id] = pendingDiagnostic{
-		fence:   &attempt{route: a.route, key: a.key, keyEpoch: a.keyEpoch, modelEpoch: a.modelEpoch, providerRevision: a.providerRevision, probeID: a.probeID, holdID: a.holdID},
+		fence:   &attempt{route: a.route, key: a.key, keyEpoch: a.keyEpoch, modelEpoch: a.modelEpoch, providerRevision: a.providerRevision, probeID: a.probeID, holdID: a.holdID, noAlternative: a.noAlternative},
 		request: request, at: now, key: key, provider: provider,
 	}
 }

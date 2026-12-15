@@ -2562,6 +2562,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
+	if bifrostErr != nil && entry.MetadataParsed[schemas.LoadBalancerMetadataPrefix+"route_state"] != nil {
+		entry.MetadataParsed[schemas.LoadBalancerMetadataPrefix+"failure_class"] = string(bifrost.ClassifyFailure(bifrostErr))
+	}
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
 	// after our PreLLMHook has run.
 	entry.MetadataParsed = mergeVirtualKeyMetadata(entry.MetadataParsed, ctx)

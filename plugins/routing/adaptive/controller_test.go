@@ -82,7 +82,7 @@ func TestAdaptiveNativeFailureScope(t *testing.T) {
 		status int
 		held   bool
 		whole  bool
-	}{{"credential", 401, true, true}, {"quota", 402, true, true}, {"rate", 429, false, false}, {"model", 404, false, false}, {"request", 400, false, false}, {"transient", 503, false, false}} {
+	}{{"credential", 401, true, true}, {"quota", 402, true, true}, {"rate", 429, true, false}, {"model", 404, false, false}, {"request", 400, false, false}, {"transient", 503, false, false}} {
 		t.Run(test.name, func(t *testing.T) {
 			c, now := testController()
 			observe(c, schemas.OpenAI, "model", "a", responseError(test.status))
@@ -264,9 +264,10 @@ func TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool(t *testing.T) {
 	}
 
 	ctx := testContext()
+	c.draw = func() float64 { return 0 }
 	key, err := c.SelectKey(ctx, keys, provider, model)
-	if err != nil || key.ID != "c" {
-		t.Fatalf("zero adaptive weights must use configured weights among unheld keys: key=%q, err=%v", key.ID, err)
+	if err != nil || key.ID != "b" {
+		t.Fatalf("adaptive selection must ignore configured weights and skip held keys: key=%q, err=%v", key.ID, err)
 	}
 	hold := c.holdLocked(routeID{provider, model, "a"}, *now)
 	if ctx.Value(probeContextKey{}) != nil || hold.ProbeID != 0 {
@@ -479,5 +480,84 @@ func TestAdaptiveTransientCooldownReturnsReducedTrafficWithoutObservation(t *tes
 	*now = now.Add(time.Hour)
 	if status := c.Status()[0]; status.State != "held" || status.Score != 0 {
 		t.Fatalf("cooldown released a held key: %+v", status)
+	}
+}
+
+func TestAdaptiveRefusalChangesBetweenNativeRetries(t *testing.T) {
+	c, now := testController()
+	ctx := testContext()
+	observeWithContext(c, ctx, "p", "m", "a", responseError(429))
+	id := routeID{"p", "m", "a"}
+	first := c.holdLocked(id, *now)
+	if first == nil || first.HoldClass != schemas.FailureClassRateLimit || first.Model != "m" {
+		t.Fatal("expected a model rate limit")
+	}
+	observeWithContext(c, ctx, "p", "m", "a", responseError(429))
+	if c.holdLocked(id, *now) != first {
+		t.Fatal("ordinary retry extended the wait")
+	}
+	observeWithContext(c, ctx, "p", "m", "a", responseError(401))
+	if h := c.holdLocked(routeID{"p", "another", "a"}, *now); h == nil || h.HoldClass != schemas.FailureClassCredential || c.conditions[id] != nil {
+		t.Fatal("a new refusal must replace the old hold at its actual scope")
+	}
+}
+
+func TestAdaptiveDecisionAndIncidentUseDispatchPool(t *testing.T) {
+	for _, test := range []struct {
+		keys                 []schemas.Key
+		fallback             bool
+		wantStatus, wantPick string
+	}{
+		{testKeys[:1], false, "needs_attention", "single"},
+		{testKeys[:1], true, "mitigated", "single"},
+		{testKeys, false, "mitigated", "weighted"},
+	} {
+		c, _ := providerController()
+		ctx := testContext()
+		c.Route(ctx, routeRequest("p1"))
+		info := schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", Key: test.keys[0], KeyID: "a", Candidates: test.keys, HasFallback: test.fallback}
+		a := c.BeginProviderAttempt(ctx, info)
+		meta := ctx.Value(schemas.BifrostContextKeyLoadBalancerAttempt).(map[string]string)
+		if meta[alb+"decision"] != "pinned" || meta[alb+"key_decision"] != test.wantPick || meta[alb+"route_state"] != "unknown" {
+			t.Fatalf("unexpected first decision %+v", meta)
+		}
+		a.Observe(nil, responseError(429))
+		a.End()
+		i := c.incidents[routeID{"p1", "m", "a"}]
+		if i == nil || i.Status != test.wantStatus || i.State != "held" {
+			t.Fatalf("key status must reflect dispatch alternatives: %+v", i)
+		}
+		ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "a")
+		b := c.BeginProviderAttempt(ctx, info)
+		next := ctx.Value(schemas.BifrostContextKeyLoadBalancerAttempt).(map[string]string)
+		if next[alb+"key_decision"] != "caller_pinned" || next[alb+"route_state"] != "failed" || meta[alb+"route_state"] != "unknown" {
+			t.Fatalf("retry changed previous observation: %+v %+v", meta, next)
+		}
+		b.Observe(&schemas.BifrostResponse{}, nil)
+		b.End()
+		if c.incidents[routeID{"p1", "m", "a"}].Status != "recovering" {
+			t.Fatal("successful pinned request did not end the hold")
+		}
+	}
+}
+
+func TestAdaptiveDecisionDistinguishesReuseFromRotation(t *testing.T) {
+	c, _ := providerController()
+	ctx := testContext()
+	info := schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", Candidates: testKeys, SessionRoute: true, SessionKey: true, KeyID: "a", Key: testKeys[0]}
+	for _, rotate := range []bool{false, true} {
+		ctx.SetValue(schemas.BifrostContextKeyAttemptTrail, []schemas.KeyAttemptRecord{{KeyID: "a", TriggeredRotation: rotate}, {KeyID: info.KeyID, Attempt: 1}})
+		a := c.BeginProviderAttempt(ctx, info)
+		meta := ctx.Value(schemas.BifrostContextKeyLoadBalancerAttempt).(map[string]string)
+		want := ""
+		if rotate {
+			want = "failover"
+		}
+		if meta[alb+"decision"] != "session_affinity" || meta[alb+"key_decision"] != want {
+			t.Fatalf("rotation=%v, unexpected metadata %+v", rotate, meta)
+		}
+		a.Observe(&schemas.BifrostResponse{}, nil)
+		a.End()
+		info.SessionKey, info.KeyID, info.Key = false, "b", testKeys[1]
 	}
 }

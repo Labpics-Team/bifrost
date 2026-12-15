@@ -54,7 +54,7 @@ A provider with a single key has nothing to choose, so self-contained primary re
 
 A self-contained request can replace a key that was disabled, removed, or stopped allowing the model.
 
-A portable typed Chat or Responses request that followed native affinity can retry its key once after a temporary rate limit, when attempts remain and the wait fits. The wait uses the selected key's provider hint and native backoff, bounded by the maximum backoff and remaining request deadline. A repeated rate limit or a hint outside that wait budget releases the preference to ordinary eligible-key selection. This consumes the configured retry budget; it grants no extra attempt. Explicit pins and custom affinity policies retain their existing contract.
+When a request follows a key binding, temporary errors including a rate limit keep retries on that key. The configured retry budget and provider wait hint still apply. A permanent credential rejection can move a self-contained request to an eligible sibling. An explicit pin still wins.
 
 ### Continuing stored or signed history
 
@@ -62,7 +62,7 @@ A stored response ID or conversation needs a route that can carry the reference.
 
 A session can have simultaneous branches. For a response reporting `store: true`, the gateway remembers its provider, model and managed key under a hash scoped to the caller, session, requested model and response ID. This entry expires with the configured session TTL. Continuing an earlier response follows its own eligible placement and leaves the latest session preference alone. A restart of an in-memory store or expiry loses this information. Without a recorded owner the gateway relies on the current placement and cannot guarantee that an upstream will recognize the ID.
 
-Ordinary function declarations, plain reasoning text and cache-control fields alone do not require a fixed credential. Unknown extensions, raw bodies and large payloads stay outside the bounded migration policy. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
+Ordinary function declarations, plain reasoning text and cache-control fields alone do not require a fixed credential. The gateway cannot verify the portability of undecoded fields or prevent an upstream from altering its own inputs.
 
 A local cache hit cannot bind or refresh a provider or key. A continuation requiring its placement skips local response caching, including similarity search.
 
@@ -118,17 +118,17 @@ Affinity runs after every routing engine has had its say, and again inside each 
 | ------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Routing rules                         | A target and optional fallbacks per matching request                             | If the rule lists fallbacks, the session's provider is moved first among them. A rule that picks one weighted target and lists no fallbacks leaves a one-provider chain, so there is nothing to reorder and the weights are rolled on every request. |
 | Virtual key load balancing            | A weighted random provider, with the other weighted providers as fallbacks       | After the first served request the session skips the dice and goes to its provider, for as long as budgets, rate limits, and model allowances keep that provider in the chain. |
-| Adaptive routing in this fork        | Provider and key selection from observed health and actual eligibility          | An eligible binding is retained despite transient failures in other traffic; see [Health and eligibility](#health-and-eligibility). |
+| Adaptive routing in this fork | Provider and key selection from observed health and actual eligibility | A lower score alone does not move a session. See [Health and eligibility](#health-and-eligibility). |
 | Model catalog                         | Any provider whose catalog lists the model, when nothing else picked one         | The session's provider comes first among the catalog candidates.                                                                                                          |
 | Circuit breaker (Enterprise)          | Which keys are held back from the pool                                           | A bound key that the circuit breaker removes from the pool loses its binding; a key is picked normally.                                                                    |
 | Routers and the Complexity Router     | The complexity tier, and for a router the tier's model                           | Independent. Session-aware routing keeps the tier stable per session; affinity keeps the provider and key stable. Both use the same session identity and neither reads the other's state. |
-| Fallbacks and retries                 | Which provider to try next, and how often to retry                               | A portable primary request may release its preference after the bounded rate-limit retry. Fallbacks choose keys freely unless pinned; a pin moves with its route. A successful outcome updates only the binding version it observed, subject to the lifecycle rules above. |
+| Fallbacks and retries | Which provider to try next, and how often to retry | Temporary failures keep retries on a bound key. Fallbacks choose keys freely unless pinned. A successful outcome updates only the version it observed. |
 
 ## Health and eligibility
 
-In this fork, the [adaptive controller](/features/adaptive-routing) decorates native affinity. Ineligible grants and confirmed credential or model refusals can prevent reuse. Transient errors, a cooldown, or a worse score caused by other traffic do not displace a live eligible binding before its own attempt. Optional recovery checks yield to that binding.
+The [adaptive controller](/features/adaptive-routing) checks that the binding is still allowed. A self-contained turn can select another eligible key when its preferred key is held, or when adaptive key selection marks it failed. A degraded score alone does not displace a binding.
 
-The request's own outcome can move or retire its observed binding. The bounded rate-limit retry and continuity-sensitive preservation described above remain core policy; adaptive routing does not add another retry loop. A health score describes observations, not the capacity of an API key or the portability of a conversation.
+A continuation with stored or signed history can use its original authorized placement even during a health incident. Removing the credential or its grant makes that continuation unavailable. The controller cannot authorize a different key to read the same state.
 
 The native store is local and in memory. Replication and restart persistence depend on the supplied KV implementation; they are not established by session headers or by the presence of adaptive health records in `config.db`.
 
@@ -181,7 +181,7 @@ Affinity records placement decisions in the request's routing trail under the `s
 
 Both levels record every binding they follow, whether or not it changed the outcome, so a session that agrees with routing is distinguishable in the trail from one that was never consulted.
 
-The native retry trail records whether it retained the session key for one bounded rate-limit retry or released the preference to eligible keys.
+The native attempt trail distinguishes a retry on the same key from a rotation to another key.
 
 When a provider reports `input_transformations`, the normal log's metadata preserves that report even with raw and content logging disabled. It is also visible in the existing request details. A successful HTTP response can still report removed reasoning; inspect the reported action and reason alongside cache usage and placement. An explicit `[]` is an empty report; an absent field means no report was received. The provider owns this metadata key, so request labels cannot supply it. The JSON and SSE adapters preserve each API's native report shape.
 
@@ -208,16 +208,16 @@ The same session is bound to Azure and `prod-eu-2`.
 
 ### A temporary rate limit
 
-A portable typed request follows its key binding and receives a temporary rate limit. If another attempt remains and the provider's wait hint fits the native wait budget, core retries that key once. A second rate limit, or an excessive hint, releases the preference so ordinary selection can try an eligible sibling. A successful outcome updates only the version observed before dispatch.
+A self-contained turn follows its binding and receives a rate limit. Remaining retries on this provider keep the same key. If the provider asks for longer than the wait budget, the retry loop returns the refusal. On a subsequent turn, a hold can steer key selection to an eligible sibling. With no other eligible key, a new request can check the held key immediately.
 
-A request carrying decoded encrypted reasoning or another continuity-sensitive resource retains the existing same-key retry behavior. If the followed primary key remains rate-limited and no route serves the unchanged request, the binding survives without a TTL refresh. Neither case establishes that another key has independent quota or that another provider can replay the same opaque state.
+A turn carrying encrypted reasoning or another bound resource stays on its authorized placement. A failed continuation leaves the placement intact without extending its lifetime.
 
 ## Limits to know
 
 - **Explicit providers get no provider stickiness.** `openai/gpt-4o` is honoured as written. Use a bare model name and let routing offer several providers if you want the session to choose among them.
 - **A direct key goes to whichever provider comes first.** With a bare model, routing and the session's binding decide which provider that is, and neither knows which provider the caller's key is for. Name the provider (`openai/gpt-4o`) so the session never moves the request away from it.
 - **Weighted routing-rule targets with no fallbacks** are rolled on every request. Add fallbacks to the rule if the session should stick to the target that served it.
-- **Rate-limit continuity depends on the request.** Known portable requests can release native affinity after the bounded retry. Decoded continuity-sensitive state and unknown passthrough bodies keep their existing retry contract. An explicit provider refusal still follows native credential and fallback policy; affinity cannot make opaque state portable.
+- **A key change cannot make stored state portable.** Keep the original credential available to finish a continuation, or start with a self-contained request.
 - **A new session's first parallel burst scatters once.** Requests already in flight when the first one is served keep the provider and key they were given.
 - **Native bindings are process-local.** A new or restarted process starts without them. A custom store determines persistence and replication; local compare-and-swap does not provide a cluster-wide ordering guarantee.
 - **Realtime and WebSocket Responses key selection reads but never writes.** These connection paths reuse a key bound by earlier requests of the session, but they do not create or refresh a binding themselves.

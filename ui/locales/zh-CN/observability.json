@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "正在等待实际流量以确认恢复。"
 		},
 		"actions": {
-			"held": "此密钥将保持暂停，直到实际请求对其进行检查。",
+			"noAlternative": "无可用备用路由",
+			"held": "密钥已暂停",
 			"check_credentials": "请在提供商设置中检查凭据或配额，或解除暂停以立即检查。",
 			"recovering": "成功的实际请求会恢复其流量份额。",
-			"failed": "检查此路由期间，流量将发送到健康的替代路由。",
-			"degraded": "在观测结果改善之前，其流量份额将保持降低。"
+			"failed": "已移出轮换",
+			"degraded": "降低优先级"
 		},
 		"eventMessages": {
 			"configuration_changed": "配置已更改，不再观测此前的路由。",
@@ -44,7 +45,7 @@
 		"history": "记录路由历史",
 		"historyHelp": "记录事件历史。历史在重启后保留；请求日志的保留期限单独设置。",
 		"retention": "历史保留时间（天）",
-		"retentionHelp": "已关闭事件保留 1 至 30 天。未解决事件继续保留。",
+		"retentionHelp": "已关闭事件保留 1 至 30 天。未解决事件继续保留。 更改在重启后生效。",
 		"snapshot": "路由状态保存间隔（秒）",
 		"snapshotHelp": "每 5 至 86,400 秒保存有限的健康统计。密钥暂停和事件状态转换立即保存。",
 		"saved": "路由设置已保存并应用。",
@@ -148,7 +149,8 @@
 			"newest": "最新优先",
 			"oldest": "最早优先",
 			"attention": "需关注优先",
-			"longest": "最长优先"
+			"longest": "最长优先",
+			"shortest": "时长从短到长"
 		},
 		"filterFields": {
 			"provider": "供应商",
@@ -173,7 +175,15 @@
 			"unknown": "未知故障",
 			"timeout": "请求超时",
 			"cancelled": "请求已取消"
-		}
+		},
+		"releaseAll": "全部解除",
+		"releaseAllHelp": "解除所有密钥和模型的暂停状态？再次遭到拒绝时，密钥可能会重新暂停。",
+		"heldHelp": "只对某个模型暂停的密钥仍可用于其他模型。",
+		"noHolds": "没有暂停的密钥",
+		"incidents": "事件",
+		"needsAttention": "需要关注",
+		"medianResolution": "解决时间中位数",
+		"longestOngoing": "进行中最长时间"
 	},
 	"labels": {
 		"total": "总计",

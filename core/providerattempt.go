@@ -12,7 +12,7 @@ func (bifrost *Bifrost) observeProviderConfiguration(provider schemas.ModelProvi
 	return ""
 }
 
-func (bifrost *Bifrost) beginProviderAttempt(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, key schemas.Key, req *schemas.BifrostRequest, revision string) schemas.ProviderAttempt {
+func (bifrost *Bifrost) beginProviderAttempt(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, key schemas.Key, candidates []schemas.Key, req *schemas.BifrostRequest, revision string) schemas.ProviderAttempt {
 	if bifrost.providerAttemptObserver == nil || model == "" {
 		return nil
 	}
@@ -21,8 +21,18 @@ func (bifrost *Bifrost) beginProviderAttempt(ctx *schemas.BifrostContext, provid
 	if req != nil && isKeyScopedLookupRequest(req) {
 		return nil
 	}
+	var fallbacks []schemas.Fallback
+	if req != nil {
+		_, _, fallbacks = req.GetRequestFields()
+	}
+	index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int)
+	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	route := schemas.Route{Provider: provider, Model: model}
 	return bifrost.providerAttemptObserver.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{
-		Provider: provider, ProviderRevision: revision, Model: model, KeyID: key.ID, KeyName: key.Name, Key: key,
+		Candidates: candidates, HasFallback: resolved.scope != placedInput && index < len(fallbacks),
+		SessionRoute: index == 0 && resolved.route != "" && resolved.route == RouteStateValue(route),
+		SessionKey:   index == 0 && resolved.keyID != "" && resolved.keyRoute == route && resolved.keyID == key.ID,
+		Provider:     provider, ProviderRevision: revision, Model: model, KeyID: key.ID, KeyName: key.Name, Key: key,
 	})
 }
 

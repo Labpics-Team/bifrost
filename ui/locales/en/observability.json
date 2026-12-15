@@ -10,11 +10,12 @@
 			"waiting_for_traffic": "Recovery is waiting for real traffic."
 		},
 		"actions": {
-			"held": "The key is held until a real request checks it.",
+			"noAlternative": "No alternative available",
+			"held": "Key held",
 			"check_credentials": "Check the credential or quota in the provider settings, or release it to check now.",
 			"recovering": "Successful real requests restore its share.",
-			"failed": "Healthy alternatives receive traffic while this route is checked.",
-			"degraded": "Its traffic share is reduced while observations recover."
+			"failed": "Out of rotation",
+			"degraded": "Lower priority"
 		},
 		"eventMessages": {
 			"configuration_changed": "The configuration changed; the previous route is no longer observed.",
@@ -31,7 +32,7 @@
 		"providerSelection": "Adaptive Provider Selection",
 		"providerSelectionHelp": "Choose providers for requests that name none using live health and latency. Named providers and their fallbacks stay unchanged unless enabled below. Turning this off stops provider and fallback changes.",
 		"keySelection": "Adaptive Key Selection",
-		"keySelectionHelp": "Choose keys using health, latency and load instead of configured weights. When off, weights select keys and held keys are still skipped. Explicit key selections stay unchanged.",
+		"keySelectionHelp": "Select keys by errors, latency and load. When off, configured weights apply. Health tracking and holds continue with both switches off.",
 		"appendFallbacks": "Add Fallbacks When a Provider Is Named",
 		"appendFallbacksHelp": "Append healthy providers for the same model after the request's own fallbacks. Requires adaptive provider selection.",
 		"redirect": "Redirect Away from Failing Providers",
@@ -44,7 +45,7 @@
 		"history": "Record Routing History",
 		"historyHelp": "Record incident events. Saved history survives restart; request logs have separate retention.",
 		"retention": "History Retention (days)",
-		"retentionHelp": "Keep closed incident history for 1 to 30 days. Unresolved incidents are retained.",
+		"retentionHelp": "Keep closed incident history for 1 to 30 days. Unresolved incidents are retained. Changes take effect on restart.",
 		"snapshot": "Save Routing State Every (seconds)",
 		"snapshotHelp": "Save bounded health statistics every 5 to 86,400 seconds. Holds and incident transitions are saved immediately.",
 		"saved": "Routing settings saved and applied.",
@@ -148,7 +149,8 @@
 			"newest": "Newest first",
 			"oldest": "Oldest first",
 			"attention": "Needs attention first",
-			"longest": "Longest first"
+			"longest": "Longest first",
+			"shortest": "Shortest first"
 		},
 		"filterFields": {
 			"provider": "Provider",
@@ -173,7 +175,15 @@
 			"unknown": "Unknown failure",
 			"timeout": "Request timed out",
 			"cancelled": "Request cancelled"
-		}
+		},
+		"releaseAll": "Release all",
+		"releaseAllHelp": "Release all holds on every key and model? A new refusal can hold a key again.",
+		"heldHelp": "A model-specific hold lets the key keep serving other models.",
+		"noHolds": "No held keys",
+		"incidents": "Incidents",
+		"needsAttention": "Needs attention",
+		"medianResolution": "Median time to resolve",
+		"longestOngoing": "Longest ongoing"
 	},
 	"labels": {
 		"total": "Total",

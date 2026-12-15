@@ -7502,11 +7502,7 @@ func executeRequestWithRetries[T any](
 		refusal *schemas.BifrostError
 	}
 	var retryHints map[string]retryHint
-	// A live native preference gets one bounded same-key retry before ordinary
-	// selection can use its siblings. This spends the existing retry budget.
-	preferredSessionKey := sessionRetryKey(ctx, providerKey, model, req)
 	placed := IsPlacedReplay(ctx)
-	rentedSessionKey := false
 	var nextBackoff time.Duration
 	// The class each dead key died of, so exhaustion can tell an account problem (every
 	// credential rejected) from a model or location problem (no key serves it) when
@@ -8195,27 +8191,7 @@ func executeRequestWithRetries[T any](
 			break
 		}
 
-		// Calculate jitter once: the rent decision and the actual wait must use
-		// the same pause, including when the request is close to its deadline.
 		nextBackoff = calculateBackoff(attempts, config)
-		rentSessionKey := false
-		if class == schemas.FailureClassRateLimit && !rentedSessionKey &&
-			preferredSessionKey != "" && currentKey.ID == preferredSessionKey &&
-			attempts < config.NetworkConfig.MaxRetries+extraAttempts {
-			pause := nextBackoff
-			if hint, ok := retryHints[currentKey.ID]; ok {
-				pause = max(pause, time.Until(hint.until))
-			}
-			rentSessionKey = sessionRetryWaitFits(ctx, pause, config.NetworkConfig.RetryBackoffMax)
-			rentedSessionKey = rentSessionKey
-		}
-		if class == schemas.FailureClassRateLimit && preferredSessionKey != "" && currentKey.ID == preferredSessionKey && attempts < config.NetworkConfig.MaxRetries+extraAttempts {
-			decision := "Session preference yielded to eligible keys after a rate limit"
-			if rentSessionKey {
-				decision = "Session key retained for one bounded rate-limit retry"
-			}
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, decision)
-		}
 
 		// Track key state so the next keyProvider call excludes this key. A permanent
 		// per-key failure goes into deadKeyIDs, which is never reset within this request:
@@ -8243,7 +8219,7 @@ func executeRequestWithRetries[T any](
 				if class == schemas.FailureClassModelAccess || class == schemas.FailureClassModelGone || class == schemas.FailureClassRegionBlocked {
 					lastModelOrRegionError = bifrostError
 				}
-			} else if !rentSessionKey {
+			} else {
 				if usedKeyIDs == nil {
 					usedKeyIDs = make(map[string]bool)
 				}
@@ -8649,7 +8625,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			continue
 		}
 
-		var keys []schemas.Key
+		var keys, candidates []schemas.Key
 		// keyProvider is passed to executeRequestWithRetries to manage key selection and rotation.
 		// It is nil when no key is required (e.g. providerRequiresKey=false) or for multi-key
 		// batch/file/container operations that manage their own key lists.
@@ -8785,24 +8761,21 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						bifrost.sendWorkerError(req, *providerUtils.NewBifrostBadRequestError("The credential that served this session is unavailable for its stored history. Restore access or send a self-contained request."))
 						continue
 					}
+					candidates = supportedKeys
+					if resolution.scope == placedInput && len(candidates) > 1 && !canRotate {
+						candidates = candidates[:1]
+					}
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
 					} else if !canRotate {
-						// A placed replay cannot walk to a different credential.
-						// A native session with portable input starts on its warm key, then
-						// lets the retry loop's bounded rent yield to ordinary selection.
+						// A bound key owns retries, including rate limits. Only a
+						// permanent rejection can move a portable turn to a sibling.
 						fixedKey := supportedKeys[0]
 						rest := supportedKeys[1:]
 						provKey := provider.GetProviderKey()
 						mdl := model
-						softPreference := len(rest) > 0 && sessionRetryKey(req.Context, provKey, mdl, &req.BifrostRequest) == fixedKey.ID
-						if softPreference {
-							// Used keys re-enter only when the native pool completes a round;
-							// their per-request Retry-After deadlines still apply.
-							rest = supportedKeys
-						}
 						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
-							if !deadKeyIDs[fixedKey.ID] && (!softPreference || !usedKeyIDs[fixedKey.ID]) {
+							if !deadKeyIDs[fixedKey.ID] {
 								return fixedKey, nil
 							}
 							return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
@@ -8890,7 +8863,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
 				}
-				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision)
+				attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, candidates, &req.BifrostRequest, providerRevision)
 				// Arm this attempt's TTFT deadline before the provider dials: it
 				// covers the header wait and the first output chunk. The retry loop
 				// disarms and clears it once the first-chunk check settles.
@@ -9058,7 +9031,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
 					return nil, refusal
 				}
-				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, &req.BifrostRequest, providerRevision); attempt != nil {
+				if attempt := bifrost.beginProviderAttempt(req.Context, provider.GetProviderKey(), originalModelRequested, k, candidates, &req.BifrostRequest, providerRevision); attempt != nil {
 					defer func() {
 						attempt.Observe(response, responseErr)
 						attempt.End()
@@ -12058,9 +12031,7 @@ func callAcrossKeys[T any](ctx *schemas.BifrostContext, key schemas.Key, keys []
 // canRotate=false is returned when selection must start with the first key:
 //   - SkipKeySelection (Claude Code OAuth passthrough to Anthropic; empty slice returned)
 //   - Explicit BifrostContextKeyAPIKeyID / APIKeyName (user pinned a specific key)
-//   - Session affinity: the preferred key leads the eligible pool. Native retry may
-//     spill a portable request after one short rate-limit retry; opaque continuation
-//     and custom policies keep the previous permanent-refusal semantics.
+//   - Session affinity keeps retries on its preferred key until permanent rejection.
 //   - Single-key pool (only one eligible key — rotation is a no-op, KV write skipped)
 //
 // canRotate=true is returned when there are two or more eligible keys and no pinning

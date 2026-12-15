@@ -26,6 +26,9 @@ func RegisterAdaptiveRoutingRoutes(r *router.Router, c *adaptive.Controller, mid
 			SendError(ctx, 400, "invalid adaptive routing settings")
 			return
 		}
+		if config.RerouteTarget == "" {
+			config.RerouteTarget = "pool"
+		}
 		if err := config.Validate(); err != nil {
 			SendError(ctx, 400, err.Error())
 			return
@@ -142,12 +145,12 @@ func adaptiveIncidentQuery(args *fasthttp.Args) (adaptive.IncidentQuery, error) 
 		return query, err
 	}
 	switch query.Sort {
-	case "", "newest", "oldest", "attention", "longest":
+	case "", "newest", "oldest", "attention", "longest", "shortest":
 	default:
 		return query, errors.New("invalid incident sort")
 	}
 	switch query.Status {
-	case "", "needs_attention", "mitigated", "recovering", "resolved", "waiting_for_traffic", "no_longer_observed":
+	case "", "ongoing", "needs_attention", "mitigated", "recovering", "resolved", "waiting_for_traffic", "no_longer_observed":
 	default:
 		return query, errors.New("invalid incident status")
 	}

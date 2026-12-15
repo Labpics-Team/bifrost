@@ -15,7 +15,6 @@ type direction struct {
 	provider   schemas.ModelProvider
 	model      string
 	score      float64
-	inflight   int
 	lastResort float64 // Used only when no direction has ordinary weight.
 	latency    float64
 	due        *condition
@@ -23,10 +22,6 @@ type direction struct {
 	eligible   bool
 	known      bool
 	denied     bool
-}
-
-func (d direction) weight() float64 {
-	return d.score * loadFactor(d.inflight)
 }
 
 type probeContextKey struct{}
@@ -187,7 +182,6 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.lastResort = c.lastResortScoreLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
-			d.inflight = r.Inflight
 			if c.recoveryDueLocked(r, now) {
 				d.recover = r
 			}
@@ -213,6 +207,9 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		return (key.Enabled == nil || *key.Enabled) && (keyID == "" || key.ID == keyID) &&
 			(!restricted || slices.Contains(keyIDs, key.ID)) && c.supports(provider, key, model)
 	}
+	// A pin does not change the provider's health. It restricts which
+	// optional checks can actually reach the selected credential.
+	pinID, pinName := primaryPin(ctx)
 	adaptive := c.config.load().RouteSelectionEnabled
 	// Match SelectKey's static pool, including its uniform fallback when
 	// all unheld weights are zero. Scaling keeps large finite weights safe.
@@ -225,14 +222,18 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		}
 	}
 	usable, unheld, measured := 0.0, 0.0, 0.0
+	var heldScore, heldCount float64
 	for _, key := range keys {
 		if !eligible(key) {
 			continue
 		}
 		d.eligible = true
+		canCheck := (pinID == "" || key.ID == pinID) && (pinName == "" || key.Name == pinName)
 		id := routeID{provider, model, key.ID}
 		if h := c.holdLocked(id, now); h != nil {
-			if !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
+			heldScore += c.lastResortScoreLocked(id, now)
+			heldCount++
+			if canCheck && !h.HoldUntil.After(now) && !h.ProbeUntil.After(now) {
 				d.due = h
 			}
 			continue
@@ -246,7 +247,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		}
 		// A provider check cannot observe a key static selection will skip.
 		r := c.routes[id]
-		if c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastObserved.Before(d.recover.LastObserved)) {
+		if canCheck && c.recoveryDueLocked(r, now) && (d.recover == nil || r.LastObserved.Before(d.recover.LastObserved)) {
 			d.recover = r
 		}
 		// A temporary cooldown still allows affinity and native fail-open.
@@ -259,20 +260,20 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		usable += share
 		d.score += share * score
 		if r != nil {
-			d.inflight += r.Inflight
 			if score > 0 && r.LatencyMS > 0 {
 				d.latency += share * r.LatencyMS
 				measured += share
 			}
 		}
 	}
-	// Keys can share an upstream quota. Average usable health but count
-	// each outstanding attempt once across the provider/model.
+	// Utilization belongs to key selection, never provider selection.
 	if usable > 0 {
 		d.score /= usable
 	}
 	if unheld > 0 {
 		d.lastResort /= unheld
+	} else if heldCount > 0 {
+		d.lastResort = heldScore / heldCount
 	}
 	if measured > 0 {
 		d.latency /= measured
@@ -280,15 +281,14 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	return d
 }
 
-func pinnedKey(ctx *schemas.BifrostContext) bool {
-	id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
-	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
-	rule, _ := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
-	if strings.TrimSpace(id) != "" || strings.TrimSpace(name) != "" || strings.TrimSpace(rule) != "" {
-		return true
+func primaryPin(ctx *schemas.BifrostContext) (string, string) {
+	for _, field := range []schemas.BifrostContextKey{schemas.BifrostContextKeyRoutingPinnedAPIKeyID, schemas.BifrostContextKeyAPIKeyID} {
+		if id, _ := ctx.Value(field).(string); strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id), ""
+		}
 	}
-	skipKeySelection, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
-	return skipKeySelection || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil
+	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
+	return "", strings.TrimSpace(name)
 }
 
 func sameDirection(a, b schemas.Fallback) bool {
@@ -299,19 +299,35 @@ func sameDirection(a, b schemas.Fallback) bool {
 // generated directions and the request's native Access supplies pair/key admission.
 func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	cfg := c.Config()
-	if !c.enabled.Load() || !cfg.DirectionSelectionEnabled || c.providers == nil {
+	ctx.ClearValue(schemas.BifrostContextKeyLoadBalancerAttempt)
+	if !c.enabled.Load() || c.providers == nil {
 		return nil
 	}
 	provider, model, fallbacks := req.GetRequestFields()
 	if model == "" {
 		return nil
 	}
-	named := provider != ""
-	if named && !cfg.AppendFallbacksToPinned && !cfg.RerouteFailedDirections {
+	// Caller-supplied secrets cannot be forwarded to a different endpoint.
+	skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
+	if !supportsRequest(ctx) || skip || ctx.Value(schemas.BifrostContextKeyDirectKey) != nil {
 		return nil
 	}
-	if !supportsRequest(ctx) || pinnedKey(ctx) {
+	named := provider != ""
+	metadata := map[string]string{
+		alb + "requested_provider": string(provider),
+		alb + "requested_model":    model,
+		alb + "decision":           "no_candidates",
+	}
+	defer func() { ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, metadata) }()
+	if !cfg.DirectionSelectionEnabled {
+		metadata[alb+"decision"] = "disabled"
 		return nil
+	}
+	if named {
+		metadata[alb+"decision"] = "pinned"
+		if !cfg.AppendFallbacksToPinned && !cfg.RerouteFailedDirections {
+			return nil
+		}
 	}
 	// Exact per-direction access supersedes the model-scoped governance
 	// projection. Independent provider restrictions apply to every new pick.
@@ -365,7 +381,11 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			return 0
 		}
 	})
-	original := schemas.Fallback{Provider: provider, Model: model}
+	// A rule pin belongs to its provider. Caller pins stay with the
+	// first attempt and core clears them on fallback.
+	rulePin, _ := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
+	original := schemas.Fallback{Provider: provider, Model: model, KeyID: strings.TrimSpace(rulePin)}
+	placed := bifrost.RequiresSessionPlacement(ctx, req)
 	selected := original
 	redirected := false
 	checking := false
@@ -375,7 +395,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		}
 		// Ranking orders fallbacks. Sharing the primary keeps a small
 		// difference in latency or past failures from starving a provider.
-		weight := direction.weight
+		weight := func(d direction) float64 { return d.score }
 		if directions[0].score == 0 {
 			weight = func(d direction) float64 { return d.lastResort }
 		}
@@ -388,13 +408,13 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		// with healthy directions behind it. Only adaptive key selection or
 		// a held-key check may reserve a particular credential.
 		for _, d := range directions {
-			if c.reserveProbe(ctx, d) {
+			if !placed && c.reserveProbe(ctx, d) {
 				selected.Provider, selected.Model = d.provider, d.model
 				checking = true
 				break
 			}
 		}
-	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 && !bifrost.RequiresSessionPlacement(ctx, req) {
+	} else if cfg.RerouteFailedDirections && current.known && current.score == 0 && !placed {
 		checking = c.reserveProbe(ctx, current)
 		if !checking {
 			if cfg.RerouteTarget == "fallbacks" {
@@ -412,7 +432,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			if !redirected {
 				for _, d := range directions {
 					if d.score > 0 {
-						selected.Provider, selected.Model = d.provider, d.model
+						selected = schemas.Fallback{Provider: d.provider, Model: d.model}
 						redirected = true
 						break
 					}
@@ -420,17 +440,39 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			}
 		}
 	}
+	switch {
+	case redirected:
+		metadata[alb+"decision"] = "pinned_rerouted"
+		metadata[alb+"rerouted"] = "true"
+		metadata[alb+"reroute_target"] = cfg.RerouteTarget
+	case named && checking:
+		metadata[alb+"decision"] = "pinned_recheck"
+	case named && current.known && current.score == 0 && cfg.RerouteFailedDirections && !placed:
+		metadata[alb+"decision"] = "pinned_no_alternative"
+	case !named && checking:
+		metadata[alb+"decision"] = "recheck"
+	case !named:
+		metadata[alb+"decision"] = "selected"
+	}
 	if named && !redirected && !checking && !cfg.AppendFallbacksToPinned {
 		return nil
 	}
+	primary := selected
+	if primary.KeyID == "" {
+		primary.KeyID, _ = ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
+	}
 	chain := make([]schemas.Fallback, 0, len(fallbacks)+len(directions)+1)
 	appendUnique := func(fb schemas.Fallback) {
-		if sameDirection(fb, selected) {
+		matches := func(other schemas.Fallback) bool {
+			if fb.Inferred {
+				return fb.Provider == other.Provider && fb.Model == other.Model
+			}
+			return sameDirection(fb, other)
+		}
+		if matches(primary) {
 			return
 		}
-		if !slices.ContainsFunc(chain, func(x schemas.Fallback) bool {
-			return sameDirection(x, fb)
-		}) {
+		if !slices.ContainsFunc(chain, matches) {
 			chain = append(chain, fb)
 		}
 	}
@@ -444,7 +486,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			continue
 		}
 		if prune {
-			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 && !bifrost.RequiresSessionPlacement(ctx, req) {
+			if d := c.direction(ctx, access, fb.Provider, fb.Model, fb.KeyID); d.known && d.score == 0 && !placed {
 				continue
 			}
 		}
@@ -452,9 +494,8 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	if !named || checking || cfg.AppendFallbacksToPinned {
 		for _, d := range directions {
-			// Native affinity must still see a temporarily degraded session
-			// route. A health preference does not invalidate its continuation.
-			if d.score > 0 || schemas.IsSessionAffinityActive(ctx) && (d.lastResort > 0 || d.due != nil && bifrost.RequiresSessionPlacement(ctx, req)) {
+			// Native affinity must still be able to find the stored owner.
+			if d.score > 0 || placed && schemas.IsSessionAffinityActive(ctx) {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
 			}
 		}
@@ -462,10 +503,13 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	if redirected {
 		appendUnique(original)
 	}
+	if selected.Model != model {
+		metadata[alb+"refined_model"] = selected.Model
+	}
 	req.SetProvider(selected.Provider)
 	req.SetModel(selected.Model)
 	req.SetFallbacks(chain)
-	if selected.KeyID != "" {
+	if redirected {
 		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, selected.KeyID)
 	}
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Adaptive routing selected %s/%s from observed key health; %d fallback(s)", selected.Provider, selected.Model, len(chain)))

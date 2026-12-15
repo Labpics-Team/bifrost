@@ -26,9 +26,20 @@ test('real requests produce durable incidents and native request logs across res
   const javascriptErrors: string[] = []
   page.on('pageerror', error => javascriptErrors.push(error.message))
   await page.goto(`${gateway}/workspace/adaptive-routing/settings`)
-  await expect(page.getByTestId('adaptive-routing-save')).toBeVisible()
-  await page.getByTestId('adaptive-routing-save').click()
-  await expect(page.getByText('Routing settings saved and applied.', { exact: true })).toBeVisible()
+  const providerSelection = page.getByTestId('adaptive-routing-direction_selection_enabled')
+  const keySelection = page.getByTestId('adaptive-routing-route_selection_enabled')
+  const save = page.getByTestId('adaptive-routing-save')
+  await expect(providerSelection).toBeChecked()
+  await expect(keySelection).toBeChecked()
+  for (const enabled of [false, true]) {
+    await providerSelection.click()
+    await keySelection.click()
+    await save.click()
+    await expect(page.getByText('Routing settings saved and applied.', { exact: true })).toBeVisible()
+    await page.reload()
+    await expect(providerSelection).toBeChecked({ checked: enabled })
+    await expect(keySelection).toBeChecked({ checked: enabled })
+  }
 
   const request = (id: string, data: Record<string, unknown> = {}, pin?: string) => page.request.post(`${gateway}/v1/chat/completions`, {
     headers: { 'x-request-id': id, ...(pin ? { 'x-bf-api-key-id': pin } : {}) },
@@ -170,6 +181,30 @@ test('real requests produce durable incidents and native request logs across res
   const recovery = await request(`adaptive-after-cooldown-${Date.now()}`, {}, 'failure-key')
   expect(recovery.ok(), await recovery.text()).toBeTruthy()
   expect((await keyStatus()).samples).toBe(failedStatus.samples + 1)
+  // Only one key is configured for this model. A rate limit must reach
+  // the caller and the next request must reach the provider without waiting.
+  const path = gateway + '/api/adaptive-routing/config'
+  const defaults = await (await page.request.get(path)).json()
+  for (const enabled of [true, false]) {
+    const settings = { ...defaults, direction_selection_enabled: enabled, route_selection_enabled: enabled }
+    const saved = await page.request.put(path, { data: settings })
+    expect(saved.ok(), await saved.text()).toBeTruthy()
+    await page.request.post(fixtureURL + '/_fixture/mode', { data: { failure: 429 } })
+    const solo = { model: 'openai/unavailable-model' }
+    const id = 'adaptive-solo-' + enabled + '-' + Date.now()
+    const limited = await request(id, solo)
+    expect(limited.status(), await limited.text()).toBe(429)
+    const active = (await incidents()).incidents.find(row => row.model === 'unavailable-model' && row.key_id === 'failure-key' && !row.closed_at)
+    expect(active).toMatchObject({ status: 'needs_attention', state: 'held', failure_class: 'rate_limit' })
+    await page.request.post(fixtureURL + '/_fixture/mode', { data: { failure: 0 } })
+    const retry = await request('next-' + id, solo)
+    expect(retry.status(), await retry.text()).toBe(200)
+    expect((await getIncident(active!.id)).status).toBe('recovering')
+    await expect.poll(async () => {
+      const row = await page.request.get(gateway + '/api/logs/' + id)
+      return row.ok() ? (await row.json()).metadata : null
+    }).toMatchObject({ bifrost_alb_decision: enabled ? 'pinned' : 'disabled', bifrost_alb_key_decision: 'single', bifrost_alb_failure_class: 'rate_limit' })
+  }
   expect(javascriptErrors).toEqual([])
   await testInfo.attach('runtime-receipt', { body: JSON.stringify({ refusedId, healthyId, streamId, incident: resolved, transient: cooldown, fixture: await (await page.request.get(`${fixtureURL}/_fixture/status`)).json() }, null, 2), contentType: 'application/json' })
 })
