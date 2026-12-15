@@ -5456,6 +5456,12 @@ func normalizeResponse(data []byte, r *schemas.BifrostResponsesResponse) (*schem
 				return partial, nil
 			}
 		}
+		// A whole HTTP 200 response can be a terminal job with no output.
+		// A diagnostic ID alone (or the first SSE rejection) is not a job.
+		if r.Object == "response" && r.ID != nil && *r.ID != "" && r.Status != nil &&
+			(*r.Status == schemas.ResponsesResponseStatusFailed || *r.Status == schemas.ResponsesResponseStatusCancelled) {
+			return r, nil
+		}
 		return nil, failure
 	}
 	if r.Output == nil && r.Status == nil && !r.HasCommittedOutput() {

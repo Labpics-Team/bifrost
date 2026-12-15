@@ -427,12 +427,14 @@ def interrupted_turns(binary):
         {"id": "resp_17", "choices": [{"message": {"role": "assistant", "content": "done"}}]},
         {"id": "resp_17", "output": [], "usage": {"output_tokens": 0}},
     )
+    failed_job = {"object": "response", "id": "resp_17", "status": "failed", "output": []}
+    replies = [*itertools.product((200, 400, 401, 429, 503), outputs), (200, failed_job)]
     count = 0
     with application(binary, pool, lambda base: base) as fixture, openai.OpenAI(
         api_key="test-key", max_retries=1, http_client=httpx.Client(trust_env=False, timeout=12),
         base_url=f"http://127.0.0.1:{fixture.args.port}/v1"
     ) as client:
-        for stream, status, earlier, data in itertools.product((False, True), (200, 400, 401, 429, 503), (False, True), outputs):
+        for stream, earlier, (status, data) in itertools.product((False, True), (False, True), replies):
             count += 1
             context = stream, status, earlier, data
             fixture.requests.clear()
@@ -445,7 +447,8 @@ def interrupted_turns(binary):
                 if stream:
                     request.pop("stream")
                     with client.responses.stream(**request) as events:
-                        result = list(events)[-1].response
+                        terminal = list(events)[-1]
+                        result = terminal.response
                 else:
                     result = client.responses.create(**request)
             except openai.APIStatusError as failure:
@@ -458,6 +461,9 @@ def interrupted_turns(binary):
                     require(result.status == "failed" and result.id == "resp_17", context)
                     if data in outputs[:3]:
                         require(result.output[0].output == "receipt-17", context)
+                    elif data == failed_job:
+                        require(not result.output and result.error and result.error.code == "server_error", context)
+                        require(not stream or terminal.type == "response.failed", context)
                     else:
                         require(data == outputs[3] and result.background, context)
             require(len(fixture.requests) == 1 + earlier + (data == outputs[-1]), (context, len(fixture.requests)))
