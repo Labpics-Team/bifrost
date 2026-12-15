@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "Indica se il provider termina gli stream su finish_reason senza inviare un marker [DONE]",
 		"editConfigAria": "Modifica configurazione provider",
 		"viewConfigAria": "Visualizza configurazione provider",
+		"sessionAccess": "Il provider può conservare parte della cronologia. Prima di eliminare l’accesso, salva il contesto delle sessioni o verifica che il sostituto possa leggere la stessa cronologia.",
 		"deleteTitle": "Elimina Provider",
 		"deleteDescription": "Sei sicuro di voler eliminare questo provider? Questa azione non può essere annullata.",
 		"deleting": "Eliminazione...",

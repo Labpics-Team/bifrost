@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "Se o fornecedor termina streams em finish_reason sem enviar um marcador [DONE]",
 		"editConfigAria": "Editar configuração do fornecedor",
 		"viewConfigAria": "Ver configuração do fornecedor",
+		"sessionAccess": "O provedor pode armazenar parte do histórico. Antes de remover o acesso, salve o contexto das sessões ou verifique se o substituto pode ler o mesmo histórico.",
 		"deleteTitle": "Eliminar fornecedor",
 		"deleteDescription": "Tem a certeza de que pretende eliminar este fornecedor? Esta ação não pode ser anulada.",
 		"deleting": "A eliminar...",

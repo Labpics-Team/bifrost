@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "Ya sea que el proveedor termine las secuencias en el end_reason sin enviar un marcador [DONE]",
 		"editConfigAria": "Editar configuración del proveedor",
 		"viewConfigAria": "Configuración del proveedor",
+		"sessionAccess": "El proveedor puede guardar parte del historial. Antes de eliminar el acceso, guarda el contexto de las sesiones o comprueba que el reemplazo pueda leer el mismo historial.",
 		"deleteTitle": "Suprimir Proveedor",
 		"deleteDescription": "¿Está seguro de que quiere borrar este proveedor? Esta acción no puede ser deshecha.",
 		"deleting": "Eliminar...",

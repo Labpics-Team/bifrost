@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "プロバイダーが完了理由（finish_reason）でストリームを終了するかどうか、[DONE] マーカーを送信せずに",
 		"editConfigAria": "プロバイダー設定を編集",
 		"viewConfigAria": "プロバイダー設定を表示",
+		"sessionAccess": "履歴の一部はプロバイダーに保存される場合があります。削除する前に、セッションの内容を保存するか、切り替え先から同じ履歴を読み取れることを確認してください。",
 		"deleteTitle": "プロバイダーを削除",
 		"deleteDescription": "このプロバイダーを削除してもよろしいですか？この操作は元に戻せません。",
 		"deleting": "削除中…",

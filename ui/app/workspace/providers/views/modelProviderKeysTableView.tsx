@@ -1,6 +1,5 @@
 import {
 	AlertDialog,
-	AlertDialogAction,
 	AlertDialogCancel,
 	AlertDialogContent,
 	AlertDialogDescription,
@@ -33,6 +32,7 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { AlertCircle, CheckCircle2, EllipsisIcon, PencilIcon, PlusIcon, RefreshCwIcon, TrashIcon, UploadIcon, XIcon } from "lucide-react";
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { RemovalImpact } from "../dialogs/confirmDeleteProviderDialog";
 import { BulkProviderKeySheet } from "../dialogs/bulkProviderKeySheet";
 import AddNewKeySheet from "../dialogs/addNewKeySheet";
 import { useTranslation } from "react-i18next";
@@ -121,12 +121,12 @@ export default function ModelProviderKeysTableView({ provider, className, header
 	const [deleteProviderKey, { isLoading: isDeletingProviderKey }] = useDeleteProviderKeyMutation();
 	const [refreshProviderModels, { isLoading: isRefreshingProvider }] = useRefreshProviderModelsMutation();
 	const [refreshProviderKeyModels] = useRefreshProviderKeyModelsMutation();
-	const { data: keys = [] } = useGetProviderKeysQuery(provider.name);
+	const { currentData: keys = [] } = useGetProviderKeysQuery(provider.name);
 	const isMutatingProviderKey = isUpdatingProviderKey || isDeletingProviderKey;
 	const [togglingKeyIds, setTogglingKeyIds] = useState<Set<string>>(new Set());
 	const [refreshingKeyIds, setRefreshingKeyIds] = useState<Set<string>>(new Set());
 	const [showAddNewKeyDialog, setShowAddNewKeyDialog] = useState<{ show: boolean; keyId: string | null } | undefined>(undefined);
-	const [showDeleteKeyDialog, setShowDeleteKeyDialog] = useState<{ show: boolean; keyId: string } | undefined>(undefined);
+	const [deleteKey, setDeleteKey] = useState<ModelProviderKey>();
 
 	const [batchProviderKeys, { isLoading: isBatchPending }] = useBatchProviderKeysMutation();
 	const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -134,9 +134,9 @@ export default function ModelProviderKeysTableView({ provider, className, header
 	const [availability, setAvailability] = useState<KeyAvailability>("all");
 	const [discovery, setDiscovery] = useState<KeyDiscovery>("all");
 	const [batchSheet, setBatchSheet] = useState<{ mode: "import" } | { mode: "edit"; keys: ModelProviderKey[] } | null>(null);
-	const [deleteSelection, setDeleteSelection] = useState<string[] | null>(null);
+	const [deleteSelection, setDeleteSelection] = useState<ModelProviderKey[] | null>(null);
 	const batchInFlight = useRef(false);
-	const drag = useRef<{ order: string[]; last: string; checked: boolean } | null>(null);
+	const drag = useRef<{ order: string[]; last: number; checked: boolean; y: number; pointerId: number } | null>(null);
 	const anchor = useRef<string | null>(null);
 	const visible = keys.filter((key) => matchesProviderKey(key, search, availability, discovery));
 	const filtersActive = Boolean(search.trim() || availability !== "all" || discovery !== "all");
@@ -257,6 +257,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 					<AlertDialogHeader>
 						<AlertDialogTitle>{t("providers.bulk.deleteTitle", { count: deleteSelection?.length ?? 0 })}</AlertDialogTitle>
 						<AlertDialogDescription>{t("providers.bulk.deleteDescription")}</AlertDialogDescription>
+						{deleteSelection && <RemovalImpact provider={provider.name} keys={deleteSelection} />}
 					</AlertDialogHeader>
 					<AlertDialogFooter>
 						<AlertDialogCancel data-testid="cancel-provider-key-delete" disabled={isBatchPending}>
@@ -269,7 +270,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 							aria-label={tc("delete")}
 							disabled={isBatchPending || !hasDeleteProviderAccess}
 							onClick={async () => {
-								if (deleteSelection && (await runBatch({ action: "delete", ids: deleteSelection }))) {
+								if (deleteSelection && (await runBatch({ action: "delete", ids: deleteSelection.map((key) => key.id) }))) {
 									setDeleteSelection(null);
 									clearSelection();
 								}
@@ -281,28 +282,33 @@ export default function ModelProviderKeysTableView({ provider, className, header
 				</AlertDialogContent>
 			</AlertDialog>
 
-			{showDeleteKeyDialog && (
-				<AlertDialog open={showDeleteKeyDialog.show}>
+			{deleteKey && (
+				<AlertDialog
+					open
+					onOpenChange={(open) => {
+						if (!open && !isMutatingProviderKey) setDeleteKey(undefined);
+					}}
+				>
 					<AlertDialogContent onClick={(e) => e.stopPropagation()}>
 						<AlertDialogHeader>
 							<AlertDialogTitle>{t("providers.deleteEntityTitle", { entity: EntityLabel })}</AlertDialogTitle>
 							<AlertDialogDescription>{t("providers.deleteEntityDesc", { entity: entityLabel })}</AlertDialogDescription>
+							<RemovalImpact provider={provider.name} keys={[deleteKey]} />
 						</AlertDialogHeader>
 						<AlertDialogFooter className="pt-4">
-							<AlertDialogCancel onClick={() => setShowDeleteKeyDialog(undefined)} disabled={isMutatingProviderKey}>
-								{tc("cancel")}
-							</AlertDialogCancel>
-							<AlertDialogAction
+							<AlertDialogCancel disabled={isMutatingProviderKey}>{tc("cancel")}</AlertDialogCancel>
+							<Button
+								variant="destructive"
 								disabled={isMutatingProviderKey || !hasDeleteProviderAccess}
 								onClick={() => {
 									deleteProviderKey({
 										provider: provider.name,
-										keyId: showDeleteKeyDialog.keyId,
+										keyId: deleteKey.id,
 									})
 										.unwrap()
 										.then(() => {
 											toast.success(t("providers.entityDeleted", { entity: EntityLabel }));
-											setShowDeleteKeyDialog(undefined);
+											setDeleteKey(undefined);
 										})
 										.catch((err) => {
 											toast.error(t("providers.failedDeleteEntity", { entity: entityLabel }), {
@@ -312,7 +318,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 								}}
 							>
 								{tc("delete")}
-							</AlertDialogAction>
+							</Button>
 						</AlertDialogFooter>
 					</AlertDialogContent>
 				</AlertDialog>
@@ -454,92 +460,6 @@ export default function ModelProviderKeysTableView({ provider, className, header
 							</Button>
 						)}
 					</div>
-					{ids.length > 0 && (
-						<div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-							<div className="flex items-center gap-2 text-sm">
-								<span className="font-medium">{t("providers.bulk.selected", { count: ids.length })}</span>
-								<Button
-									variant="ghost"
-									data-testid="clear-provider-key-selection"
-									size="icon"
-									className="size-7"
-									aria-label={t("providers.bulk.clear")}
-									onClick={clearSelection}
-									disabled={busy}
-								>
-									<XIcon className="size-4" />
-								</Button>
-								{selectionOverLimit && (
-									<span role="status" className="text-muted-foreground">
-										{t("providers.bulk.selectionLimit", { limit: MAX_PROVIDER_KEY_BATCH_SIZE })}
-									</span>
-								)}
-							</div>
-							<div className="flex flex-wrap items-center gap-1">
-								{hasUpdateProviderAccess && (
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={batchActionsDisabled}
-										onClick={() => setBatchSheet({ mode: "edit", keys: selectedKeys })}
-										data-testid="edit-provider-keys"
-									>
-										<PencilIcon className="size-4" />
-										{tc("edit")}
-									</Button>
-								)}
-								{(hasCreateProviderAccess || hasUpdateProviderAccess) && (
-									<DropdownMenu>
-										<DropdownMenuTrigger asChild>
-											<Button variant="outline" size="sm" disabled={batchActionsDisabled} data-testid="provider-key-batch-actions">
-												{t("providers.bulk.actions")}
-											</Button>
-										</DropdownMenuTrigger>
-										<DropdownMenuContent align="end">
-											{hasUpdateProviderAccess && (
-												<>
-													<DropdownMenuItem
-														data-testid="enable-provider-key-selection"
-														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: true } })}
-													>
-														{t("providers.bulk.enable")}
-													</DropdownMenuItem>
-													<DropdownMenuItem
-														data-testid="disable-provider-key-selection"
-														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: false } })}
-													>
-														{t("providers.bulk.disable")}
-													</DropdownMenuItem>
-												</>
-											)}
-											{hasCreateProviderAccess && (
-												<DropdownMenuItem
-													data-testid="refresh-provider-key-selection"
-													disabled={!selectedKeys.some((key) => key.enabled !== false)}
-													onSelect={() => void runBatch({ action: "refresh", ids })}
-												>
-													{t("providers.refreshModelList")}
-												</DropdownMenuItem>
-											)}
-										</DropdownMenuContent>
-									</DropdownMenu>
-								)}
-								{hasDeleteProviderAccess && (
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={batchActionsDisabled}
-										onClick={() => setDeleteSelection(ids)}
-										data-testid="delete-provider-keys"
-									>
-										<TrashIcon className="size-4" />
-										{tc("delete")}
-									</Button>
-								)}
-							</div>
-						</div>
-					)}
-
 					<Table className="w-full min-w-[560px] table-fixed" data-testid="keys-table">
 						<colgroup>
 							{canSelect && <col className="w-12" />}
@@ -600,17 +520,20 @@ export default function ModelProviderKeysTableView({ provider, className, header
 													const start = event.shiftKey && previous >= 0 ? previous : index;
 													applyRange(start, index, checked);
 													anchor.current = key.id;
-													drag.current = { order: visibleIds, last: key.id, checked };
+													drag.current = { order: visibleIds, last: index, checked, y: event.clientY, pointerId: event.pointerId };
 												}}
-												onPointerEnter={(event) => {
+												onPointerMove={(event) => {
 													if (!drag.current || event.buttons !== 1 || busy) return;
 													const gesture = drag.current;
+													// Layout changes can move a row under a stationary pointer.
+													if (gesture.pointerId !== event.pointerId || gesture.last === index || gesture.y === event.clientY) return;
 													if (gesture.order.length !== visibleIds.length || gesture.order.some((id, i) => id !== visibleIds[i])) {
 														drag.current = null;
 														return;
 													}
-													applyRange(visibleIds.indexOf(gesture.last), index, gesture.checked);
-													gesture.last = key.id;
+													applyRange(gesture.last, index, gesture.checked);
+													gesture.last = index;
+													gesture.y = event.clientY;
 												}}
 												onClickCapture={(event) => {
 													if (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse") {
@@ -781,7 +704,7 @@ export default function ModelProviderKeysTableView({ provider, className, header
 														hasUpdateAccess={hasUpdateProviderAccess}
 														hasDeleteAccess={hasDeleteProviderAccess}
 														onEdit={(keyId) => setShowAddNewKeyDialog({ show: true, keyId })}
-														onDelete={(keyId) => setShowDeleteKeyDialog({ show: true, keyId })}
+														onDelete={() => setDeleteKey(key)}
 													/>
 												) : null}
 											</div>
@@ -791,6 +714,93 @@ export default function ModelProviderKeysTableView({ provider, className, header
 							})}
 						</TableBody>
 					</Table>
+					{ids.length > 0 && (
+						<div className="bg-card sticky bottom-0 z-10 flex min-h-11 flex-wrap items-center justify-between gap-2 border-t px-3 py-2">
+							<div className="flex items-center gap-2 text-sm">
+								<span role="status" className="font-medium">
+									{t("providers.bulk.selected", { count: ids.length })}
+								</span>
+								<Button
+									variant="ghost"
+									data-testid="clear-provider-key-selection"
+									size="icon"
+									className="size-7"
+									aria-label={t("providers.bulk.clear")}
+									onClick={clearSelection}
+									disabled={busy}
+								>
+									<XIcon className="size-4" />
+								</Button>
+								{selectionOverLimit && (
+									<span role="status" className="text-muted-foreground">
+										{t("providers.bulk.selectionLimit", { limit: MAX_PROVIDER_KEY_BATCH_SIZE })}
+									</span>
+								)}
+							</div>
+							<div className="flex flex-wrap items-center gap-1">
+								{hasUpdateProviderAccess && (
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={batchActionsDisabled}
+										onClick={() => setBatchSheet({ mode: "edit", keys: selectedKeys })}
+										data-testid="edit-provider-keys"
+									>
+										<PencilIcon className="size-4" />
+										{tc("edit")}
+									</Button>
+								)}
+								{(hasCreateProviderAccess || hasUpdateProviderAccess) && (
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<Button variant="outline" size="sm" disabled={batchActionsDisabled} data-testid="provider-key-batch-actions">
+												{t("providers.bulk.actions")}
+											</Button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent align="end">
+											{hasUpdateProviderAccess && (
+												<>
+													<DropdownMenuItem
+														data-testid="enable-provider-key-selection"
+														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: true } })}
+													>
+														{t("providers.bulk.enable")}
+													</DropdownMenuItem>
+													<DropdownMenuItem
+														data-testid="disable-provider-key-selection"
+														onSelect={() => void runBatch({ action: "update", ids, patch: { enabled: false } })}
+													>
+														{t("providers.bulk.disable")}
+													</DropdownMenuItem>
+												</>
+											)}
+											{hasCreateProviderAccess && (
+												<DropdownMenuItem
+													data-testid="refresh-provider-key-selection"
+													disabled={!selectedKeys.some((key) => key.enabled !== false)}
+													onSelect={() => void runBatch({ action: "refresh", ids })}
+												>
+													{t("providers.refreshModelList")}
+												</DropdownMenuItem>
+											)}
+										</DropdownMenuContent>
+									</DropdownMenu>
+								)}
+								{hasDeleteProviderAccess && (
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={batchActionsDisabled}
+										onClick={() => setDeleteSelection(selectedKeys)}
+										data-testid="delete-provider-keys"
+									>
+										<TrashIcon className="size-4" />
+										{tc("delete")}
+									</Button>
+								)}
+							</div>
+						</div>
+					)}
 				</div>
 			)}
 		</div>

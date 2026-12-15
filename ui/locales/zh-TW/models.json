@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "供應商是否在出現 finish_reason 時結束流式響應，而不傳送 [DONE] 標記",
 		"editConfigAria": "編輯供應商配置",
 		"viewConfigAria": "檢視供應商配置",
+		"sessionAccess": "部分歷程記錄可能儲存在供應商端。刪除前，請儲存工作階段的內容，或確認替代方案可以存取相同的歷程記錄。",
 		"deleteTitle": "刪除供應商",
 		"deleteDescription": "確定要刪除此供應商嗎？此操作無法撤銷。",
 		"deleting": "刪除中…",

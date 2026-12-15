@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "Gibt an, ob der Anbieter Streams bei finish_reason beendet, ohne eine [DONE]-Markierung zu senden",
 		"editConfigAria": "Anbieter-Konfiguration bearbeiten",
 		"viewConfigAria": "Anbieter-Konfiguration ansehen",
+		"sessionAccess": "Ein Teil des Verlaufs kann beim Anbieter liegen. Sichern Sie vor dem Löschen den Sitzungskontext oder prüfen Sie, ob der Ersatz auf denselben Verlauf zugreifen kann.",
 		"deleteTitle": "Anbieter löschen",
 		"deleteDescription": "Bist du sicher, dass du diesen Anbieter löschen möchtest? Diese Aktion kann nicht rückgängig gemacht werden.",
 		"deleting": "Wird gelöscht...",

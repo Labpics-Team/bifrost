@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "Indique si le fournisseur termine les flux sur finish_reason sans envoyer de marqueur [DONE]",
 		"editConfigAria": "Modifier la configuration du fournisseur",
 		"viewConfigAria": "Afficher la configuration du fournisseur",
+		"sessionAccess": "Le fournisseur peut conserver une partie de l’historique. Avant la suppression, enregistrez le contexte des sessions ou vérifiez que le nouvel accès permet de lire ce même historique.",
 		"deleteTitle": "Supprimer le fournisseur",
 		"deleteDescription": "Êtes-vous sûr de vouloir supprimer ce fournisseur ? Cette action est irréversible.",
 		"deleting": "Suppression…",
