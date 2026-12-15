@@ -16,6 +16,37 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+func TestGenAIStreamDistinguishesFailedGenerationFromBlockedPrompt(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer releaseGenAIStreamState(ctx)
+	for _, event := range []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeFailed, Response: &schemas.BifrostResponsesResponse{
+			Error: &schemas.ResponsesResponseError{Code: "server_error", Message: "interrupted"},
+		}},
+		{Type: schemas.ResponsesStreamResponseTypeError, Message: schemas.Ptr("interrupted")},
+	} {
+		name, frame, err := genAIResponsesStreamConverter(ctx, event)
+		require.NoError(t, err)
+		require.Empty(t, name)
+		require.IsType(t, &gemini.GeminiGenerationError{}, frame)
+		failure := frame.(*gemini.GeminiGenerationError).Error
+		require.GreaterOrEqual(t, failure.Code, 500)
+		require.Equal(t, "interrupted", failure.Message)
+	}
+
+	blocked := &gemini.GenerateContentResponse{PromptFeedback: &gemini.GenerateContentResponsePromptFeedback{
+		BlockReason: "SAFETY", BlockReasonMessage: "blocked",
+	}}
+	reply := blocked.ToResponsesBifrostResponsesResponse()
+	require.Equal(t, blocked.PromptFeedback, gemini.ToGeminiResponsesResponse(reply).PromptFeedback)
+	require.Empty(t, gemini.ToGeminiResponsesResponse(reply).Candidates)
+	_, frame, err := genAIResponsesStreamConverter(ctx, &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply,
+	})
+	require.NoError(t, err)
+	require.Equal(t, blocked, frame)
+}
+
 // TestRewriteGenAIRawRequestBodyRedactsOnlyContentFields verifies Gemini redaction covers native text, function-call argument values, and function-result values without touching metadata.
 func TestRewriteGenAIRawRequestBodyRedactsOnlyContentFields(t *testing.T) {
 	rawBody := []byte(`{

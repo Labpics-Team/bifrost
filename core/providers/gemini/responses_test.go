@@ -585,6 +585,10 @@ func TestGeminiResponsesStreamPromptBlockedReportsFailed(t *testing.T) {
 	if terminal.Response.StopReason == nil || *terminal.Response.StopReason != "content_filter" {
 		t.Fatalf("terminal stop_reason = %s, want content_filter", derefStatus(terminal.Response.StopReason))
 	}
+	rendered := ToGeminiResponsesStreamResponse(terminal, nil)
+	if rendered == nil || len(rendered.Candidates) != 0 || !reflect.DeepEqual(rendered.PromptFeedback, chunk.PromptFeedback) {
+		t.Fatalf("native block feedback lost: %+v", rendered)
+	}
 	if extra := FinalizeGeminiResponsesStream(state, chunk.UsageMetadata, len(events)); len(extra) != 0 {
 		t.Fatalf("finalize emitted %d events after the terminal, want none", len(extra))
 	}

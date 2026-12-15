@@ -38,7 +38,7 @@ type Session struct {
 	providerSessionID string
 
 	responsesRoute   schemas.Route
-	responsesRefused *string
+	responsesRefused *schemas.WebSocketKeyPreference
 	localResponseID  string // last response without a shared placement on this connection
 	localResponse    schemas.WebSocketKeyPreference
 	localStored      bool // the provider confirmed storage, but there is no shared session
@@ -300,9 +300,13 @@ func (s *Session) SetResponsesTurn(route schemas.Route, localID *string, request
 func (s *Session) RefuseResponsesTurn(route schemas.Route, reference string, previous *string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.responsesRoute, s.responsesRefused = route, &reference
-	if s.localStored && previous != nil && *previous != "" && *previous == s.localResponseID {
-		s.localResponse.KeyID, s.localResponse.SocketOnly, s.localResponse.RefusedOn = route.KeyID, &route, &reference
+	// A refusal changes the next attempt, not the owner of the saved reply.
+	s.responsesRoute = route
+	s.responsesRefused = &schemas.WebSocketKeyPreference{KeyID: route.KeyID, RefusedOn: &reference}
+	if s.localStored && previous != nil && *previous != "" && *previous == s.localResponseID &&
+		s.localResponse.SocketOnly.Provider == route.Provider {
+		s.responsesRefused.SocketOnly = &route
+		s.responsesRefused.RequestedModel = s.localResponse.RequestedModel
 	}
 }
 
@@ -314,6 +318,9 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 	// the only connection that can continue it. Admission still wins.
 	if previous != nil && *previous != "" && *previous == s.localResponseID &&
 		(s.localStored || s.upstream != nil && !s.upstream.IsClosed()) && (provider == "" || s.localResponse.SocketOnly.Provider == provider) {
+		if s.responsesRefused != nil && s.responsesRefused.SocketOnly != nil {
+			return *s.responsesRefused
+		}
 		return s.localResponse
 	}
 	r := s.responsesRoute
@@ -321,7 +328,7 @@ func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model stri
 		return schemas.WebSocketKeyPreference{}
 	}
 	if s.responsesRefused != nil {
-		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: s.responsesRefused}
+		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: s.responsesRefused.RefusedOn}
 	}
 	return schemas.WebSocketKeyPreference{KeyID: r.KeyID, OtherModel: r.Model != "" && r.Model != model}
 }

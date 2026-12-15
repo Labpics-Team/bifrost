@@ -331,6 +331,7 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 		bifrostResp.StopReason = new(ConvertGeminiFinishReasonToBifrost(FinishReasonSafety))
 		bifrostResp.Status = new(schemas.ResponsesResponseStatusFailed)
 		bifrostResp.Error = blockErr
+		bifrostResp.ProviderExtraFields = map[string]any{"promptFeedback": response.PromptFeedback}
 		return bifrostResp
 	}
 
@@ -484,6 +485,8 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 	if bifrostResp.CreatedAt > 0 {
 		geminiResp.CreateTime = time.Unix(int64(bifrostResp.CreatedAt), 0)
 	}
+
+	geminiResp.PromptFeedback = geminiPromptFeedback(bifrostResp)
 
 	// Server-side tool parts (toolCall/toolResponse) preserved verbatim at parse time.
 	// They are replayed ahead of the generated content, reproducing Gemini's own ordering,
@@ -795,7 +798,7 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 		}
 
 		geminiResp.Candidates = candidates
-	} else {
+	} else if geminiResp.PromptFeedback == nil {
 		// No output items at all: a thinking model can spend its whole budget before
 		// emitting a visible token. That is a successful 200 with an empty answer, and
 		// it still needs a candidate to carry the finish reason.
@@ -943,6 +946,25 @@ func buildGeminiTerminalCandidate(
 	}
 
 	return candidate
+}
+
+// Only an actual prompt block carries feedback. A generation failure can
+// follow useful output and is a separate API error, not a content verdict.
+func geminiPromptFeedback(resp *schemas.BifrostResponsesResponse) *GenerateContentResponsePromptFeedback {
+	if resp == nil || resp.Error == nil || resp.Error.Code != "invalid_prompt" || len(resp.Output) != 0 {
+		return nil
+	}
+	value := resp.ProviderExtraFields["promptFeedback"]
+	if feedback, ok := value.(*GenerateContentResponsePromptFeedback); ok {
+		return feedback
+	}
+	if value != nil {
+		var feedback GenerateContentResponsePromptFeedback
+		if b, err := providerUtils.MarshalSorted(value); err == nil && sonic.Unmarshal(b, &feedback) == nil && feedback.BlockReason != "" {
+			return &feedback
+		}
+	}
+	return nil
 }
 
 // extractGeminiURLContextMetadata recovers *URLContextMetadata from
@@ -1178,7 +1200,8 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	// A part of another item waits while a call is on the wire, so the call's parts stay together
 	// as Vertex sends them; it goes out after the call's end part, or when the stream ends.
 	terminal := bifrostResp.Type == schemas.ResponsesStreamResponseTypeCompleted ||
-		bifrostResp.Type == schemas.ResponsesStreamResponseTypeIncomplete || bifrostResp.Type == schemas.ResponsesStreamResponseTypeFailed
+		bifrostResp.Type == schemas.ResponsesStreamResponseTypeIncomplete || bifrostResp.Type == schemas.ResponsesStreamResponseTypeFailed ||
+		bifrostResp.Type == schemas.ResponsesStreamResponseTypeError
 	hold := len(state.streamedCalls) > 0 && !terminal && state.streamedCallAt(bifrostResp.OutputIndex) == nil
 
 	switch bifrostResp.Type {
@@ -1428,15 +1451,11 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			}
 		}
 
-	// Response failed
-	case schemas.ResponsesStreamResponseTypeFailed:
-		candidate.FinishReason = FinishReasonOther
-		if bifrostResp.Response != nil && bifrostResp.Response.Error != nil {
-			streamResp.PromptFeedback = &GenerateContentResponsePromptFeedback{
-				BlockReason:        "ERROR",
-				BlockReasonMessage: bifrostResp.Response.Error.Message,
-			}
+	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if feedback := geminiPromptFeedback(bifrostResp.Response); feedback != nil {
+			return &GenerateContentResponse{PromptFeedback: feedback}
 		}
+		// Flush any held parts before the transport emits the error frame.
 
 	// Refusal
 	case schemas.ResponsesStreamResponseTypeRefusalDelta:
@@ -1526,6 +1545,7 @@ type GeminiResponsesStreamState struct {
 	PendingFinishReason  FinishReason
 	PendingFinishMessage string
 	PromptBlockError     *schemas.ResponsesResponseError // set when Gemini refused the prompt; terminal reports failed
+	PromptFeedback       *GenerateContentResponsePromptFeedback
 
 	// Content tracking
 	HasStartedText     bool            // Whether we've started text content
@@ -1647,6 +1667,7 @@ func (state *GeminiResponsesStreamState) flush() {
 	state.PendingFinishReason = ""
 	state.PendingFinishMessage = ""
 	state.PromptBlockError = nil
+	state.PromptFeedback = nil
 	state.CreatedAt = int(time.Now().Unix())
 	state.HasEmittedCreated = false
 	state.HasEmittedCompleted = false
@@ -1826,6 +1847,7 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 	// A blocked prompt arrives as one candidate-less chunk; close the stream on it.
 	if blockErr := response.promptBlockError(); blockErr != nil {
 		state.PromptBlockError = blockErr
+		state.PromptFeedback = response.PromptFeedback
 		return append(responses, closeGeminiOpenItems(state, nil, response.UsageMetadata, sequenceNumber+len(responses), "", "")...), nil
 	}
 
@@ -3036,6 +3058,9 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 	// OpenAI-shaped Responses schema. Preserve them here so ToGeminiResponsesStreamResponse
 	// can restore them on the GenAI streamGenerateContent egress path.
 	extraFields := map[string]interface{}{}
+	if state.PromptFeedback != nil {
+		extraFields["promptFeedback"] = state.PromptFeedback
+	}
 	if state.ResponseID != nil && *state.ResponseID != "" {
 		extraFields["responseId"] = *state.ResponseID
 	}

@@ -17,6 +17,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/grant"
@@ -308,15 +309,9 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			// stream with UnknownApiResponseError. The delimited block from PR 6252 only
 			// satisfied the JavaScript SDK. Disconnect detection here is therefore reactive
 			// only, the same trade-off the Bedrock route makes.
-			HeartbeatFraming: lib.SSEHeartbeatNone,
-			ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
-				geminiResponse := gemini.ToGeminiResponsesStreamResponse(resp, genAIStreamState(ctx))
-				if geminiResponse == nil {
-					return "", nil, nil
-				}
-				return "", geminiResponse, nil
-			},
-			Cleanup: releaseGenAIStreamState,
+			HeartbeatFraming:                 lib.SSEHeartbeatNone,
+			ResponsesStreamResponseConverter: genAIResponsesStreamConverter,
+			Cleanup:                          releaseGenAIStreamState,
 			SpeechStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostSpeechStreamResponse) (string, interface{}, error) {
 				return "", gemini.ToGeminiSpeechStreamResponse(resp), nil
 			},
@@ -1014,6 +1009,31 @@ func extractGeminiBatchIDFromPath(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.
 	}
 
 	return nil
+}
+
+func genAIResponsesStreamConverter(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
+	chunk := gemini.ToGeminiResponsesStreamResponse(resp, genAIStreamState(ctx))
+	if resp != nil && (resp.Type == schemas.ResponsesStreamResponseTypeFailed || resp.Type == schemas.ResponsesStreamResponseTypeError) &&
+		(chunk == nil || chunk.PromptFeedback == nil) {
+		failure := gemini.ToGeminiError(openai.ResponsesStreamFailure(resp))
+		if chunk == nil {
+			return "", failure, nil
+		}
+		// The SDK throws on a top-level error. Let it see pending parts first.
+		data, err := sonic.MarshalString(chunk)
+		if err != nil {
+			return "", failure, nil
+		}
+		last, err := sonic.MarshalString(failure)
+		if err != nil {
+			return "", failure, nil
+		}
+		return "", "data: " + data + "\n\ndata: " + last + "\n\n", nil
+	}
+	if chunk == nil {
+		return "", nil, nil
+	}
+	return "", chunk, nil
 }
 
 // extractGeminiFileListQueryParams extracts query parameters for Gemini file list requests

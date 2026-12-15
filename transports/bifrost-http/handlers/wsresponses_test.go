@@ -1111,6 +1111,7 @@ func TestResponsesWSUnboundContinuation(t *testing.T) {
 				fake := &fakeOpenAIResponses{replies: []string{
 					`{"type":"response.completed","response":{"id":"resp_first","store":` + storage + `}}`,
 					`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`,
+					`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Rejected"}}`,
 					`{"type":"response.completed","response":{"id":"resp_next"}}`,
 				}}
 				h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
@@ -1123,20 +1124,33 @@ func TestResponsesWSUnboundContinuation(t *testing.T) {
 					headers.headers = map[string][]string{"x-bf-session-id": {"example"}, "x-bf-session-affinity": {affinity}}
 				}
 				const next = `{"type":"response.create","model":"openai/shared","previous_response_id":"resp_first","input":"more"}`
-				for i, frame := range []string{`{"type":"response.create","model":"openai/shared","input":"start"}`, next, next} {
+				for i, frame := range []string{`{"type":"response.create","model":"openai/shared","input":"start"}`, next, next, next} {
 					h.handleResponseCreate(session, headers, []byte(frame))
-					require.Contains(t, awaitTerminalWSMessage(t, relayed), []string{"response.completed", "rate_limit_exceeded", "response.completed"}[i])
+					require.Contains(t, awaitTerminalWSMessage(t, relayed), []string{"response.completed", "rate_limit_exceeded", "Rejected", "response.completed"}[i])
 				}
-				last := "Bearer sk-a"
+				afterRefusal := "Bearer sk-a"
 				if storage == "true" {
-					last = "Bearer sk-b"
+					afterRefusal = "Bearer sk-b"
 				}
 				fake.mu.Lock()
 				defer fake.mu.Unlock()
-				require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", last}, fake.wsAuth)
+				require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", afterRefusal, "Bearer sk-a"}, fake.wsAuth)
 				require.Empty(t, fake.httpBodies)
 			})
 		}
+	}
+}
+
+func TestResponsesWSStoredReplyKeepsItsProvider(t *testing.T) {
+	session := bfws.NewSession(nil)
+	id := "resp_shared"
+	owner := schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "original"}
+	session.SetResponsesTurn(owner, &id, "alias", true)
+	session.RefuseResponsesTurn(schemas.Route{Provider: "another", Model: "shared", KeyID: "other"}, "", &id)
+	for _, provider := range []schemas.ModelProvider{"", owner.Provider} {
+		pref := session.ResponsesPreference(provider, "alias", &id)
+		require.Equal(t, &owner, pref.SocketOnly)
+		require.Nil(t, pref.RefusedOn)
 	}
 }
 

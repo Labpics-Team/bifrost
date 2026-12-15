@@ -1350,9 +1350,6 @@ func HandleAnthropicChatCompletionStreaming(
 					recordAnthropicContainerSession(&result.Usage.ToolUsage, jsonBody, msg.Container)
 				}
 				for i := range result.Choices {
-					if ctx.Value(providerUtils.PartialGenerationError) != nil {
-						result.Choices[i].FinishReason = schemas.Ptr("error")
-					}
 					if !providerUtils.ChatChoiceToDelta(&result.Choices[i]) {
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.UnreadableGenerationResult(msg.ID), responseChan, logger, postHookSpanFinalizer)
@@ -1368,6 +1365,14 @@ func HandleAnthropicChatCompletionStreaming(
 				result.ExtraFields.Latency = time.Since(startTime).Milliseconds()
 				if sendBackRawRequest {
 					providerUtils.ParseAndSetRawRequest(&result.ExtraFields, jsonBody)
+				}
+				if interrupted, _ := ctx.Value(providerUtils.PartialGenerationError).(*schemas.BifrostError); interrupted != nil {
+					if !providerUtils.SendInterruptedResult(ctx, postHookRunner, responseChan, postHookSpanFinalizer, result, nil) {
+						interrupted = providerUtils.UnreadableGenerationResult(msg.ID)
+					}
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, interrupted, responseChan, logger, postHookSpanFinalizer)
+					return
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, result, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
