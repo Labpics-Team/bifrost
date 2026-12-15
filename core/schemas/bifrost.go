@@ -787,10 +787,11 @@ const LoadBalancerMetadataPrefix = "bifrost_alb_"
 // WebSocketKeyPreference describes the last turn of one connection.
 // Caller pins and the current eligible pool always take precedence.
 type WebSocketKeyPreference struct {
-	KeyID      string
-	RefusedOn  *string // session reference of the refused turn, empty for an unplaced turn
-	OtherModel bool
-	SocketOnly bool // previous_response_id refers to this live connection
+	KeyID          string
+	RefusedOn      *string // session reference of the refused turn, empty for an unplaced turn
+	OtherModel     bool
+	SocketOnly     *Route // previous_response_id refers to this live connection
+	RequestedModel string // before resolving a socket-only response's alias
 }
 
 // KeyAttemptRecord captures the outcome of a single request attempt within executeRequestWithRetries.

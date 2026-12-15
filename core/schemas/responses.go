@@ -391,8 +391,8 @@ func (r *BifrostResponsesResponse) UnmarshalJSON(data []byte) error {
 		}
 		// encoding/json keeps the other counters on a type mismatch.
 		// An unrelated malformed count cannot erase evidence of work.
-		if json.Unmarshal(partial.Usage, &clean.Usage) != nil && !(&BifrostResponsesResponse{Usage: clean.Usage}).HasCommittedOutput() {
-			clean.Usage = nil
+		if gjson.ParseBytes(partial.Usage).IsObject() {
+			_ = json.Unmarshal(partial.Usage, &clean.Usage)
 		}
 		if !clean.HasCommittedOutput() {
 			return err

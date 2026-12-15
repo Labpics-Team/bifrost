@@ -83,7 +83,7 @@ func NewSessionAffinity(kv schemas.KVStore, logger schemas.Logger) schemas.Sessi
 // moves to the front of the chain when the chain offers it. A request that named its provider
 // is left as it is.
 func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) []schemas.Route {
-	if a == nil || a.kv == nil || ctx == nil {
+	if a == nil || ctx == nil {
 		return chain
 	}
 	if len(chain) == 0 {
@@ -95,9 +95,14 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	if requested.Provider != "" {
 		return chain
 	}
-	key := SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
-	bound, version := a.binding(key)
-	if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.reference.Provider != "" {
+	var key, bound string
+	var version uint64
+	if a.kv != nil && schemas.IsSessionAffinityActive(ctx) {
+		key = SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model)
+		bound, version = a.binding(key)
+	}
+	r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	if r.reference.Provider != "" {
 		bound = RouteStateValue(r.referenceTarget)
 	}
 	if bound == "" {
@@ -114,11 +119,23 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	// session's. A chain offering the provider on another model does not offer it: following the
 	// provider alone would move a session bound to vertex/opus-4-8 onto a vertex/opus-4-7
 	// fallback entry, an older model than the primary routing proposed, and keep it there.
-	at := slices.IndexFunc(chain, func(route schemas.Route) bool {
-		return route.Provider == boundRoute.Provider && route.Model == boundRoute.Model
-	})
+	// Rules may offer the same model twice with different pins. Prefer
+	// the route that can use this response's key while it is offered.
+	at := -1
+	for i, route := range chain {
+		if route.Provider != boundRoute.Provider || route.Model != boundRoute.Model {
+			continue
+		}
+		if at < 0 {
+			at = i
+		}
+		if route.KeyID == "" || r.reference.KeyID == "" || route.KeyID == r.reference.KeyID {
+			at = i
+			break
+		}
+	}
 	if at < 0 {
-		if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.scope == placedInput {
+		if r.scope == placedInput {
 			a.remember(ctx, func(r *sessionResolution) { r.unavailable = true })
 			return chain
 		}
@@ -475,6 +492,11 @@ func (bifrost *Bifrost) rememberStoredResponse(ctx *schemas.BifrostContext, mode
 }
 
 func (bifrost *Bifrost) storedResponseOwner(ctx *schemas.BifrostContext, model string, req *schemas.BifrostRequest) sessionResolution {
+	// A store:false ID is scoped to the live socket, even for a client
+	// without a session header. Never publish this placement to shared state.
+	if pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference); pref.SocketOnly != nil {
+		return sessionResolution{reference: storedPlacement{Route: *pref.SocketOnly, RequestedModel: pref.RequestedModel}}
+	}
 	if bifrost.kvStore == nil || !schemas.IsSessionAffinityActive(ctx) {
 		return sessionResolution{}
 	}
@@ -574,7 +596,8 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 }
 
 func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested schemas.Route, req *schemas.BifrostRequest) {
-	if !schemas.IsSessionAffinityActive(ctx) {
+	pref, _ := ctx.Value(schemas.BifrostContextKeyWebSocketPreference).(schemas.WebSocketKeyPreference)
+	if !schemas.IsSessionAffinityActive(ctx) && pref.SocketOnly == nil {
 		// A request that carries a session but switched affinity off is routed as if it had none.
 		// Say so: the session id is on the log record either way, so a trail that stayed silent
 		// here reads as though affinity was consulted and had nothing to add.

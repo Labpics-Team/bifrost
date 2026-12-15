@@ -40,6 +40,7 @@ type Session struct {
 	responsesRoute   schemas.Route
 	responsesRefused *string
 	localResponseID  string // store:false, valid only on the current upstream connection
+	localResponse    schemas.WebSocketKeyPreference
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
@@ -270,40 +271,47 @@ func (s *Session) MarkResponsesTurnCompleted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.responsesCompleted = true
+	// A real attempt consumes the previous refusal, even if the new
+	// request itself was invalid. A local admission error never does.
+	if s.responsesRefused != nil {
+		s.responsesRoute, s.responsesRefused = schemas.Route{}, nil
+	}
 }
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
-	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, "")
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, nil, "")
 }
 
 // SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
-func (s *Session) SetResponsesTurn(route schemas.Route, refusedOn *string, localID string) {
+func (s *Session) SetResponsesTurn(route schemas.Route, refusedOn, localID *string, requestedModel string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.responsesRoute, s.responsesRefused = route, refusedOn
-	if refusedOn == nil {
-		s.localResponseID = localID
+	if localID != nil {
+		s.localResponseID = *localID
+		if *localID != "" {
+			s.localResponse = schemas.WebSocketKeyPreference{KeyID: route.KeyID, SocketOnly: &route, RequestedModel: requestedModel}
+		}
 	}
 }
 
-// ResponsesPreference consumes a refusal on the next matching turn only.
+// ResponsesPreference keeps the last outcome until another turn reaches the provider.
 func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model string, previous *string) schemas.WebSocketKeyPreference {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	// Moving a socket-only response after a temporary refusal would close
 	// the only connection that can continue it. Admission still wins.
 	if previous != nil && *previous != "" && *previous == s.localResponseID &&
-		s.upstream != nil && !s.upstream.IsClosed() && s.upstream.Provider() == provider {
-		return schemas.WebSocketKeyPreference{KeyID: s.upstream.KeyID(), SocketOnly: true}
+		s.upstream != nil && !s.upstream.IsClosed() && (provider == "" || s.upstream.Provider() == provider) {
+		return s.localResponse
 	}
 	r := s.responsesRoute
 	if r.Provider != provider || s.responsesRefused != nil && r.Model != model {
 		return schemas.WebSocketKeyPreference{}
 	}
-	if refused := s.responsesRefused; refused != nil {
-		s.responsesRoute, s.responsesRefused = schemas.Route{}, nil
-		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: refused}
+	if s.responsesRefused != nil {
+		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: s.responsesRefused}
 	}
 	return schemas.WebSocketKeyPreference{KeyID: r.KeyID, OtherModel: r.Model != "" && r.Model != model}
 }

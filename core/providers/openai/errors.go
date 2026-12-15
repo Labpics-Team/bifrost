@@ -38,13 +38,7 @@ func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostE
 		*reply.Status != schemas.ResponsesResponseStatusFailed && *reply.Status != schemas.ResponsesResponseStatusCancelled) {
 		return nil
 	}
-	failure := responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply})
-	// Adapters can express a filtered prompt as a failed response. That
-	// says nothing about the health of the serving key.
-	if reply.StopReason != nil && *reply.StopReason == schemas.ResponsesResponseIncompleteReasonContentFilter {
-		failure.StatusCode = schemas.Ptr(fasthttp.StatusBadRequest)
-	}
-	return failure
+	return responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply})
 }
 
 // ResponsesStreamFailure reports the terminal error even when the response
@@ -175,6 +169,10 @@ func responsesStreamError(response *schemas.BifrostResponsesStreamResponse) *sch
 		}
 	}
 
+	// A filtered prompt says nothing about the health of the serving key.
+	if reply := response.Response; reply != nil && reply.StopReason != nil && *reply.StopReason == schemas.ResponsesResponseIncompleteReasonContentFilter {
+		bifrostErr.StatusCode = schemas.Ptr(fasthttp.StatusBadRequest)
+	}
 	applyStreamErrorStatus(bifrostErr)
 
 	if bifrostErr.Error.Message == "" {

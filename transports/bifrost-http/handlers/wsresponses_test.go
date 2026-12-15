@@ -502,6 +502,7 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	refuseSocket    bool
 	replies         []string // an empty reply closes the socket after accepting a turn
 	wsBodies        []string
 
@@ -514,6 +515,10 @@ const fakeEncryptedRefusal = `{"type":"error","error":{"message":"The encrypted 
 
 func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
+		if f.refuseSocket {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		up := newWSTestUpgrader()
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -624,7 +629,7 @@ func awaitTerminalWSMessage(t *testing.T, relayed <-chan string) string {
 	for {
 		select {
 		case msg := <-relayed:
-			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"response.failed"`) || strings.Contains(msg, `"type":"error"`) {
+			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"response.incomplete"`) || strings.Contains(msg, `"response.failed"`) || strings.Contains(msg, `"type":"error"`) {
 				return msg
 			}
 		case <-time.After(5 * time.Second):
@@ -687,6 +692,72 @@ func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
 	require.Equal(t, []string{"Bearer sk-b", "Bearer sk-b"}, fake.wsAuth)
 }
 
+type wsRoutingRule struct {
+	allowedKeysPlugin
+	calls int
+}
+
+func (p *wsRoutingRule) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	p.calls++
+	query, _ := ctx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string)
+	if query["target"] != "shared" {
+		return nil
+	}
+	req.SetProvider(schemas.OpenAI)
+	if p.calls == 1 {
+		req.SetModel("shared")
+		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "key-b")
+	} else {
+		if p.calls == 2 {
+			req.SetModel("shared")
+			ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "key-a")
+		} else {
+			req.SetModel("other")
+		}
+		req.SetFallbacks([]schemas.Fallback{{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-b"}})
+	}
+	return nil
+}
+
+func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
+	for _, bridge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bridge=%t", bridge), func(t *testing.T) {
+			fake := &fakeOpenAIResponses{refuseSocket: bridge}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			var setup fasthttp.RequestCtx
+			setup.Request.SetRequestURI("/v1/responses?target=shared")
+			headers := captureSessionHeaders(&setup)
+			first := `{"type":"response.create","model":"alias","store":false,"input":"hello"}`
+			turns := []string{first}
+			if !bridge {
+				// Only the continuation needs the old primary. No session header is needed.
+				turns = append(turns, `{"type":"response.create","model":"alias","store":false,"input":"continue","previous_response_id":"resp_ws_0"}`, `{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`, first)
+			}
+			for _, turn := range turns {
+				h.handleResponseCreate(session, headers, []byte(turn))
+				require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+			}
+			require.Equal(t, len(turns), rule.calls)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if bridge {
+				require.Empty(t, fake.wsBodies)
+				require.Len(t, fake.httpBodies, 1)
+				require.Contains(t, fake.httpBodies[0], `"model":"deployed-b"`)
+				return
+			}
+			require.Empty(t, fake.httpBodies)
+			require.Len(t, fake.wsBodies, 4)
+			for i, want := range []string{"deployed-b", "deployed-b", "deployed-b", "other"} {
+				require.Contains(t, fake.wsBodies[i], `"model":"`+want+`"`)
+			}
+		})
+	}
+}
+
 // A prior HTTP turn chose A. A is busy, B cannot see this history, then
 // A recovers. The next policy change limits the warm session to B.
 func TestResponsesWSFollowsCurrentPool(t *testing.T) {
@@ -699,8 +770,10 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-a"))
 
 	refusal := `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
-	missing := `{"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"Unknown response"}}`
-	fake := &fakeOpenAIResponses{replies: []string{refusal, missing}}
+	// The second key rejects the request, without reporting a key failure.
+	// This real attempt, unlike a denied admission, consumes A's refusal.
+	rejected := `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Rejected"}}`
+	fake := &fakeOpenAIResponses{replies: []string{refusal, rejected}}
 	allowed := &allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.KVStore = store
@@ -709,8 +782,13 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 			return keys[0], nil
 		}
 	})
-	for i, want := range []string{"rate_limit_exceeded", "previous_response_not_found", "response.completed", "response.completed"} {
+	for i, want := range []string{"rate_limit_exceeded", "Rejected", "response.completed", "response.completed"} {
 		if i == 1 {
+			// A failed admission cannot consume the previous refusal.
+			allowed.ids = []string{"other"}
+			h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"denied","previous_response_id":"resp_1"}`))
+			require.Contains(t, awaitTerminalWSMessage(t, relayed), "invalid_request_error")
+			allowed.ids = []string{"key-a", "key-b"}
 			// A stale owner outside the admitted pool must not send us back to A.
 			require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, "response", "resp_1"),
 				`{"Provider":"openai","Model":"shared","KeyID":"removed"}`))
@@ -735,7 +813,7 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
-	require.Equal(t, []string{"key-a", "key-b", "key-a", "key-b", "key-b", "key-a", ""}, *allowed.billed)
+	require.Equal(t, []string{"key-a", "", "key-b", "key-a", "key-b", "key-b", "key-a", ""}, *allowed.billed)
 	for i, body := range fake.wsBodies {
 		if i < 4 {
 			require.Contains(t, body, `"previous_response_id":"resp_1"`)
@@ -758,7 +836,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	fake := &fakeOpenAIResponses{replies: []string{
 		`{"type":"response.completed","response":{"id":"resp_local","store":false}}`,
 		busy,
-		`{"type":"response.completed","response":{"id":"resp_saved","store":true}}`,
+		`{"type":"response.incomplete","response":{"id":"resp_saved","store":true,"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`,
 		`{"type":"response.completed","response":{"id":"resp_other","store":true}}`,
 		busy,
 		`{"type":"error","status":404,"error":{"param":"previous_response_id","message":"Unknown stored response"}}`,
@@ -774,7 +852,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	for i, turn := range []struct{ frame, want string }{
 		{`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`, "response.completed"},
 		{next, "rate_limit_exceeded"},
-		{`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`, "response.completed"},
+		{`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`, "response.incomplete"},
 		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`, "response.completed"},
 		{`{"type":"response.create","model":"openai/shared","input":"independent"}`, "rate_limit_exceeded"},
 		// Only a refusal of resp_other itself releases its preference for B.
@@ -787,6 +865,9 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 		require.Contains(t, awaitTerminalWSMessage(t, relayed), turn.want)
 		if i == 2 {
 			require.Same(t, before, session.Upstream())
+			owner, stored := bifrost.SessionStateString(store, bifrost.SessionStateKey(ctx, "response", "resp_saved"))
+			require.True(t, stored, "a length-limited reply can still be continued on another connection")
+			require.Contains(t, owner, "key-a")
 		}
 	}
 	_, local := bifrost.SessionStateString(store, bifrost.SessionStateKey(ctx, "response", "resp_local"))
@@ -794,6 +875,20 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a", "Bearer sk-a"}, fake.wsAuth)
+	require.Empty(t, fake.httpBodies)
+}
+
+func TestResponsesWSPrewarmReleasesAdmission(t *testing.T) {
+	fake := &fakeOpenAIResponses{refuseSocket: true}
+	allowed := &allowedKeysPlugin{ids: []string{"key-a"}, billed: new([]string)}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.LLMPlugins = []schemas.LLMPlugin{allowed}
+	})
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","generate":false}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), "unsupported_transport")
+	require.Len(t, *allowed.billed, 1)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
 	require.Empty(t, fake.httpBodies)
 }
 

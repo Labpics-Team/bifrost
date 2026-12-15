@@ -1303,6 +1303,7 @@ func HandleAnthropicChatCompletionStreaming(
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil && !recoverMessageEvent(eventDataBytes, &event) {
 				if providerUtils.GetJSONField(eventDataBytes, "message.content.0").Exists() || providerUtils.GetJSONField(eventDataBytes, "content_block").Exists() || providerUtils.GetJSONField(eventDataBytes, "delta").Exists() {
+					normalizeUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					failure := providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(eventDataBytes, "message.id").String())
 					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
@@ -1996,6 +1997,7 @@ func HandleAnthropicResponsesStream(
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil && !recoverMessageEvent(eventDataBytes, &event) {
 				if providerUtils.GetJSONField(eventDataBytes, "message.content.0").Exists() || providerUtils.GetJSONField(eventDataBytes, "content_block").Exists() || providerUtils.GetJSONField(eventDataBytes, "delta").Exists() {
+					normalizeBilledUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					failure := providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(eventDataBytes, "message.id").String())
 					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)

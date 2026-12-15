@@ -942,8 +942,10 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 	// An unfinished call in either place cannot authorize another turn.
 	s.more = false
 	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 {
-		done := schemas.BifrostResponsesResponse{Output: s.replay}
-		if ev.Response.ToolCallsInterrupted() || done.ToolCallsInterrupted() {
+		// Caller actions are visible but never part of the automatic replay.
+		replay := schemas.BifrostResponsesResponse{Output: s.replay}
+		caller := schemas.BifrostResponsesResponse{Output: s.output}
+		if ev.Response.ToolCallsInterrupted() || replay.ToolCallsInterrupted() || s.sentCall && caller.ToolCallsInterrupted() {
 			emits := s.finishTurn(ev, s.set.callerAgentMode && s.sentCall)
 			last := emits[len(emits)-1].event
 			if last.Response.Error != nil {

@@ -16,6 +16,21 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestResponsesFailedTurnAccounting(t *testing.T) {
+	raw := []byte(`{"type":"response.failed","response":{"status":"failed","stop_reason":"content_filter","output":[]}}`)
+	var event schemas.BifrostResponsesStreamResponse
+	require.NoError(t, json.Unmarshal(raw, &event))
+	_, failure := responsesStreamOutcome(&event, raw)
+	for _, report := range []*schemas.BifrostError{failure, ResponsesStreamFailure(&event), ResponsesFailure(event.Response)} {
+		require.NotNil(t, report)
+		require.Equal(t, 400, *report.StatusCode)
+	}
+	var reply schemas.BifrostResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"status":"completed","output":[{"type":"message","role":"assistant","content":"ok"}],"usage":{"input_tokens":12,"output_tokens":"?"}}`), &reply))
+	require.NotNil(t, reply.Usage)
+	require.Equal(t, 12, reply.Usage.InputTokens)
+}
+
 func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
 	for _, kind := range []string{"error", "response.failed"} {
 		raw := []byte(fmt.Sprintf(`{"type":%q,"error":{"code":"server_error","message":"interrupted"},"headers":{"x-id":"private-header"},"item":{"type":"message","content":"before-hook"},"output":[{"type":"mcp_call","output":"receipt"}],"new_receipt":{"id":"ext-1"}}`, kind))

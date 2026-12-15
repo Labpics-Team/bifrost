@@ -283,7 +283,7 @@ func TestSessionRetryUsesNativeKeyPool(t *testing.T) {
 				u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": tc.hint}})
 			}
 			if tc.state == "in-band" {
-				u.reply("sk-a", scenarioReply{status: http.StatusOK, body: `{"choices":[{"delta":{},"finish_reason":"error"}],"error":{"code":429,"message":"busy"}}`})
+				u.reply("sk-a", scenarioReply{status: http.StatusOK, body: `{"choices":[{"delta":{"role":"assistant","content":[ ],"extra":{ }},"finish_reason":"error"}],"error":{"code":429,"message":"busy"}}`})
 			}
 			if tc.pin {
 				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "a")
@@ -425,6 +425,9 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 			for chunk := range chunks {
 				if event := chunk.BifrostResponsesStreamResponse; event != nil {
 					data, _ := event.MarshalJSON()
+					if string(event.Type) != gjson.Get(frame, "type").String() || gjson.GetBytes(data, `[response.error.code,error.code].0`).String() != "server_error" {
+						t.Fatalf("lost terminal failure: %s", data)
+					}
 					receipt = gjson.GetBytes(data, `[response.output.0.output,item.output,delta].0`).String()
 				}
 			}
@@ -506,6 +509,9 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			body, err := io.ReadAll(r.Body)
+			if key := r.Header.Get("Authorization"); key != "Bearer sk-b" {
+				t.Errorf("wrong key: %s", key)
+			}
 			if err != nil || string(body) != payload {
 				t.Errorf("received %q, err=%v", body, err)
 			}

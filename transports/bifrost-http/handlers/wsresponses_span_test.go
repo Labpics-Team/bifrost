@@ -192,7 +192,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
 	require.True(t, handled, "native WS path should have handled the turn")
 
 	select {
@@ -298,7 +298,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
 	require.True(t, handled, "native WS path should have handled the failed turn")
 
 	select {
@@ -405,7 +405,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent, false)
 	require.True(t, handled, "native WS path should have handled the stalled turn")
 
 	select {

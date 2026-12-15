@@ -76,7 +76,7 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 
 		p.mu.Unlock()
 
-		if conn.IsClosed() || p.isExpired(conn) || !conn.ValidateIdleHeartbeat(borrowProbeTimeout) {
+		if conn.IsClosed() || p.isExpired(conn) || !conn.MatchesHandshake(key.Endpoint, headers) || !conn.ValidateIdleHeartbeat(borrowProbeTimeout) {
 			conn.Close()
 			p.mu.Lock()
 			conns = p.idle[key]
@@ -188,7 +188,7 @@ func (p *Pool) dial(key PoolKey, headers http.Header, proxyConfig *schemas.Proxy
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", key.Endpoint, wrapHandshakeError(resp, err))
 	}
-	return newUpstreamConn(wsConn, key.Provider, key.KeyID, key.Endpoint), nil
+	return newUpstreamConn(wsConn, key.Provider, key.KeyID, key.Endpoint, headers), nil
 }
 
 // wrapHandshakeError enriches a dial error with the HTTP status and a body

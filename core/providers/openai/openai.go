@@ -110,7 +110,7 @@ func (provider *OpenAIProvider) GetProviderKey() schemas.ModelProvider {
 }
 
 // buildRequestURL constructs the full request URL using the provider's configuration.
-func (provider *OpenAIProvider) buildRequestURL(ctx *schemas.BifrostContext, defaultPath string, requestType schemas.RequestType) string {
+func (provider *OpenAIProvider) buildRequestURL(ctx context.Context, defaultPath string, requestType schemas.RequestType) string {
 	path, isCompleteURL := providerUtils.GetRequestPath(ctx, defaultPath, provider.customProviderConfig, requestType)
 	if isCompleteURL {
 		return path
@@ -1211,8 +1211,13 @@ func HandleOpenAIChatCompletionRequest(
 		rawRequest, rawResponse, bifrostErr = providerUtils.HandleProviderResponseCtx(ctx, body, response, jsonData, sendBackRawRequest, sendBackRawResponse)
 	}
 
-	if bifrostErr != nil && hasChatResult(body) {
-		if customResponseHandler == nil && providerUtils.RecoverGeneration(body, response, &response.Usage, "model", "usage") {
+	if bifrostErr != nil {
+		if !hasChatResult(body) {
+			// A rejection can carry a placeholder delta the success schema cannot decode.
+			if failure := ErrorInSuccessfulChatBody(body); failure != nil {
+				bifrostErr = failure
+			}
+		} else if customResponseHandler == nil && providerUtils.RecoverGeneration(body, response, &response.Usage, "model", "usage") {
 			bifrostErr = nil
 			response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
 		} else {
@@ -1267,7 +1272,11 @@ func hasChatResult(data []byte) bool {
 	for _, choice := range providerUtils.GetJSONField(data, "choices").Array() {
 		for _, field := range []string{"message", "delta"} {
 			for name, value := range choice.Get(field).Map() {
-				if name != "role" && value.String() != "" && value.Raw != "[]" && value.Raw != "{}" {
+				switch {
+				case name == "role", value.String() == "":
+				case value.IsArray() && value.Get("#").Int() == 0:
+				case value.IsObject() && len(value.Map()) == 0:
+				default:
 					return true
 				}
 			}

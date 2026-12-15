@@ -83,6 +83,7 @@
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers": [
       "TestResponsesWSRespectsSessionHeaders",
       "TestResponsesWSFollowsCurrentPool",
+      "TestResponsesWSRoutesBeforeChoosingTransport",
       "TestResponsesWSDoesNotRepeatAcceptedTurn",
       "TestConvertEventToRequestKeepsAccessPrograms",
       "TestNativeBetaHeaders",

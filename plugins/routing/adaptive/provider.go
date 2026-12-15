@@ -470,7 +470,7 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			// rejected credential to new work just to test it again.
 			if d.score > 0 || !prune && d.lastResort > 0 {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
-			} else if !named && d.provider != selected.Provider && schemas.IsSessionAffinityActive(ctx) {
+			} else if !named && d.provider != selected.Provider {
 				affinityOnly = append(affinityOnly, schemas.Route{Provider: d.provider, Model: d.model})
 			}
 		}
