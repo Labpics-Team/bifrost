@@ -67,10 +67,27 @@ type BifrostResponsesRequest struct {
 	anthropicBillingHeader *anthropicBillingHeader
 }
 
-// UsesStoredContext reports a history pointer that a stateless conversion
-// cannot represent. Sending Input alone would start a different conversation.
-func (r *BifrostResponsesRequest) UsesStoredContext() bool {
+// HasConversationReference reports a request scoped to an existing conversation or response.
+func (r *BifrostResponsesRequest) HasConversationReference() bool {
 	return r != nil && r.Params != nil && (r.Params.PreviousResponseID != nil && *r.Params.PreviousResponseID != "" || r.Params.Conversation != nil)
+}
+
+// UsesStoredContext guards stateless adapters. Neither a reference nor an
+// opaque checkpoint can be converted into ordinary chat messages.
+func (r *BifrostResponsesRequest) UsesStoredContext() bool {
+	if r == nil {
+		return false
+	}
+	if r.HasConversationReference() {
+		return true
+	}
+	for i := range r.Input {
+		m := &r.Input[i]
+		if m.Type != nil && *m.Type == ResponsesMessageTypeItemReference || m.IsOpaqueHistoryItem() {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *BifrostResponsesRequest) GetRawRequestBody() []byte {
@@ -327,19 +344,60 @@ type CacheMissReason struct {
 	CacheMissedInputTokens *int   `json:"cache_missed_input_tokens,omitempty"`
 }
 
+// HasCommittedOutput reports work that must survive a failed or interrupted
+// stream. A foreground ID alone can be part of a pre-dispatch rejection.
+func (r *BifrostResponsesResponse) HasCommittedOutput() bool {
+	if r == nil {
+		return false
+	}
+	// Providers can include empty usage counters on every event.
+	usedTools := func(t *ToolUsage) bool {
+		return t != nil && (t.ImageGen.HasTokens() || t.WebSearch != nil && t.WebSearch.NumRequests > 0 || len(t.ContainerSessions) > 0)
+	}
+	u := r.Usage
+	if u != nil && (u.OutputTokens > 0 || usedTools(u.ToolUsage) ||
+		u.NumServerSideToolsUsed != nil && *u.NumServerSideToolsUsed > 0 ||
+		u.ServerSideToolUsageDetails != nil && *u.ServerSideToolUsageDetails != (ResponsesServerSideToolUsageDetails{})) {
+		return true
+	}
+	return len(r.Output) > 0 || len(r.SearchResults) > 0 || len(r.Videos) > 0 || len(r.Citations) > 0 ||
+		r.Background != nil && *r.Background && r.ID != nil && *r.ID != "" || usedTools(r.ToolUsage)
+}
+
 // UnmarshalJSON handles providers that return created_at/completed_at as floats (e.g. Bedrock mantle),
 // and mirrors the top-level tool_usage onto usage, where pricing and logging read it.
 func (r *BifrostResponsesResponse) UnmarshalJSON(data []byte) error {
 	type Alias BifrostResponsesResponse
-	aux := &struct {
+	type wire struct {
 		CreatedAt   float64  `json:"created_at"`
 		CompletedAt *float64 `json:"completed_at"`
 		*Alias
-	}{
-		Alias: (*Alias)(r),
 	}
+	aux := &wire{Alias: (*Alias)(r)}
 	if err := sonic.Unmarshal(data, aux); err != nil {
-		return err
+		// Bad accounting metadata must not discard an executed tool. Decode
+		// again from scratch, keeping the output and status just as strict.
+		var clean BifrostResponsesResponse
+		partial := struct {
+			*wire
+			Model json.RawMessage `json:"model"`
+			Usage json.RawMessage `json:"usage"`
+		}{wire: &wire{Alias: (*Alias)(&clean)}}
+		if sonic.Unmarshal(data, &partial) != nil {
+			return err
+		}
+		if sonic.Unmarshal(partial.Model, &clean.Model) != nil {
+			clean.Model = ""
+		}
+		// encoding/json keeps the other counters on a type mismatch.
+		// An unrelated malformed count cannot erase evidence of work.
+		if gjson.ParseBytes(partial.Usage).IsObject() {
+			_ = json.Unmarshal(partial.Usage, &clean.Usage)
+		}
+		if !clean.HasCommittedOutput() {
+			return err
+		}
+		*r, aux = clean, partial.wire
 	}
 	r.CreatedAt = int(aux.CreatedAt)
 	if aux.CompletedAt != nil {
@@ -1387,13 +1445,14 @@ type ResponsesPrompt struct {
 }
 
 type ResponsesParametersReasoning struct {
-	Context         *string `json:"context,omitempty"`          // "auto" | "current_turn" | "all_turns" (which reasoning items are rendered back to the model on later turns)
-	Effort          *string `json:"effort"`                     // "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" (any value other than "none" will enable reasoning)
-	GenerateSummary *string `json:"generate_summary,omitempty"` // Deprecated: use summary instead
-	Mode            *string `json:"mode,omitempty"`             // "standard" | "pro" (reasoning execution mode)
-	Summary         *string `json:"summary"`                    // "auto" | "concise" | "detailed"
-	MaxTokens       *int    `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
-	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
+	Context         *string         `json:"context,omitempty"`          // "auto" | "current_turn" | "all_turns" (which reasoning items are rendered back to the model on later turns)
+	Experimental    json.RawMessage `json:"experimental,omitempty"`     // Preserve the Responses extension object as modes evolve.
+	Effort          *string         `json:"effort,omitempty"`           // "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" (any value other than "none" will enable reasoning)
+	GenerateSummary *string         `json:"generate_summary,omitempty"` // Deprecated: use summary instead
+	Mode            *string         `json:"mode,omitempty"`             // "standard" | "pro" (reasoning execution mode)
+	Summary         *string         `json:"summary,omitempty"`          // "auto" | "concise" | "detailed"
+	MaxTokens       *int            `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
+	Type            *string         `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 
 	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
 }
@@ -1706,6 +1765,12 @@ const (
 	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
+// IsCompaction identifies the opaque history checkpoint, including the
+// two spellings accepted by Codex. The compaction_trigger control is not one.
+func (t ResponsesMessageType) IsCompaction() bool {
+	return t == ResponsesMessageTypeCompaction || t == "context_compaction" || t == "compaction_summary"
+}
+
 // ResponsesMessage is a union type that can contain different types of input items
 // Only one of the fields should be set at a time
 type ResponsesMessage struct {
@@ -1769,8 +1834,22 @@ type ResponsesMessage struct {
 	// or drop/mangle these items, we round-trip the original bytes unchanged.
 	// OpenAI's `configuration_update` item is preserved the same way: its
 	// `reasoning` object has no typed field and OpenAI requires it.
-	// Set by UnmarshalJSON, emitted by MarshalJSON; nil for every other type.
+	// Opaque history checkpoints also travel as a unit.
 	rawPreserved []byte
+}
+
+// IsOpaqueHistoryItem recognizes an encrypted state item with no independent
+// message or tool payload. Only understood signatures can be detached safely.
+func (m *ResponsesMessage) IsOpaqueHistoryItem() bool {
+	if m.Type == nil || *m.Type == "" || m.ResponsesReasoning == nil || m.EncryptedContent == nil || *m.EncryptedContent == "" {
+		return false
+	}
+	if m.Type.IsCompaction() {
+		return true
+	}
+	return *m.Type != ResponsesMessageTypeReasoning && *m.Type != ResponsesMessageTypeMessage &&
+		!isRawPreservedItem(string(*m.Type)) && m.Role == nil && m.Content == nil &&
+		m.ResponsesToolMessage == nil && len(m.Summary) == 0
 }
 
 // isRawPreservedItem reports whether t is an item type that Bifrost preserves
@@ -1884,6 +1963,9 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 	}
 
 	m.setToolArguments(aux.Arguments)
+	if m.IsOpaqueHistoryItem() {
+		m.rawPreserved = append([]byte(nil), data...)
+	}
 
 	// Gemini-shaped histories can carry a reasoning item's summary under a
 	// "reasoning" wrapper instead of OpenAI's top-level field. Lift it so the text
@@ -2445,8 +2527,7 @@ type ResponsesToolSearchCall struct {
 // ToolSearchExecutionClient marks a tool_search tool or item the caller runs itself.
 const ToolSearchExecutionClient = "client"
 
-// IsVerbatimItem reports whether m was decoded from an item Bifrost round-trips byte
-// for byte (an OpenAI tool_search_call, tool_search_output or additional_tools item).
+// IsVerbatimItem reports whether Bifrost round-trips the original bytes of this item.
 func (m *ResponsesMessage) IsVerbatimItem() bool {
 	return len(m.rawPreserved) > 0
 }
@@ -3600,6 +3681,7 @@ type ResponsesToolType string
 
 const (
 	ResponsesToolTypeFunction                ResponsesToolType = "function"
+	ResponsesToolTypeClock                   ResponsesToolType = "clock"
 	ResponsesToolTypeFileSearch              ResponsesToolType = "file_search"
 	ResponsesToolTypeComputerUsePreview      ResponsesToolType = "computer_use_preview"
 	ResponsesToolTypeComputer                ResponsesToolType = "computer" // OpenAI computer tool for GPT-6 Astra / GPT-5.6 (no display or environment fields)
@@ -4898,6 +4980,10 @@ type BifrostResponsesStreamResponse struct {
 
 	EventID *string `json:"event_id,omitempty"` // Gemini Interactions: the cursor last_event_id resumes after
 
+	// Extensions carried beside an error, including non-shell output.
+	// Plugins can inspect or remove these before the event is encoded.
+	ErrorPayload map[string]json.RawMessage `json:"-"`
+
 	ExtraFields BifrostResponseExtraFields `json:"extra_fields"`
 
 	// SafeguardResults carries the Claude Code auto-mode classifier verdicts found
@@ -4944,7 +5030,16 @@ func (resp BifrostResponsesStreamResponse) MarshalJSON() ([]byte, error) {
 		if deltaErr != nil {
 			return nil, deltaErr
 		}
-		return sjson.SetRawBytes(encoded, "delta", deltaBytes)
+		if encoded, err = sjson.SetRawBytes(encoded, "delta", deltaBytes); err != nil {
+			return nil, err
+		}
+	}
+	if len(resp.ErrorPayload) != 0 && (resp.Type == ResponsesStreamResponseTypeFailed || resp.Type == ResponsesStreamResponseTypeError) {
+		out := maps.Clone(resp.ErrorPayload)
+		if err := json.Unmarshal(encoded, &out); err != nil {
+			return nil, err
+		}
+		return Marshal(out)
 	}
 	return encoded, nil
 }
@@ -5032,6 +5127,7 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	result.PartialImageIndex = resp.PartialImageIndex
 	result.Annotation = resp.Annotation
 	result.AnnotationIndex = resp.AnnotationIndex
+	result.ErrorPayload = resp.ErrorPayload
 	result.Error = resp.Error
 	result.Code = resp.Code
 	result.Message = resp.Message

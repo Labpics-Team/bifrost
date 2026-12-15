@@ -157,6 +157,7 @@ export function AdaptiveIncidentHistory({
 			to: new Date(displayed.to).toISOString(),
 			overlap: "true",
 			sort: "attention",
+			live: String(live),
 		})}`,
 	);
 

@@ -40,7 +40,7 @@ export const INCIDENT_STATUSES = [
 	"no_longer_observed",
 ] as const;
 export const INCIDENT_SCOPES = ["provider_model", "key_model", "key"] as const;
-export const INCIDENT_SORTS = ["newest", "oldest", "attention", "longest"] as const;
+export const INCIDENT_SORTS = ["newest", "oldest", "attention", "longest", "shortest"] as const;
 
 export interface AdaptiveRoutingIncident {
 	id: string;
@@ -82,7 +82,8 @@ export interface AdaptiveRoutingIncidentQuery {
 	provider?: string;
 	model?: string;
 	key_id?: string;
-	status?: AdaptiveRoutingIncident["status"];
+	status?: AdaptiveRoutingIncident["status"] | "ongoing";
+	period?: "6h" | "24h" | "7d";
 	scope?: AdaptiveRoutingIncident["scope"];
 	q?: string;
 	sort?: (typeof INCIDENT_SORTS)[number];
@@ -97,6 +98,14 @@ export interface AdaptiveRoutingIncidentPage {
 	incidents: AdaptiveRoutingIncident[];
 	next_cursor?: string;
 	total: number;
+	summary?: {
+		window_total: number;
+		needs_attention: number;
+		ongoing: number;
+		median_resolved_ms: number | null;
+		longest_ongoing_ms: number | null;
+		resolved: number;
+	};
 }
 
 export interface AdaptiveRoutingIncidentDetail {

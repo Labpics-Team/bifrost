@@ -66,6 +66,22 @@ func TestPerplexity(t *testing.T) {
 }
 
 func TestToBifrostChatResponse_Citations(t *testing.T) {
+	t.Run("optional cache accounting", func(t *testing.T) {
+		for _, raw := range []string{`{"cached_tokens":8}`, `"unknown"`, `null`} {
+			var response perplexity.PerplexityChatResponse
+			if err := schemas.Unmarshal([]byte(`{"id":"done","usage":{"prompt_tokens":12,"prompt_tokens_details":`+raw+`}}`), &response); err != nil {
+				t.Fatal(err)
+			}
+			out := response.ToBifrostChatResponse("model")
+			if out.ID != "done" || out.Usage == nil || out.Usage.PromptTokens != 12 {
+				t.Fatalf("lost response for %s", raw)
+			}
+			details := out.Usage.PromptTokensDetails
+			if raw[0] == '{' && (details == nil || details.CachedReadTokens != 8) || raw[0] != '{' && details != nil {
+				t.Errorf("cache accounting for %s: %+v", raw, details)
+			}
+		}
+	})
 	t.Parallel()
 
 	t.Run("citations are mapped to bifrost response", func(t *testing.T) {
@@ -780,6 +796,11 @@ func TestResponsesStoredContext(t *testing.T) {
 	for _, tc := range []struct{ field, id string }{
 		{"previous_response_id", "resp_prev"},
 		{"conversation", "conv_prev"},
+		{"item_reference", "msg_prev"},
+		{"compaction", "cmp_prev"},
+		{"context_compaction", "cmp_prev"},
+		{"compaction_summary", "cmp_prev"},
+		{"future_state", "state_prev"},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -789,8 +810,18 @@ func TestResponsesStoredContext(t *testing.T) {
 					return
 				}
 				var fields map[string]json.RawMessage
-				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || string(fields[tc.field]) != `"`+tc.id+`"` {
-					t.Errorf("lost %s on native route: %s (%v)", tc.field, fields[tc.field], err)
+				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil {
+					t.Error(err)
+				} else if tc.field == "conversation" || tc.field == "previous_response_id" {
+					if string(fields[tc.field]) != `"`+tc.id+`"` {
+						t.Errorf("lost %s on native route: %s", tc.field, fields[tc.field])
+					}
+				} else {
+					var input []map[string]any
+					if err := json.Unmarshal(fields["input"], &input); err != nil || len(input) != 2 || input[0]["id"] != tc.id || input[0]["type"] != tc.field ||
+						(tc.field != "item_reference" && input[0]["encrypted_content"] != "checkpoint") {
+						t.Errorf("lost native history: %s", fields["input"])
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprint(w, `{"id":"resp_next","object":"response","model":"openai/gpt-5.4","status":"completed","output":[]}`)
@@ -807,10 +838,17 @@ func TestResponsesStoredContext(t *testing.T) {
 				}},
 				Params: &schemas.ResponsesParameters{},
 			}
-			if tc.field == "conversation" {
+			switch tc.field {
+			case "conversation":
 				req.Params.Conversation = &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: &tc.id}
-			} else {
+			case "previous_response_id":
 				req.Params.PreviousResponseID = &tc.id
+			default:
+				item := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageType(tc.field)), ID: &tc.id}
+				if tc.field != "item_reference" {
+					item.ResponsesReasoning = &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("checkpoint")}
+				}
+				req.Input = append([]schemas.ResponsesMessage{item}, req.Input...)
 			}
 			for _, stream := range []bool{false, true} {
 				var err *schemas.BifrostError

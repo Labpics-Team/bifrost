@@ -734,6 +734,28 @@ func TestAdmittedMCPStreamShellOwnership(t *testing.T) {
 	}
 }
 
+// An output_item.done can be the only record of a call's final status.
+func TestAdmittedMCPStreamInterruptedCall(t *testing.T) {
+	for _, unfinished := range []int{0, 1} {
+		set := testInjectedSet(t)
+		set.callerAgentMode = true
+		s := newInjectedResponsesStream(set)
+		events := &responsesEvents{respID: "mixed"}
+		feedResponses(s, events.created())
+		for i, call := range []schemas.ResponsesMessage{responsesFunctionCall("caller", "local_read"), responsesFunctionCall("auto", "web_search")} {
+			started := events.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, i, call)
+			if i == unfinished {
+				call.Status = schemas.Ptr("incomplete")
+			}
+			feedResponses(s, started, events.item(schemas.ResponsesStreamResponseTypeOutputItemDone, i, call))
+		}
+		out := feedResponses(s, events.completed(10))
+		require.False(t, s.continues())
+		require.NotEmpty(t, out)
+		require.Equal(t, schemas.ResponsesStreamResponseTypeIncomplete, out[len(out)-1].event.Type)
+	}
+}
+
 // Measure a complete mixed turn through client projection. The fixtures are
 // reused; timings include per-stream state, usage merging and result formatting.
 func BenchmarkAdmittedMCPStreamTerminal(b *testing.B) {

@@ -1,25 +1,44 @@
-import { PageTagBadge, type PageTagTone } from "@/components/pageTitle";
 import type { AdaptiveRoutingIncident, AdaptiveRoutingIncidentEvent } from "@/lib/types/adaptiveRouting";
 import { withBasePath } from "@/lib/utils/basePath";
 import { useTranslation } from "react-i18next";
 
-const tones: Record<AdaptiveRoutingIncident["status"], PageTagTone> = {
-	needs_attention: "danger",
-	mitigated: "warning",
-	recovering: "info",
-	resolved: "success",
-	waiting_for_traffic: "neutral",
-	no_longer_observed: "neutral",
+const tones = {
+	needs_attention: "text-destructive",
+	mitigated: "text-amber-700 dark:text-amber-400",
+	recovering: "text-blue-700 dark:text-blue-400",
+	resolved: "text-emerald-700 dark:text-emerald-400",
+	waiting_for_traffic: "text-muted-foreground",
+	no_longer_observed: "text-muted-foreground",
 };
 
 export function IncidentStatus({ status }: { status: AdaptiveRoutingIncident["status"] }) {
 	const { t } = useTranslation("observability");
-	return <PageTagBadge tag={{ label: t(`adaptiveRouting.incidentStatuses.${status}`), tone: tones[status] }} />;
+	return <span className={`font-medium ${tones[status]}`}>{t(`adaptiveRouting.incidentStatuses.${status}`)}</span>;
 }
 
-export function IncidentCause({ cause }: { cause?: string }) {
+export function IncidentCause({ cause, incident }: { cause?: string; incident?: AdaptiveRoutingIncident }) {
 	const { t } = useTranslation("observability");
-	return <>{cause ? t(`adaptiveRouting.failureClasses.${cause}`, { defaultValue: cause }) : "—"}</>;
+	if (cause) return <>{t(`adaptiveRouting.failureClasses.${cause}`, { defaultValue: cause })}</>;
+	if (!incident) return <>—</>;
+	// A provider summary describes the whole route, never the last key's error.
+	if (incident.scope === "provider_model")
+		return <>{t(incident.worst_state === "failed" ? "adaptiveRouting.routeFailed" : "adaptiveRouting.routeDegraded")}</>;
+	return (
+		<>{t(incident.worst_state === "degraded" ? "adaptiveRouting.failureClasses.performance" : "adaptiveRouting.failureClasses.unknown")}</>
+	);
+}
+
+export function IncidentEffect({ incident }: { incident: AdaptiveRoutingIncident }) {
+	const { t } = useTranslation("observability");
+	if (incident.worst_state === "held" || incident.checks > 0)
+		return (
+			<>
+				{t("adaptiveRouting.keyHeld")}
+				{incident.checks > 0 && ` · ${t("adaptiveRouting.checkCount")} ${incident.checks}×`}
+			</>
+		);
+	if (incident.worst_state === "degraded" || incident.worst_state === "failed") return <>{t("adaptiveRouting.lowerScore")}</>;
+	return <IncidentSummary incident={incident} />;
 }
 
 export function IncidentSummary({ incident }: { incident: AdaptiveRoutingIncident }) {
@@ -69,11 +88,40 @@ export function IncidentEventMessage({ event }: { event: AdaptiveRoutingIncident
 
 export function incidentDuration(incident: AdaptiveRoutingIncident, locale: string, now = Date.now()) {
 	const end = incident.closed_at;
-	const seconds = Math.max(0, Math.floor(((end ? Date.parse(end) : now) - Date.parse(incident.opened_at)) / 1000));
-	if (!Number.isFinite(seconds)) return "—";
-	const unit = seconds >= 86400 ? "day" : seconds >= 3600 ? "hour" : seconds >= 60 ? "minute" : "second";
-	const divisor = { day: 86400, hour: 3600, minute: 60, second: 1 }[unit];
-	return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "short", maximumFractionDigits: 1 }).format(seconds / divisor);
+	return formatDuration((end ? Date.parse(end) : now) - Date.parse(incident.opened_at), locale);
+}
+
+export function formatDuration(ms: number | null, locale: string, compactUnits = false) {
+	if (ms === null || !Number.isFinite(ms)) return "—";
+	const seconds = Math.max(0, Math.floor(ms / 1000));
+	const units = [
+		["day", 86400],
+		["hour", 3600],
+		["minute", 60],
+		["second", 1],
+	] as const;
+	const index = units.findIndex(([, size]) => seconds >= size || size === 1);
+	let remainder = seconds;
+	return units.slice(index, index + 2).map(([unit, size], i) => {
+		const value = Math.floor(remainder / size);
+		remainder %= size;
+		if (i && !value) return null;
+		const number = new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "narrow" });
+		if (!compactUnits) return `${i ? " " : ""}${number.format(value)}`;
+		return (
+			<span key={unit}>
+				{number.formatToParts(value).map(({ type, value }, part) =>
+					type === "unit" || type === "literal" ? (
+						<span key={part} className="text-sm font-normal">
+							{value}
+						</span>
+					) : (
+						value
+					),
+				)}
+			</span>
+		);
+	});
 }
 
 // Native logs fetch selected_log by its actual ID, independently of table pagination.

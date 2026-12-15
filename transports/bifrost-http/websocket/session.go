@@ -37,8 +37,10 @@ type Session struct {
 	// providerSessionID tracks the upstream provider's session identifier when exposed.
 	providerSessionID string
 
-	responsesKeyProvider schemas.ModelProvider // provider of responsesKeyID
-	responsesKeyID       string                // key that served this session's last Responses turn
+	responsesRoute   schemas.Route
+	responsesRefused *string
+	localResponseID  string // store:false, valid only on the current upstream connection
+	localResponse    schemas.WebSocketKeyPreference
 
 	// realtimeOutputText accumulates assistant/provider turn text until the terminal event.
 	realtimeOutputText string
@@ -229,6 +231,9 @@ func (s *Session) SetUpstream(conn *UpstreamConn) {
 	if s.upstream != nil && s.upstream != conn {
 		s.upstream.Close()
 	}
+	if s.upstream != conn {
+		s.localResponseID = ""
+	}
 	s.upstream = conn
 }
 
@@ -266,14 +271,49 @@ func (s *Session) MarkResponsesTurnCompleted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.responsesCompleted = true
+	// A real attempt consumes the previous refusal, even if the new
+	// request itself was invalid. A local admission error never does.
+	if s.responsesRefused != nil {
+		s.responsesRoute, s.responsesRefused = schemas.Route{}, nil
+	}
 }
 
 // SetResponsesKey records the key that served a Responses WS turn on provider.
 func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) {
+	s.SetResponsesTurn(schemas.Route{Provider: provider, KeyID: keyID}, nil, nil, "")
+}
+
+// SetResponsesTurn remembers a serving key or an explicit refusal on this connection.
+func (s *Session) SetResponsesTurn(route schemas.Route, refusedOn, localID *string, requestedModel string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.responsesKeyProvider = provider
-	s.responsesKeyID = keyID
+	s.responsesRoute, s.responsesRefused = route, refusedOn
+	if localID != nil {
+		s.localResponseID = *localID
+		if *localID != "" {
+			s.localResponse = schemas.WebSocketKeyPreference{KeyID: route.KeyID, SocketOnly: &route, RequestedModel: requestedModel}
+		}
+	}
+}
+
+// ResponsesPreference keeps the last outcome until another turn reaches the provider.
+func (s *Session) ResponsesPreference(provider schemas.ModelProvider, model string, previous *string) schemas.WebSocketKeyPreference {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	// Moving a socket-only response after a temporary refusal would close
+	// the only connection that can continue it. Admission still wins.
+	if previous != nil && *previous != "" && *previous == s.localResponseID &&
+		s.upstream != nil && !s.upstream.IsClosed() && (provider == "" || s.upstream.Provider() == provider) {
+		return s.localResponse
+	}
+	r := s.responsesRoute
+	if r.Provider != provider || s.responsesRefused != nil && r.Model != model {
+		return schemas.WebSocketKeyPreference{}
+	}
+	if s.responsesRefused != nil {
+		return schemas.WebSocketKeyPreference{KeyID: r.KeyID, RefusedOn: s.responsesRefused}
+	}
+	return schemas.WebSocketKeyPreference{KeyID: r.KeyID, OtherModel: r.Model != "" && r.Model != model}
 }
 
 // ResponsesKey returns the key that served this session's last Responses WS turn on provider,
@@ -281,10 +321,10 @@ func (s *Session) SetResponsesKey(provider schemas.ModelProvider, keyID string) 
 func (s *Session) ResponsesKey(provider schemas.ModelProvider) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.responsesKeyProvider != provider {
+	if s.responsesRefused != nil || s.responsesRoute.Provider != provider {
 		return ""
 	}
-	return s.responsesKeyID
+	return s.responsesRoute.KeyID
 }
 
 // SetProviderSessionID stores the upstream provider session identifier when available.

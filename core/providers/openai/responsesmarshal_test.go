@@ -16,6 +16,157 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestResponsesFailedTurnAccounting(t *testing.T) {
+	raw := []byte(`{"type":"response.failed","response":{"status":"failed","stop_reason":"content_filter","output":[]}}`)
+	var event schemas.BifrostResponsesStreamResponse
+	require.NoError(t, json.Unmarshal(raw, &event))
+	_, failure := responsesStreamOutcome(&event, raw)
+	for _, report := range []*schemas.BifrostError{failure, ResponsesStreamFailure(&event), ResponsesFailure(event.Response)} {
+		require.NotNil(t, report)
+		require.Equal(t, 400, *report.StatusCode)
+	}
+	var reply schemas.BifrostResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"status":"completed","output":[{"type":"message","role":"assistant","content":"ok"}],"usage":{"input_tokens":12,"output_tokens":"?"}}`), &reply))
+	require.NotNil(t, reply.Usage)
+	require.Equal(t, 12, reply.Usage.InputTokens)
+}
+
+func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
+	for _, kind := range []string{"error", "response.failed"} {
+		raw := []byte(fmt.Sprintf(`{"type":%q,"error":{"code":"server_error","message":"interrupted"},"headers":{"x-id":"private-header"},"item":{"type":"message","content":"before-hook"},"output":[{"type":"mcp_call","output":"receipt"}],"new_receipt":{"id":"ext-1"}}`, kind))
+		var event schemas.BifrostResponsesStreamResponse
+		require.NoError(t, json.Unmarshal(raw, &event))
+		terminal, failure := responsesStreamOutcome(&event, raw)
+		require.True(t, terminal)
+		require.Nil(t, failure)
+		// An egress hook removed a field and replaced the provider's text.
+		event.Item = nil
+		event.Error.Message = "after-hook"
+		event.ShellOutputDelta = &schemas.ResponsesShellCallOutputDelta{Stdout: schemas.Ptr("done")}
+		for _, reply := range []*schemas.BifrostResponsesStreamResponse{&event, event.WithDefaults()} {
+			wire, err := json.Marshal(reply)
+			require.NoError(t, err)
+			require.Equal(t, "done", gjson.GetBytes(wire, "delta.stdout").String())
+			require.Equal(t, "receipt", gjson.GetBytes(wire, "output.0.output").String())
+			require.Equal(t, "ext-1", gjson.GetBytes(wire, "new_receipt.id").String())
+			require.Equal(t, "after-hook", gjson.GetBytes(wire, "error.message").String())
+			require.NotContains(t, string(wire), "before-hook")
+			require.NotContains(t, string(wire), "private-header")
+		}
+	}
+}
+
+// Keep the deadline and clock together when requested. Preserve an explicit
+// effort on clients that use it, without filling it in for other clients.
+func TestOpenAIResponsesRequest_PersistentReasoning(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	const wire = `{"model":"gpt-6.3-astra","input":"continue","background":true,"prompt_cache_key":"prefix","tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`
+	var request OpenAIResponsesRequest
+	require.NoError(t, sonic.UnmarshalString(wire, &request))
+	decoded := request.ToBifrostResponsesRequest(ctx)
+	decoded.Provider = schemas.OpenAI
+	data, err := ToOpenAIResponsesRequest(ctx, decoded).MarshalJSON()
+	require.NoError(t, err)
+	for _, path := range []string{"reasoning.experimental", "tools", "background", "prompt_cache_key"} {
+		require.JSONEq(t, gjson.Get(wire, path).Raw, gjson.GetBytes(data, path).Raw, path)
+	}
+	require.False(t, gjson.GetBytes(data, "reasoning.effort").Exists(), string(data))
+
+	// Clients can also send an explicit effort. Do not normalize it into
+	// an effort tier or manufacture an experimental policy.
+	var explicit OpenAIResponsesRequest
+	require.NoError(t, sonic.UnmarshalString(`{"model":"gpt-6.3-astra","input":"continue","reasoning":{"effort":"disabled"}}`, &explicit))
+	decoded = explicit.ToBifrostResponsesRequest(ctx)
+	decoded.Provider = schemas.OpenAI
+	data, err = ToOpenAIResponsesRequest(ctx, decoded).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "disabled", gjson.GetBytes(data, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(data, "reasoning.experimental").Exists())
+
+	// A deployment name need not identify a model known to the gateway.
+	const turn = `{"model":"future-model","input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"}],"tools":[{"type":"clock"}],"include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		t.Run(string(provider), func(t *testing.T) {
+			var request OpenAIResponsesRequest
+			require.NoError(t, sonic.UnmarshalString(turn, &request))
+			req := request.ToBifrostResponsesRequest(ctx)
+			req.Provider = provider
+			data, err := ToOpenAIResponsesRequest(ctx, req).MarshalJSON()
+			require.NoError(t, err)
+			for _, path := range []string{"input", "reasoning", "tools", "include"} {
+				require.JSONEq(t, gjson.Get(turn, path).Raw, gjson.GetBytes(data, path).Raw, string(data))
+			}
+		})
+	}
+}
+
+// Converting a branch must not rewrite the history used by the next adapter.
+// Run the seed corpus in normal tests; -fuzz varies text, turns and order.
+func FuzzResponsesHistoryProjection(f *testing.F) {
+	for i, text := range []string{"ok", "путь \"α\" 🍋\n", " \t{}\\", "<end>\u2028", "a\x00b", ""} {
+		f.Add(text, uint8(i))
+	}
+	f.Fuzz(func(t *testing.T, text string, n uint8) {
+		if len(text) > 4096 {
+			t.Skip()
+		}
+		var receipts []string
+		input := []map[string]any{{"role": "user", "type": "message", "content": "start"}}
+		for i := range 1 + int(n%6) {
+			id := fmt.Sprint(i)
+			args, err := json.Marshal(map[string]string{"path": text + id})
+			require.NoError(t, err)
+			receipts = append(receipts, "receipt_"+id+"="+text)
+			input = append(input,
+				map[string]any{"type": "reasoning", "id": "rs_" + id, "summary": []string{}, "status": "completed", "encrypted_content": "opaque_" + id},
+				map[string]any{"type": "function_call", "id": "fc_" + id, "status": "completed", "name": "lookup", "call_id": "call_" + id, "arguments": string(args)},
+				map[string]any{"type": "function_call_output", "call_id": "call_" + id, "output": receipts[i]})
+		}
+		wire, err := json.Marshal(map[string]any{
+			"model": "future-model", "input": input, "instructions": "policy=" + text,
+			"prompt_cache_key": "prefix", "tools": []any{map[string]string{"type": "clock"}},
+			"include":   []string{"reasoning.encrypted_content"},
+			"reasoning": json.RawMessage(`{"experimental":{"persistent":{"deadline":"24h"}}}`),
+		})
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		var request OpenAIResponsesRequest
+		require.NoError(t, sonic.Unmarshal(wire, &request))
+		req := request.ToBifrostResponsesRequest(ctx)
+		req.Provider = schemas.OpenAI
+		check := func() {
+			t.Helper()
+			got, err := sonic.Marshal(ToOpenAIResponsesRequest(ctx, req))
+			require.NoError(t, err)
+			for _, path := range []string{"input", "instructions", "include", "prompt_cache_key", "tools", "reasoning"} {
+				require.JSONEq(t, gjson.GetBytes(wire, path).Raw, gjson.GetBytes(got, path).Raw, path)
+			}
+		}
+		check()
+		want, err := json.Marshal(receipts)
+		require.NoError(t, err)
+		for i := range 2 {
+			path := `input.#(role=="tool")#.content`
+			var branch any
+			if (int(n)+i)%2 == 0 {
+				path = `messages.#.content|@flatten|#(type=="tool_result")#.content`
+				req.Provider = schemas.Anthropic
+				branch, err = anthropic.ToAnthropicResponsesRequest(ctx, req)
+				require.NoError(t, err)
+			} else {
+				branch = req.ToChatRequest()
+			}
+			projected, err := json.Marshal(branch)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), gjson.GetBytes(projected, path).Raw, path)
+			req.Provider = schemas.OpenAI
+			check()
+		}
+	})
+}
+
 func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.T) {
 	tests := []struct {
 		name        string

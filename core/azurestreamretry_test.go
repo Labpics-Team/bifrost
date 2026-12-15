@@ -238,6 +238,13 @@ func TestAzureResponsesOutputPreamble(t *testing.T) {
 		event string
 		want  bool
 	}{
+		{"foreground startup", `{"type":"response.created","response":{"id":"resp_1","status":"in_progress","background":false}}`, true},
+		{"unrelated counter malformed", `{"type":"response.in_progress","response":{"output":[],"usage":{"output_tokens":7,"input_tokens":"unknown"}}}`, false},
+		{"empty counters", `{"type":"response.in_progress","response":{"output":[],"tool_usage":{"image_gen":{"total_tokens":0}},"usage":{"output_tokens":0}}}`, true},
+		{"server tool usage", `{"type":"response.in_progress","response":{"output":[],"tool_usage":{"web_search":{"num_requests":1}}}}`, false},
+		{"per-tool counts only", `{"type":"response.in_progress","response":{"output":[],"usage":{"server_side_tool_usage_details":{"mcp_calls":1}}}}`, false},
+		{"accepted background job", `{"type":"response.created","response":{"id":"resp_1","status":"queued","background":true}}`, false},
+		{"queued background job", `{"type":"response.queued","response":{"id":"resp_1","status":"queued","background":true}}`, false},
 		{
 			"empty assistant item",
 			`{"type":"response.output_item.added","item":{"type":"message","role":"assistant","status":"in_progress","content":[]}}`,

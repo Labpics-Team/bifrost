@@ -12,8 +12,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -470,14 +473,18 @@ func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error)
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
 }
 
-func (wsTwoKeyAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+func (wsTwoKeyAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
 	if p != schemas.OpenAI {
 		return nil, nil
 	}
-	return []schemas.Key{
+	keys := []schemas.Key{
 		{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1.0},
-		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1.0},
-	}, nil
+		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1.0, Aliases: schemas.KeyAliases{"shared": {ModelID: "deployed-b"}}},
+	}
+	if allowed, ok := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string); ok {
+		keys = slices.DeleteFunc(keys, func(k schemas.Key) bool { return !slices.Contains(allowed, k.ID) })
+	}
+	return keys, nil
 }
 
 func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
@@ -497,6 +504,10 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	refuseSocket    bool
+	prelude         []string
+	replies         []string // an empty reply closes the socket after accepting a turn
+	wsBodies        []string
 
 	mu         sync.Mutex
 	wsAuth     []string
@@ -507,6 +518,10 @@ const fakeEncryptedRefusal = `{"type":"error","error":{"message":"The encrypted 
 
 func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
+		if f.refuseSocket {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		up := newWSTestUpgrader()
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -521,7 +536,19 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
+			f.wsBodies = append(f.wsBodies, string(data))
+			index := len(f.wsBodies) - 1
 			f.mu.Unlock()
+			for _, msg := range f.prelude {
+				_ = c.WriteMessage(websocket.TextMessage, []byte(msg))
+			}
+			if index < len(f.replies) {
+				if f.replies[index] == "" {
+					return
+				}
+				_ = c.WriteMessage(websocket.TextMessage, []byte(f.replies[index]))
+				continue
+			}
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
 				continue
@@ -548,7 +575,7 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 
 // newTwoKeyWSResponsesHarness wires a WSResponsesHandler to fake over a two-key OpenAI account and
 // opens a client session whose relayed messages arrive on the returned channel.
-func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses, configure ...func(*schemas.BifrostConfig)) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
@@ -573,10 +600,14 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	}))
 	t.Cleanup(clientSrv.Close)
 
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+	cfg := schemas.BifrostConfig{
 		Account: wsTwoKeyAccount{baseURL: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
+	}
+	for _, apply := range configure {
+		apply(&cfg)
+	}
+	client, err := bifrost.Init(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
 
@@ -604,7 +635,7 @@ func awaitTerminalWSMessage(t *testing.T, relayed <-chan string) string {
 	for {
 		select {
 		case msg := <-relayed:
-			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"type":"error"`) {
+			if strings.Contains(msg, `"response.completed"`) || strings.Contains(msg, `"response.incomplete"`) || strings.Contains(msg, `"response.failed"`) || strings.Contains(msg, `"type":"error"`) {
 				return msg
 			}
 		case <-time.After(5 * time.Second):
@@ -637,6 +668,472 @@ func TestResponsesWSKeepsEveryTurnOnTheSessionKey(t *testing.T) {
 		seen[auth] = true
 	}
 	assert.Len(t, seen, 1, "a WS session's turns must stay on one key, saw %v", fake.wsAuth)
+}
+
+func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+	headers := &sessionHeaders{headers: map[string][]string{
+		"x-bf-eh-x-example": {"local"}, "x-bf-api-key-id": {"key-b"}, "x-bf-session-id": {"example"}, "x-bf-session-ttl": {"120"},
+	}}
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, headers)
+	defer cancel()
+	require.True(t, schemas.IsSessionAffinityActive(ctx))
+	require.Equal(t, 2*time.Minute, ctx.Value(schemas.BifrostContextKeySessionTTL))
+	session.SetResponsesKey(schemas.OpenAI, "key-a")
+	var first *bfws.UpstreamConn
+	for range 2 {
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/test","store":false,"input":"hello"}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+		if first == nil {
+			first = session.Upstream()
+		} else {
+			require.Same(t, first, session.Upstream())
+		}
+	}
+	require.NotNil(t, session.Upstream())
+	require.True(t, session.Upstream().Direct())
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-b", "Bearer sk-b"}, fake.wsAuth)
+}
+
+type wsRoutingRule struct {
+	allowedKeysPlugin
+	calls              int
+	admitted, finished atomic.Int32
+	answer             *schemas.BifrostResponsesResponse
+	block              string
+}
+
+func (p *wsRoutingRule) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.admitted.Add(1)
+	if p.answer != nil {
+		return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ResponsesResponse: p.answer}}, nil
+	}
+	if r := req.ResponsesRequest; r != nil && len(r.Input) == 2 {
+		r.Input[1].Content.ContentStr = schemas.Ptr("edited")
+		r.Params.Instructions = schemas.Ptr("new policy")
+		r.Params.User = schemas.Ptr("updated-user")
+		r.Params.ContextManagement = nil
+		delete(r.Params.ExtraParams, "discard")
+		r.Input = append([]schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("prepended")}}}, r.Input...)
+	}
+	return p.allowedKeysPlugin.PreLLMHook(ctx, req)
+}
+
+func (p *wsRoutingRule) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrost.IsFinalChunk(ctx) {
+		p.finished.Add(1)
+	}
+	if resp != nil && resp.ResponsesStreamResponse != nil {
+		event := resp.ResponsesStreamResponse
+		if event.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+			return nil, nil, nil // hidden by the plugin, still executed
+		}
+		switch p.block {
+		case "suppress-error":
+			return nil, err, nil
+		case "reopen":
+			event.Type = schemas.ResponsesStreamResponseTypeOutputTextDelta
+		case "early":
+			event.Type = schemas.ResponsesStreamResponseTypeCompleted
+		}
+		if string(event.Type) == p.block {
+			return nil, newBifrostError(400, "plugin_refusal", "withheld"), nil
+		}
+		if event.Delta != nil && *event.Delta == "PRIVATE" {
+			*event.Delta = "public"
+		}
+		if event.Response != nil && len(event.Response.Output) > 0 {
+			*event.Response.Output[0].Content.ContentBlocks[0].Text = "public"
+		}
+	}
+	return p.allowedKeysPlugin.PostLLMHook(ctx, resp, err)
+}
+
+func (p *wsRoutingRule) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	p.calls++
+	query, _ := ctx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string)
+	if query["target"] != "shared" {
+		return nil
+	}
+	req.SetProvider(schemas.OpenAI)
+	if p.calls == 1 {
+		req.SetModel("shared")
+		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "key-b")
+	} else {
+		if p.calls == 2 {
+			req.SetModel("shared")
+			ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "key-a")
+		} else {
+			req.SetModel("other")
+		}
+		req.SetFallbacks([]schemas.Fallback{{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-b"}})
+	}
+	return nil
+}
+
+func TestResponsesWSHonorsPostHooks(t *testing.T) {
+	for _, block := range []string{"", "response.output_text.delta", "response.completed"} {
+		t.Run("block-"+block, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{
+				prelude: []string{`{"type":"response.output_text.delta","delta":"PRIVATE","extension":"keep","sequence_number":0}`},
+				replies: []string{`{"type":"response.completed","sequence_number":1,"extension":"keep","response":{"id":"resp_first","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"PRIVATE"}]}]}}`},
+			}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}, block: block}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+			for _, kind := range []string{"response.output_text.delta", "response.completed"} {
+				var msg string
+				select {
+				case msg = <-relayed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing event")
+				}
+				require.NotContains(t, msg, "PRIVATE")
+				if kind == block {
+					require.Contains(t, msg, "withheld")
+					break
+				}
+				require.Contains(t, msg, "public")
+				require.Contains(t, msg, "keep")
+			}
+			require.Equal(t, int32(1), rule.finished.Load())
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
+}
+
+func TestResponsesWSPostHookBoundaries(t *testing.T) {
+	for _, op := range []string{"early", "reopen", "suppress-error"} {
+		t.Run(op, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			switch op {
+			case "early":
+				fake.prelude = []string{`{"type":"response.output_text.delta","delta":"start"}`}
+			case "suppress-error":
+				fake.replies = []string{`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"interrupted"},"metadata":{"hidden":"private"}}}`}
+			}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}, block: op}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+			select {
+			case msg := <-relayed:
+				require.NotContains(t, msg, "private")
+				require.Contains(t, msg, `"type":"error"`)
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing terminal error")
+			}
+			require.Equal(t, int32(1), rule.finished.Load())
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
+}
+
+func TestResponsesWSHiddenActionPreventsReplay(t *testing.T) {
+	fake := &fakeOpenAIResponses{
+		prelude: []string{`{"type":"response.output_item.done","item":{"type":"mcp_call","id":"mcp_1","status":"completed","output":"receipt-only-17"}}`},
+		replies: []string{fakeEncryptedRefusal},
+	}
+	rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) { cfg.LLMPlugins = []schemas.LLMPlugin{rule} })
+	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	select {
+	case msg := <-relayed:
+		require.Contains(t, msg, "invalid_encrypted_content", "the hidden tool event must not reach the client")
+		require.NotContains(t, msg, "receipt-only-17")
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing terminal error")
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Len(t, fake.wsBodies, 1)
+	require.Empty(t, fake.httpBodies)
+}
+
+// A cache can return the whole object. A streaming client still needs the
+// lifecycle and the delivered items, and no upstream should see this turn.
+func TestResponsesWSLocalAnswer(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{billed: new([]string)}, answer: &schemas.BifrostResponsesResponse{
+		ID: schemas.Ptr("resp_cached"), Status: schemas.Ptr(schemas.ResponsesResponseStatusCompleted),
+		ExtraFields: schemas.BifrostResponseExtraFields{RawRequest: "PRIVATE-REQUEST", RawResponse: "PRIVATE-REPLY"},
+		Output: []schemas.ResponsesMessage{{ID: schemas.Ptr("msg_local"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesOutputMessageContentTypeRefusal, ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: "first block"}},
+			{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("useful text")},
+		}}}},
+	}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+	})
+	session.SetResponsesTurn(schemas.Route{Provider: schemas.OpenAI, Model: "shared", KeyID: "key-a"}, schemas.Ptr("key-a"), nil, "")
+	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	for _, event := range []string{"response.created", "response.output_item.added", "response.content_part.added", "response.content_part.done", "response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"} {
+		select {
+		case msg := <-relayed:
+			require.Contains(t, msg, `"type":"`+event+`"`)
+			require.NotContains(t, msg, "PRIVATE")
+			if event == "response.output_text.delta" {
+				require.Contains(t, msg, "useful text")
+				require.Contains(t, msg, `"content_index":1`)
+			}
+			if event != "response.created" {
+				require.Contains(t, msg, "msg_local")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s from local answer", event)
+		}
+	}
+	require.NotNil(t, session.ResponsesPreference(schemas.OpenAI, "shared", nil).RefusedOn)
+	require.Equal(t, int32(1), rule.finished.Load())
+	for _, status := range []string{schemas.ResponsesResponseStatusQueued, schemas.ResponsesResponseStatusInProgress} {
+		rule.answer = &schemas.BifrostResponsesResponse{ID: new("resp_pending"), Status: &status}
+		h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+		terminal := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, terminal, `"type":"error"`)
+		require.Contains(t, terminal, "response_pending")
+		require.Contains(t, terminal, "resp_pending")
+		require.Contains(t, terminal, status)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Empty(t, fake.wsBodies)
+	require.Empty(t, fake.httpBodies)
+}
+
+// A second, untyped copy would shadow a hook's edit or removal on the wire.
+func TestResponsesWSTypedParametersHaveOneSource(t *testing.T) {
+	typ := reflect.TypeFor[schemas.ResponsesParameters]()
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" && !responsesParamsKnownFields[name] {
+			t.Errorf("%s would also be in ExtraParams", name)
+		}
+	}
+}
+
+func TestResponsesWSRoutesBeforeChoosingTransport(t *testing.T) {
+	for _, bridge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bridge=%t", bridge), func(t *testing.T) {
+			fake := &fakeOpenAIResponses{refuseSocket: bridge}
+			rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+				cfg.LLMPlugins = []schemas.LLMPlugin{rule}
+			})
+			var setup fasthttp.RequestCtx
+			setup.Request.SetRequestURI("/v1/responses?target=shared")
+			headers := captureSessionHeaders(&setup)
+			first := `{"type":"response.create","model":"alias","store":false,"discard":true,"context_management":[{"type":"compaction"}],"user":"old-user","input":[
+				{"type":"reasoning","encrypted_content":"opaque","summary":[],"id":"rs_original","vendor_field":{"v":1}},
+				{"type":"message","role":"user","content":"ORIGINAL"}
+			]}`
+			turns := []string{first}
+			if !bridge {
+				// Only the continuation needs the old primary. No session header is needed.
+				turns = append(turns, `{"type":"response.create","model":"alias","store":false,"input":"continue","previous_response_id":"resp_ws_0"}`, `{"type":"response.create","model":"alias","store":false,"input":"more","previous_response_id":"resp_ws_1"}`, first)
+			}
+			for _, turn := range turns {
+				h.handleResponseCreate(session, headers, []byte(turn))
+				require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+			}
+			require.Equal(t, len(turns), rule.calls)
+			require.Equal(t, int32(len(turns)), rule.admitted.Load(), "a change of transport is still the same attempt")
+			require.Equal(t, rule.admitted.Load(), rule.finished.Load(), "each admission ends exactly once")
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			checkAdmission := func(body string) {
+				require.NotContains(t, body, "ORIGINAL")
+				require.NotContains(t, body, "discard")
+				require.Contains(t, body, "edited")
+				require.Contains(t, body, "prepended")
+				require.Contains(t, body, "new policy")
+				require.Contains(t, body, "updated-user")
+				require.NotContains(t, body, "old-user")
+				require.NotContains(t, body, "context_management")
+			}
+			if bridge {
+				require.Empty(t, fake.wsBodies)
+				require.Len(t, fake.httpBodies, 1)
+				require.Contains(t, fake.httpBodies[0], `"model":"deployed-b"`)
+				checkAdmission(string(fake.httpBodies[0]))
+				return
+			}
+			require.Empty(t, fake.httpBodies)
+			require.Len(t, fake.wsBodies, 4)
+			checkAdmission(string(fake.wsBodies[0]))
+			require.Contains(t, fake.wsBodies[0], `"vendor_field"`, "keep untouched history in its original format")
+			for i, want := range []string{"deployed-b", "deployed-b", "deployed-b", "other"} {
+				require.Contains(t, fake.wsBodies[i], `"model":"`+want+`"`)
+			}
+		})
+	}
+}
+
+// A prior HTTP turn chose A. A is busy, B cannot see this history, then
+// A recovers. The next policy change limits the warm session to B.
+func TestResponsesWSFollowsCurrentPool(t *testing.T) {
+	store, err := kvstore.New(kvstore.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"example"}}}
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, headers)
+	defer cancel()
+	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-a"))
+
+	refusal := `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
+	// The second key rejects the request, without reporting a key failure.
+	// This real attempt, unlike a denied admission, consumes A's refusal.
+	rejected := `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Rejected"}}`
+	fake := &fakeOpenAIResponses{replies: []string{refusal, rejected}}
+	allowed := &allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.KVStore = store
+		cfg.LLMPlugins = []schemas.LLMPlugin{allowed}
+		cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+			return keys[0], nil
+		}
+	})
+	for i, want := range []string{"rate_limit_exceeded", "Rejected", "response.completed", "response.completed"} {
+		if i == 1 {
+			// A failed admission cannot consume the previous refusal.
+			allowed.ids = []string{"other"}
+			h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"denied","previous_response_id":"resp_1"}`))
+			require.Contains(t, awaitTerminalWSMessage(t, relayed), "invalid_request_error")
+			allowed.ids = []string{"key-a", "key-b"}
+			// A stale owner outside the admitted pool must not send us back to A.
+			require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, "response", "resp_1"),
+				`{"Provider":"openai","Model":"shared","KeyID":"removed"}`))
+		}
+		if i == 3 {
+			allowed.ids = []string{"key-b"}
+		}
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello","previous_response_id":"resp_1","fallbacks":["openai/alternate"]}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), want)
+	}
+	// An unrelated model's HTTP binding wins over a socket hint. Without a
+	// binding the same connection remains useful, even if the selector picks A.
+	allowed.ids = []string{"key-a", "key-b"}
+	for _, model := range []string{"new", "shared"} {
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/`+model+`","input":"hello"}`))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), "response.completed")
+	}
+	// A refused admission completes the hooks, without submitting a turn.
+	allowed.ids = []string{"other"}
+	h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), "invalid_request_error")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
+	require.Equal(t, []string{"key-a", "", "key-b", "key-a", "key-b", "key-b", "key-a", ""}, *allowed.billed)
+	for i, body := range fake.wsBodies {
+		if i < 4 {
+			require.Contains(t, body, `"previous_response_id":"resp_1"`)
+		}
+	}
+	require.Contains(t, fake.wsBodies[1], `"model":"deployed-b"`)
+	require.NotContains(t, fake.wsBodies[1], "fallbacks")
+}
+
+func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
+	store, err := kvstore.New(kvstore.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"example"}}}
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, headers)
+	defer cancel()
+	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-b"))
+
+	const busy = `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
+	fake := &fakeOpenAIResponses{replies: []string{
+		`{"type":"response.completed","response":{"id":"resp_local","store":false}}`,
+		busy,
+		`{"type":"response.incomplete","response":{"id":"resp_saved","store":true,"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`,
+		`{"type":"response.completed","response":{"id":"resp_other","store":true}}`,
+		busy,
+		`{"type":"error","status":404,"error":{"param":"previous_response_id","message":"Unknown stored response"}}`,
+	}}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.KVStore = store
+		cfg.KeySelector = func(_ *schemas.BifrostContext, keys []schemas.Key, _ schemas.ModelProvider, _ string) (schemas.Key, error) {
+			return keys[0], nil
+		}
+	})
+	const next = `{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":false,"input":"more"}`
+	const other = `{"type":"response.create","model":"openai/shared","previous_response_id":"resp_other","input":"retry"}`
+	for i, turn := range []struct{ frame, want string }{
+		{`{"type":"response.create","model":"openai/initial","store":false,"input":"start"}`, "response.completed"},
+		{next, "rate_limit_exceeded"},
+		{`{"type":"response.create","model":"openai/initial","previous_response_id":"resp_local","store":true,"input":"more"}`, "response.incomplete"},
+		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`, "response.completed"},
+		{`{"type":"response.create","model":"openai/shared","input":"independent"}`, "rate_limit_exceeded"},
+		// Only a refusal of resp_other itself releases its preference for B.
+		{other, "export the saved conversation"},
+		{other, "response.completed"},
+		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_saved","input":"return"}`, "response.completed"},
+	} {
+		before := session.Upstream()
+		h.handleResponseCreate(session, headers, []byte(turn.frame))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), turn.want)
+		if i == 2 {
+			require.Same(t, before, session.Upstream())
+			owner, stored := bifrost.SessionStateString(store, bifrost.SessionStateKey(ctx, "response", "resp_saved"))
+			require.True(t, stored, "a length-limited reply can still be continued on another connection")
+			require.Contains(t, owner, "key-a")
+		}
+	}
+	_, local := bifrost.SessionStateString(store, bifrost.SessionStateKey(ctx, "response", "resp_local"))
+	require.False(t, local, "a socket-only ID must not enter the shared store")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a", "Bearer sk-a", "Bearer sk-b", "Bearer sk-b", "Bearer sk-b", "Bearer sk-a", "Bearer sk-a"}, fake.wsAuth)
+	require.Empty(t, fake.httpBodies)
+}
+
+func TestResponsesWSPrewarmReleasesAdmission(t *testing.T) {
+	fake := &fakeOpenAIResponses{refuseSocket: true}
+	allowed := &allowedKeysPlugin{ids: []string{"key-a"}, billed: new([]string)}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
+		cfg.LLMPlugins = []schemas.LLMPlugin{allowed}
+	})
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","generate":false}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), "unsupported_transport")
+	require.Len(t, *allowed.billed, 1)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Empty(t, fake.httpBodies)
+}
+
+func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
+	for _, tc := range []struct{ name, reply, want string }{
+		{"disconnect", "", "upstream_connection_error"},
+		{"socket reference", `{"type":"error","status":400,"error":{"code":"invalid_encrypted_content","message":"Could not read the previous turn"}}`, "export the saved conversation"},
+		{"top-level receipt", `{"type":"error","error":{"code":"invalid_encrypted_content"},"id":"job","output":[{"type":"mcp_call","status":"completed","output":"receipt-18"}]}`, "receipt-18"},
+		{"receipt", `{"type":"response.failed","error":{"code":"invalid_encrypted_content"},"response":{"status":"failed","output":[{"type":"mcp_call","status":"completed","output":"receipt-17"}]}}`, "receipt-17"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{replies: []string{tc.reply}}
+			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"previous_response_id":"resp_previous","input":"submit"}`))
+			msg := awaitTerminalWSMessage(t, relayed)
+			require.Contains(t, msg, tc.want)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsBodies, 1)
+			require.Contains(t, fake.wsBodies[0], `"store":false`)
+			require.Empty(t, fake.httpBodies)
+		})
+	}
 }
 
 // TestResponsesWSHealsUnverifiableEncryptedReasoning covers a turn that replays reasoning another
@@ -705,15 +1202,11 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 // not model only survives as an extra param, which is not sent without the
 // passthrough flag.
 func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
-	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","access_programs":{"cyber":"daybreak_blue"}}`)
-	var event schemas.WebSocketResponsesEvent
-	if err := sonic.Unmarshal(message, &event); err != nil {
-		t.Fatal(err)
-	}
-	req, err := (&WSResponsesHandler{}).convertEventToRequest(&event)
-	if err != nil {
-		t.Fatal(err)
-	}
+	message := []byte(`{"type":"response.create","model":"openai/gpt-6-sol","input":"hi","fallbacks":["openai/other"],"access_programs":{"cyber":"daybreak_blue"},"prompt_cache_key":"prefix","include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`)
+	h := &WSResponsesHandler{config: &lib.Config{}}
+	req, _, err := h.decodeResponsesEvent(message)
+	require.NoError(t, err)
+	require.Equal(t, []schemas.Fallback{{Provider: schemas.OpenAI, Model: "other"}}, req.Fallbacks)
 	params, err := sonic.Marshal(req.Params)
 	if err != nil {
 		t.Fatal(err)
@@ -721,11 +1214,8 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	if !strings.Contains(string(params), `"access_programs":{"cyber":"daybreak_blue"}`) {
 		t.Errorf("access_programs lost on the HTTP bridge: %s", params)
 	}
-	extras, err := extractExtraParams(message, wsResponsesKnownFields)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := extras["access_programs"]; ok {
-		t.Errorf("access_programs must be typed, not an extra param")
-	}
+	require.Empty(t, req.Params.ExtraParams)
+	require.Contains(t, string(params), `"prompt_cache_key":"prefix"`)
+	require.Contains(t, string(params), `"reasoning.encrypted_content"`)
+	require.Contains(t, string(params), `"persistent":{"deadline":"24h"}`)
 }

@@ -72,6 +72,7 @@ func (c *Controller) flushDiagnostics() {
 type healthSummary struct {
 	eligible, unavailable int
 	degraded, recovering  bool
+	signal                string
 }
 
 func (s *healthSummary) add(state string, unavailable bool) {
@@ -98,7 +99,7 @@ func (s healthSummary) state() string {
 	}
 }
 
-func (c *Controller) providerHealthStateLocked(provider schemas.ModelProvider, model string, keys []schemas.Key, now time.Time) string {
+func (c *Controller) providerHealthLocked(provider schemas.ModelProvider, model string, keys []schemas.Key, now time.Time) healthSummary {
 	var health healthSummary
 	for _, key := range keys {
 		if key.Enabled != nil && !*key.Enabled || !c.supports(provider, key, model) {
@@ -108,10 +109,19 @@ func (c *Controller) providerHealthStateLocked(provider schemas.ModelProvider, m
 		state := "unknown"
 		if r := c.routes[id]; r != nil {
 			state = c.stateLocked(r, now)
+			if state == "degraded" && health.signal != "error_rate" {
+				health.signal = r.degradation()
+			}
 		}
 		health.add(state, c.weightLocked(id, now) == 0)
 	}
-	return health.state()
+	if health.unavailable > 0 {
+		health.signal = "some_keys"
+		if health.unavailable == health.eligible {
+			health.signal = "all_keys"
+		}
+	}
+	return health
 }
 
 // A released whole-key incident can outlive several model observations. Use
@@ -208,7 +218,7 @@ func (c *Controller) reconcileCooldowns(ctx context.Context) error {
 				}
 				state = c.stateLocked(r, now)
 			} else if keys, ok := catalogs[id.Provider]; id.KeyID == "" && ok {
-				state = c.providerHealthStateLocked(id.Provider, id.Model, keys, now)
+				state = c.providerHealthLocked(id.Provider, id.Model, keys, now).state()
 			}
 			if state == source.State || state != "recovering" && state != "degraded" {
 				continue // Elapsed time alone never proves healthy or releases a hold.

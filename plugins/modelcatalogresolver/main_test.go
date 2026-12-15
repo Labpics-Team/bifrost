@@ -194,6 +194,35 @@ func TestResolveProviderFromCatalog(t *testing.T) {
 	})
 }
 
+// A client may learn a model name before the next list-models poll.
+// The WebSocket default still passes through both provider restrictions.
+func TestWebSocketUnlistedModel(t *testing.T) {
+	catalog := testCatalog()
+	catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"blocked"}}, {ID: "limited", Models: schemas.WhiteList{"old-model"}}})
+	catalog.UpsertLive(schemas.OpenAI, "openai-key", true, []string{"shared-model", "solo-model"})
+	for _, tc := range []struct {
+		model       string
+		restriction schemas.BifrostContextKey
+		want        schemas.ModelProvider
+	}{
+		{"new-model", "", schemas.OpenAI},
+		{"new-model", schemas.BifrostContextKeyRoutingAllowedProviders, ""},
+		{"new-model", schemas.BifrostContextKeyGovernanceRoutingAllowedProviders, ""},
+		{"blocked", "", ""},
+		{"shared-model", schemas.BifrostContextKeyRoutingAllowedProviders, schemas.Anthropic},
+	} {
+		ctx := newTestContext()
+		ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.WebSocketResponsesRequest)
+		ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
+		if tc.restriction != "" {
+			ctx.SetValue(tc.restriction, []schemas.ModelProvider{schemas.Anthropic})
+		}
+		if provider, _ := ResolveProviderFromCatalog(ctx, catalog, tc.model); provider != tc.want {
+			t.Errorf("%s under %s resolved to %q, want %q", tc.model, tc.restriction, provider, tc.want)
+		}
+	}
+}
+
 // TestPreRequestHook pins what the resolver does to a request. A model named without a provider is
 // given the picked provider, and when the caller set no fallbacks of their own, every other candidate
 // becomes a fallback for the same model. A provider the caller named, a passthrough request and the

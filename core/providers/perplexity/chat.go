@@ -280,12 +280,11 @@ func (response *PerplexityChatResponse) ToBifrostChatResponse(model string) *sch
 	}
 
 	bifrostResponse := &schemas.BifrostChatResponse{
-		ID:      response.ID,
-		Model:   model,
-		Object:  response.Object,
-		Created: response.Created,
-		ExtraFields: schemas.BifrostResponseExtraFields{
-		},
+		ID:            response.ID,
+		Model:         model,
+		Object:        response.Object,
+		Created:       response.Created,
+		ExtraFields:   schemas.BifrostResponseExtraFields{},
 		SearchResults: response.SearchResults,
 		Videos:        response.Videos,
 		Citations:     response.Citations,
@@ -302,6 +301,14 @@ func (response *PerplexityChatResponse) ToBifrostChatResponse(model string) *sch
 			PromptTokens:     response.Usage.PromptTokens,
 			CompletionTokens: response.Usage.CompletionTokens,
 			TotalTokens:      response.Usage.TotalTokens,
+		}
+
+		// A malformed optional breakdown must not discard a completed answer.
+		if raw := response.Usage.PromptTokensDetails; len(raw) != 0 {
+			var details *schemas.ChatPromptTokensDetails
+			if schemas.Unmarshal(raw, &details) == nil {
+				usage.PromptTokensDetails = details
+			}
 		}
 
 		// Map Perplexity-specific usage details to CompletionTokensDetails

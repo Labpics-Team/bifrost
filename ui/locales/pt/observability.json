@@ -148,7 +148,8 @@
 			"newest": "Mais recentes primeiro",
 			"oldest": "Mais antigos primeiro",
 			"attention": "Atenção primeiro",
-			"longest": "Mais longos primeiro"
+			"longest": "Mais longos primeiro",
+			"shortest": "Mais curtos primeiro"
 		},
 		"filterFields": {
 			"provider": "Provedor",
@@ -172,8 +173,29 @@
 			"transient": "Falha temporária do provedor",
 			"unknown": "Falha desconhecida",
 			"timeout": "Tempo de espera esgotado",
-			"cancelled": "Solicitação cancelada"
-		}
+			"cancelled": "Solicitação cancelada",
+			"all_keys": "Falha de todas as chaves",
+			"some_keys": "Falha de algumas chaves",
+			"error_rate": "Taxa de erros acima do limite",
+			"latency": "Latência muito acima do normal",
+			"performance": "Latência ou taxa de erros elevada"
+		},
+		"checkAccess": "Verificar chave ou cota",
+		"noAction": "Nenhuma ação necessária",
+		"everyModel": "todos os modelos",
+		"needsAttention": "Requerem atenção",
+		"medianResolution": "Mediana do tempo de resolução",
+		"longestOngoing": "Mais longo em andamento",
+		"ongoing": "Em curso",
+		"allTime": "Todo o período",
+		"keyHeld": "Chave retida",
+		"lowerScore": "Pontuação reduzida",
+		"routeFailed": "Rota indisponível",
+		"routeDegraded": "Rota degradada",
+		"outOf": "de",
+		"stillOpen": "em curso",
+		"confirmedResolved": "resolvidos",
+		"checkCount": "Verificações"
 	},
 	"labels": {
 		"total": "Total",

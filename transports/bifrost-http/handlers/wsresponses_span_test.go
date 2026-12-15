@@ -149,7 +149,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -167,32 +167,14 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	// Pre-pin the upstream to the session so the native path reuses it (matching
-	// provider + key) instead of dialing through the pool.
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the turn")
 
 	select {
@@ -257,7 +239,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -275,30 +257,14 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the failed turn")
 
 	select {
@@ -361,7 +327,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: inferenceSetupAccount{url: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -382,30 +348,14 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 		sessions:     bfws.NewSessionManager(10),
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
-	require.NoError(t, err)
-
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
 	clientConn, _, err := websocket.DefaultDialer.Dial(clientURL, nil)
 	require.NoError(t, err)
 
 	session := bfws.NewSession(clientConn)
-	session.SetUpstream(upConn)
 	defer session.Close()
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-realtime",
-		Input: []schemas.ResponsesMessage{{
-			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
-		}},
-	}
-	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
-
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := runNativeTurn(t, h, session)
 	require.True(t, handled, "native WS path should have handled the stalled turn")
 
 	select {
@@ -419,4 +369,21 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	assert.Equal(t, "gpt-realtime", capture.model, "errored llm.call span must carry the request model")
 	assert.Equal(t, schemas.SpanStatusError, capture.status, "stalled turn must end the llm.call span with error status")
 	assert.Equal(t, 504, capture.statusCode, "errored llm.call span must carry the upstream status code")
+}
+
+func runNativeTurn(t *testing.T, h *WSResponsesHandler, session *bfws.Session) bool {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(nil, time.Time{})
+	defer ctx.Cancel()
+	frame := []byte(`{"type":"response.create","model":"openai/gpt-realtime","input":"hello"}`)
+	req, wire, err := h.decodeResponsesEvent(frame)
+	require.NoError(t, err)
+	var handled bool
+	stream, failure := h.client.ResponsesStreamWithTransport(ctx, req, func(ctx *schemas.BifrostContext, hooks *bifrost.WSStreamHooks) bool {
+		handled = h.tryNativeWSUpstream(session, ctx, hooks, wire)
+		return handled
+	})
+	require.Nil(t, failure)
+	require.Nil(t, stream)
+	return handled
 }

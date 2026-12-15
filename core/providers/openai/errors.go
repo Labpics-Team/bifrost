@@ -1,16 +1,117 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
 // ErrorConverter is a function that converts provider-specific error responses to BifrostError.
 type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
+
+// A damaged result must not turn a provider acknowledgement into an
+// apparently empty stream, eligible for another POST on a different route.
+func unreadableResponsesResult(data []byte) *schemas.BifrostError {
+	result := gjson.ParseBytes(data)
+	for _, payload := range []gjson.Result{result.Get("response"), result} {
+		if id := payload.Get("id"); id.Exists() || payload.Get("output").Exists() || payload.Get("item").Exists() || payload.Get("delta").Exists() {
+			return providerUtils.UnreadableGenerationResult(id.Str)
+		}
+	}
+	return nil
+}
+
+// ResponsesFailure normalizes an unsuccessful Responses object for observers.
+// A reply with an ID may already represent work. Reporting the failure must
+// not cause the request to be sent again.
+func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostError {
+	if reply == nil {
+		return nil
+	}
+	if reply.Error == nil && (reply.Status == nil ||
+		*reply.Status != schemas.ResponsesResponseStatusFailed && *reply.Status != schemas.ResponsesResponseStatusCancelled) {
+		return nil
+	}
+	return responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply})
+}
+
+// ResponsesStreamFailure reports the terminal error even when the response
+// also carries work that must be delivered to the caller.
+func ResponsesStreamFailure(event *schemas.BifrostResponsesStreamResponse) *schemas.BifrostError {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		return responsesStreamError(event)
+	default:
+		return ResponsesFailure(event.Response)
+	}
+}
+
+// IsResponsesRefusal recognizes a protocol rejection before any output.
+// A receipt can accompany the error on the event itself, even under a
+// field the typed decoder doesn't know. Inspect only the two error events.
+func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
+	if (event.Type != schemas.ResponsesStreamResponseTypeFailed && event.Type != schemas.ResponsesStreamResponseTypeError) || event.Response.HasCommittedOutput() {
+		return false
+	}
+	frame := gjson.ParseBytes(data)
+	bare := frame.IsObject()
+	frame.ForEach(func(name, value gjson.Result) bool {
+		switch name.Str {
+		case "type", "error", "response", "code", "message", "param", "status", "status_code", "headers", "metadata", "sequence_number", "event_id", "request_id":
+		case "usage":
+			var usage schemas.ResponsesResponseUsage
+			bare = json.Unmarshal([]byte(value.Raw), &usage) == nil && !(&schemas.BifrostResponsesResponse{Usage: &usage}).HasCommittedOutput()
+		default:
+			bare = value.Type == gjson.Null || value.IsArray() && value.Get("#").Int() == 0
+		}
+		return bare
+	})
+	return bare
+}
+
+// Keep only extensions. Reapplying the original frame after post-hooks
+// would resurrect fields a plugin edited or removed. On protocol errors
+// output may hold a receipt instead of the usual shell output structure.
+var responsesErrorKnownFields = func() map[string]bool {
+	fields := map[string]bool{"headers": true, "metadata": true, "request": true, "response_headers": true}
+	addJSONFieldNames(reflect.TypeOf(schemas.BifrostResponsesStreamResponse{}), fields)
+	delete(fields, "output")
+	return fields
+}()
+
+func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data []byte) (terminal bool, err *schemas.BifrostError) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if IsResponsesRefusal(event, data) {
+			return true, responsesStreamError(event)
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(data, &payload) == nil {
+			for key := range payload {
+				if responsesErrorKnownFields[strings.ToLower(key)] {
+					delete(payload, key)
+				}
+			}
+			if payload["output"] != nil {
+				event.Output = nil
+			}
+			if len(payload) != 0 {
+				event.ErrorPayload = payload
+			}
+		}
+		return true, nil
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
 
 // responsesStreamError converts either Responses API error event shape into
 // Bifrost's provider-error envelope. Responses-compatible services can report
@@ -68,6 +169,10 @@ func responsesStreamError(response *schemas.BifrostResponsesStreamResponse) *sch
 		}
 	}
 
+	// A filtered prompt says nothing about the health of the serving key.
+	if reply := response.Response; reply != nil && reply.StopReason != nil && *reply.StopReason == schemas.ResponsesResponseIncompleteReasonContentFilter {
+		bifrostErr.StatusCode = schemas.Ptr(fasthttp.StatusBadRequest)
+	}
 	applyStreamErrorStatus(bifrostErr)
 
 	if bifrostErr.Error.Message == "" {
@@ -112,7 +217,7 @@ func streamErrorStatus(field *schemas.ErrorField) int {
 	switch {
 	case matchesStreamErrorSignal(code, errType, "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "insufficient_quota"):
 		return fasthttp.StatusTooManyRequests
-	case matchesStreamErrorSignal(code, errType, "context_length_exceeded", "invalid_prompt", "invalid_request_error", "invalid_encrypted_content"):
+	case matchesStreamErrorSignal(code, errType, "context_length_exceeded", "invalid_prompt", "invalid_request_error", "invalid_encrypted_content", "previous_response_not_found", "conversation_not_found"):
 		return fasthttp.StatusBadRequest
 	}
 	// Unknown: the upstream failed and gave nothing to go on, which is what Bifrost

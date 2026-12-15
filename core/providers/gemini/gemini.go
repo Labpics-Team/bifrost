@@ -177,10 +177,13 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 		return nil, nil, latency, providerResponseHeaders, nil
 	}
 
+	if empty := providerUtils.CheckGenerationBody(body); empty != nil {
+		return nil, nil, latency, providerResponseHeaders, empty
+	}
+
 	// Parse Gemini's response
-	var geminiResponse GenerateContentResponse
 	pt, ph := providerUtils.StartResponseParseSpan(ctx)
-	umErr := sonic.Unmarshal(body, &geminiResponse)
+	geminiResponse, umErr := decodeGeneration(body)
 	if pt != nil {
 		if umErr != nil {
 			pt.EndSpan(ph, schemas.SpanStatusError, "response parse failed")
@@ -189,7 +192,10 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 		}
 	}
 	if umErr != nil {
-		return nil, nil, latency, providerResponseHeaders, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr)
+		failure := generationError(ctx, body, geminiResponse, umErr, false)
+		if geminiResponse == nil {
+			return nil, nil, latency, providerResponseHeaders, failure
+		}
 	}
 
 	var rawResponse interface{}
@@ -199,7 +205,7 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 		}
 	}
 
-	return &geminiResponse, rawResponse, latency, providerResponseHeaders, nil
+	return geminiResponse, rawResponse, latency, providerResponseHeaders, nil
 }
 
 // listModelsByKey performs a list models request for a single key.
@@ -631,8 +637,14 @@ func HandleGeminiChatCompletionStream(
 		streamUsage := &schemas.BifrostLLMUsage{}
 		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, streamUsage)
 
+		var interrupted *schemas.BifrostError
 	readLoop:
 		for {
+			if interrupted != nil {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, interrupted, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
+				return
+			}
 			// If context was cancelled/timed out, let defer handle it
 			if ctx.Err() != nil {
 				return
@@ -664,15 +676,13 @@ func HandleGeminiChatCompletionStream(
 			geminiResponse, err := processGeminiStreamChunk(eventData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
-					// Handle API error
-					bifrostErr := toGeminiStreamBifrostError(err)
-					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
-					return
+				interrupted = generationError(ctx, eventData, geminiResponse, err, true)
+				if interrupted == nil {
+					logger.Warn("Failed to process chunk: %v", err)
 				}
-				logger.Warn("Failed to process chunk: %v", err)
-				continue
+				if geminiResponse == nil {
+					continue
+				}
 			}
 
 			// Track response ID and model
@@ -925,10 +935,13 @@ func (provider *GeminiProvider) responsesWithLargeResponseDetection(
 	wait()
 	fasthttp.ReleaseResponse(resp)
 
+	if empty := providerUtils.CheckGenerationBody(responseBody); empty != nil {
+		return nil, empty
+	}
+
 	// Normal parse-and-convert path
-	var geminiResponse GenerateContentResponse
 	pt, ph := providerUtils.StartResponseParseSpan(ctx)
-	unmarshalErr := sonic.Unmarshal(responseBody, &geminiResponse)
+	geminiResponse, unmarshalErr := decodeGeneration(responseBody)
 	if pt != nil {
 		if unmarshalErr != nil {
 			pt.EndSpan(ph, schemas.SpanStatusError, "response parse failed")
@@ -937,7 +950,10 @@ func (provider *GeminiProvider) responsesWithLargeResponseDetection(
 		}
 	}
 	if unmarshalErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, unmarshalErr)
+		failure := generationError(ctx, responseBody, geminiResponse, unmarshalErr, false)
+		if geminiResponse == nil {
+			return nil, failure
+		}
 	}
 	ct, ch := providerUtils.StartResponseConvertorSpan(ctx)
 	bifrostResponse := geminiResponse.ToResponsesBifrostResponsesResponse()
@@ -1193,7 +1209,13 @@ func HandleGeminiResponsesStream(
 		streamUsage := &schemas.BifrostLLMUsage{}
 		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, streamUsage)
 
+		var interrupted *schemas.BifrostError
 		for {
+			if interrupted != nil {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, interrupted, jsonBody, nil, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
+				return
+			}
 			// If context was cancelled/timed out, let defer handle it
 			if ctx.Err() != nil {
 				return
@@ -1225,15 +1247,13 @@ func HandleGeminiResponsesStream(
 			geminiResponse, err := processGeminiStreamChunk(eventData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
-					// Handle API error
-					bifrostErr := toGeminiStreamBifrostError(err)
-					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
-					return
+				interrupted = generationError(ctx, eventData, geminiResponse, err, true)
+				if interrupted == nil {
+					logger.Warn("Failed to process chunk: %v", err)
 				}
-				logger.Warn("Failed to process chunk: %v", err)
-				continue
+				if geminiResponse == nil {
+					continue
+				}
 			}
 
 			// Track usage metadata from the latest chunk
@@ -1859,9 +1879,7 @@ func HandleGeminiSpeechStream(
 			geminiResponse, err := processGeminiStreamChunk(jsonData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
-					// Handle API error
-					bifrostErr := toGeminiStreamBifrostError(err)
+				if bifrostErr := generationError(ctx, jsonData, geminiResponse, err, true); bifrostErr != nil {
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, logger, postHookSpanFinalizer)
 					return
@@ -2151,8 +2169,7 @@ func (provider *GeminiProvider) TranscriptionStream(ctx *schemas.BifrostContext,
 			geminiResponse, err := processGeminiStreamChunk(jsonData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
-					bifrostErr := toGeminiStreamBifrostError(err)
+				if bifrostErr := generationError(ctx, jsonData, geminiResponse, err, true); bifrostErr != nil {
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
@@ -3475,28 +3492,66 @@ func (provider *GeminiProvider) BatchDelete(ctx *schemas.BifrostContext, keys []
 	return nil, lastError
 }
 
-// processGeminiStreamChunk processes a single chunk from Gemini streaming response
-func processGeminiStreamChunk(jsonData []byte) (*GenerateContentResponse, error) {
+// Both buffered and streamed generations can carry work alongside an
+// error. Keep it in the original converter, including its tool-call state.
+func decodeGeneration(jsonData []byte) (*GenerateContentResponse, error) {
+	var response GenerateContentResponse
+	if err := sonic.Unmarshal(jsonData, &response); err != nil && !providerUtils.RecoverGeneration(jsonData, &response, &response.UsageMetadata, "modelVersion", "usageMetadata") {
+		return nil, err
+	}
 	// Error chunks are rare; avoid a second decode in the common path.
 	if bytes.Contains(jsonData, []byte(`"error"`)) {
-		var errorResp GeminiGenerationError
-		if err := sonic.Unmarshal(jsonData, &errorResp); err == nil && errorResp.Error != nil {
-			return nil, &GeminiStreamAPIError{Err: errorResp.Error}
+		var failure GeminiGenerationError
+		if err := sonic.Unmarshal(jsonData, &failure); err != nil {
+			message := providerUtils.GetJSONField(jsonData, "error.message").String()
+			if message == "" {
+				message = "Malformed Gemini API error"
+			}
+			failure.Error = &GeminiGenerationErrorStruct{Code: fasthttp.StatusBadGateway, Message: message}
 		}
-		var errorCheck map[string]interface{}
-		if err := sonic.Unmarshal(jsonData, &errorCheck); err == nil {
-			if errValue, hasError := errorCheck["error"]; hasError {
-				return nil, fmt.Errorf("gemini api error: %v", errValue)
+		if failure.Error != nil {
+			err := &GeminiStreamAPIError{Err: failure.Error}
+			for _, c := range response.Candidates {
+				if c != nil && (c.Content != nil && len(dropEmptyGeminiParts(c.Content.Parts)) > 0 || c.ContinuationToken != "" || c.TokenCount > 0) {
+					return &response, err
+				}
+			}
+			if response.UsageMetadata != nil && response.UsageMetadata.CandidatesTokenCount > 0 {
+				return &response, err
+			}
+			return nil, err
+		}
+	}
+	return &response, nil
+}
+
+func processGeminiStreamChunk(data []byte) (*GenerateContentResponse, error) {
+	response, err := decodeGeneration(data)
+	if response != nil && err != nil {
+		for _, c := range response.Candidates {
+			if c != nil {
+				c.FinishReason = ""
 			}
 		}
 	}
+	return response, err
+}
 
-	var geminiResponse GenerateContentResponse
-	if err := sonic.Unmarshal(jsonData, &geminiResponse); err != nil {
-		return nil, fmt.Errorf("failed to parse Gemini stream response: %v", err)
+func generationError(ctx *schemas.BifrostContext, data []byte, response *GenerateContentResponse, err error, stream bool) *schemas.BifrostError {
+	if _, ok := err.(*GeminiStreamAPIError); !ok {
+		if providerUtils.GetJSONField(data, "candidates").Exists() {
+			return providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(data, "responseId").String())
+		}
+		if stream {
+			return nil // skip an unparseable line with no generation, as before
+		}
+		return providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
-
-	return &geminiResponse, nil
+	failure := toGeminiStreamBifrostError(err)
+	if response != nil {
+		ctx.SetValue(providerUtils.PartialGenerationError, failure)
+	}
+	return failure
 }
 
 func shouldSkipInlineDataForStreamingContext(ctx *schemas.BifrostContext) bool {

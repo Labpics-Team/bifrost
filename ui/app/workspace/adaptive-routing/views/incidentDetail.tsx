@@ -112,7 +112,7 @@ export function IncidentDetail({
 								<dl className="grid grid-cols-2 gap-4 text-sm">
 									{(
 										[
-											["cause", <IncidentCause key="cause" cause={incident.failure_class} />],
+											["cause", <IncidentCause key="cause" cause={incident.failure_class} incident={incident} />],
 											["scope", t(`adaptiveRouting.incidentScopes.${incident.scope}`)],
 											["key", incident.key_name || incident.key_id || "—"],
 											["opened", date(incident.opened_at)],

@@ -45,8 +45,12 @@ The dashboard shows observed provider/model/key health, first-response latency,
 in-flight attempts and held credentials. The displayed key score uses the same
 calculation as key selection against the observed usable peers for that model.
 A request can narrow its eligible pool, so its selection can use a different
-peer baseline. **Incidents** shows durable problems and their lifecycle: opening, holds, real
-checks, recovery, confirmed resolution and configuration changes. Each event
+peer baseline.
+
+**Incidents** opens on the last seven days. The counts, median time to
+resolution and longest ongoing incident cover the whole filtered result.
+Only confirmed resolutions contribute to the median. Cause records the
+observation that opened the incident. Status follows its lifecycle. Each event
 can link to the native request log that supplied the observation. The existing LLM request logs
 retain provider decisions through Bifrost's normal logging policy.
 
@@ -83,22 +87,16 @@ If the key catalog cannot be read, health is unknown: that lookup failure alone
 does not prune an explicit fallback or redirect a named provider.
 Explicit caller/rule key pins and direct credentials retain their native
 precedence. Core owns the retry budget and native SessionAffinity owns binding
-updates. Its adaptive decorator
-rejects a binding only for a confirmed credential or model refusal, or an
-ineligible grant. Temporary failures from other traffic do not displace a
-session before its own attempt. Generated fallback chains retain its eligible
-route so native affinity can select it. A known portable typed request can retry
-its bound key once after a temporary rate limit when the wait fits, then release
-the preference if the limit persists. An active session with signed or encrypted history or a
-reference to stored state keeps its placement. Its own request can recheck
-the bound key once a hold is due. A failed continuation neither moves nor
-refreshes the binding. See [session affinity](/providers/session-affinity#key-level).
-Adaptive routing adds no second retry loop.
-An unused recovery reservation is released for other traffic. Explicit pins
-remain a separate native choice.
+updates. Observations from other traffic cannot displace an eligible session before
+its own attempt. A key refusal can use the normal sibling pool on the same
+route. After a temporary refusal, an untried key can serve a later turn
+without moving the stored history to a different provider.
+See [session affinity](/providers/session-affinity#key-level).
 
 With adaptive key selection on, errors have the strongest influence, then
-first-response latency relative to eligible peers and current load. Static key
+first-response latency and current load. Latency uses the stronger of the
+slowdowns against a route's own baseline and its eligible peers. The same
+delay affects each choice once. Static key
 weights apply when adaptive key selection is off; transient health alone does
 not override that mode. An eligible native session binding can be followed in
 either mode, ahead of ordinary key selection. Both
@@ -117,7 +115,7 @@ chooses the primary by weight. A slightly slower provider can still serve new
 sessions. First-response latency is compared across providers for the requested
 model. Each provider contributes the average health of its usable keys.
 Held keys stay out of this average. A partial failure remains visible in incidents.
-Adaptive key selection also excludes keys in cooldown. With static key
+A cooldown defers to keys still accepting work. With static key
 selection, the average follows configured weights because a key in cooldown
 can still receive traffic. If all unheld weights are zero, each unheld key
 has equal weight.
@@ -129,9 +127,9 @@ their own active attempts. A larger key count implies no extra quota.
 The request's own fallbacks keep their order and generated alternatives
 follow in descending health order. Key selection runs within the chosen provider.
 
-When all eligible directions have zero ordinary weight, an unnamed request
-still has a native primary attempt. Its last-resort selection uses the same
-distinction between possible capacity and confirmed refusals as key selection.
+When every eligible choice has refused its latest request, a temporary
+failure elsewhere may have cleared. New work can reach that key or provider
+before the cooldown ends. Confirmed access refusals remain a last resort.
 The effective native key-pool policy (including configured-weight mode) still
 applies inside each provider. Due checks keep their priority. The all-failed
 choice does not generate additional failing fallbacks or redirect an explicitly
@@ -145,8 +143,8 @@ credential remains bound to the originating provider.
 
 A transient failure excludes a key for a short cooldown. When that wait ends,
 the key returns to Recovering with a reduced ordinary traffic share, without
-counting a success or changing its observed metrics. Held keys remain excluded
-until a real check or an explicit release resolves the hold.
+counting a success or changing its observed metrics. Held keys yield to healthier choices for new work. A bound session or the
+last eligible route can still use one.
 
 A due hold gets a single real checking request when native session affinity
 has not chosen a healthy route and key. A healthy binding is not sacrificed

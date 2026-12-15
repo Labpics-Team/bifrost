@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -48,6 +49,147 @@ func TestAdaptiveRateLimitsKeepNativeAttemptsEligible(t *testing.T) {
 		t.Fatalf("rate limits created holds/checks or changed the credential refusal: %v", probes)
 	}
 	t.Logf("200 native attempts, no waits or gateway refusals: %v, priority checks: %v", counts, probes)
+}
+
+// Count useful work over successive changes in capacity. A temporary
+// failure on A clears just as B starts refusing traffic. Both have refused
+// their latest attempt, so waiting on A would waste a whole window.
+func TestAdaptiveSustainedCapacityThroughRecovery(t *testing.T) {
+	for _, scope := range []string{"key", "provider", "keyless"} {
+		t.Run(scope, func(t *testing.T) {
+			c, now := providerController()
+			a, b := routeID{"p1", "m", "a"}, routeID{"p1", "m", "b"}
+			switch scope {
+			case "provider":
+				b.Provider = "p2"
+				for range 3 {
+					observe(c, a.Provider, "m", "b", responseError(503))
+				}
+				observe(c, b.Provider, "m", "a", responseError(429))
+			case "keyless":
+				c.keyless = func(schemas.ModelProvider) bool { return true }
+				a.KeyID, b.Provider, b.KeyID = "", "p2", ""
+			}
+			for range 3 {
+				observe(c, a.Provider, "m", a.KeyID, responseError(503))
+			}
+			observe(c, b.Provider, "m", b.KeyID, responseError(429))
+			pick := func(ctx *schemas.BifrostContext) routeID {
+				if scope == "key" {
+					k, err := c.SelectKey(ctx, testKeys, "p1", "m")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return routeID{"p1", "m", k.ID}
+				}
+				req := routeRequest("")
+				if err := c.Route(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				p, _, _ := req.GetRequestFields()
+				if p == b.Provider {
+					return b
+				}
+				if p != a.Provider {
+					t.Fatalf("unavailable provider %s", p)
+				}
+				return a
+			}
+			for window := range 8 {
+				const size = 100
+				served := 0
+				for i := range size {
+					// Permute the same evenly spaced draws in every window.
+					c.draw = func() float64 { return (float64(i*37%size) + 0.5) / size }
+					ctx := testContext()
+					id := pick(ctx)
+					var err *schemas.BifrostError
+					if (id == a) == (window%2 == 0) {
+						served++
+					} else {
+						err = responseError(429)
+					}
+					*now = now.Add(25 * time.Millisecond)
+					observeWithContext(c, ctx, id.Provider, "m", id.KeyID, err)
+					ctx.Cancel()
+				}
+				if served <= size/2 {
+					t.Fatalf("window %d served %d/%d, failed to beat an even split", window, served, size)
+				}
+			}
+		})
+	}
+}
+
+// Compare identical work to a stratified, health-blind split. Each virtual
+// completion updates the real selector. Do not compare CI wall clock times.
+func TestAdaptiveUsefulThroughput(t *testing.T) {
+	for _, size := range []int{1, 2, 3, 5} {
+		keys := make([]schemas.Key, size)
+		for i := range keys {
+			keys[i] = schemas.Key{ID: string(rune('a' + i)), Weight: 1}
+		}
+		for _, slow := range []bool{false, true} {
+			rng := rand.New(rand.NewPCG(42, uint64(size)))
+			c, now := testController()
+			// A window has enough capacity on one key alone. During a
+			// slowdown the others still serve, but take longer to do it.
+			const demand = 120
+			var earlyLoss, lateLoss int
+			for window := range size * 2 {
+				good := keys[window%size].ID
+				useful := 0
+				start := *now
+				for i, x := range rng.Perm(demand) {
+					c.draw = func() float64 { return (float64(x) + 0.5) / demand }
+					ctx := testContext()
+					key, err := c.SelectKey(ctx, keys, "p", "m")
+					if err != nil {
+						t.Fatal(err)
+					}
+					a := c.BeginProviderAttempt(ctx, schemas.ProviderAttemptInfo{Provider: "p", Model: "m", Key: key, KeyID: key.ID})
+					latency := time.Millisecond
+					if key.ID != good && slow {
+						latency *= 8
+					}
+					*now = now.Add(latency)
+					if key.ID == good || slow {
+						useful++
+						a.Observe(&schemas.BifrostResponse{}, nil)
+					} else {
+						if i < demand/3 {
+							earlyLoss++
+						}
+						if i >= demand*2/3 {
+							lateLoss++
+						}
+						a.Observe(nil, responseError(429))
+					}
+					a.End()
+					ctx.Cancel()
+				}
+				even := demand / size
+				elapsed := now.Sub(start)
+				evenTime := time.Duration(even+8*(demand-even)) * time.Millisecond
+				t.Logf("%d keys slow=%t best=%s: %d/%d served in %s, even split %d first choices", size, slow, good, useful, demand, elapsed, even)
+				switch {
+				case size == 1:
+					if useful != demand || elapsed != evenTime {
+						t.Fatal("the sole healthy key lost capacity")
+					}
+				case slow:
+					if useful != demand || elapsed >= evenTime {
+						t.Fatalf("healthy capacity or latency advantage lost (even split %s)", evenTime)
+					}
+				case useful <= even:
+					t.Fatalf("did not recover capacity after %s became available", good)
+				}
+			}
+			if lateLoss > 0 && lateLoss >= earlyLoss {
+				t.Fatalf("%d keys: lost %d requests early and %d late after capacity changes", size, earlyLoss, lateLoss)
+			}
+		}
+	}
 }
 
 func TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess(t *testing.T) {
@@ -131,6 +273,50 @@ func TestAdaptiveSharesTrafficAcrossUsableProviders(t *testing.T) {
 	share("persistent rate limits", 1, 10)
 }
 
+// A slowdown observed by both baselines must have the same effect as
+// the same slowdown observed by one. Sweep the selector, not the formula.
+func TestAdaptiveLatencyCountsOnce(t *testing.T) {
+	for _, keyless := range []bool{false, true} {
+		for _, factor := range []float64{2, 4, 9} {
+			share := func(own, peer float64) int {
+				c, _ := providerController()
+				c.keyless = func(schemas.ModelProvider) bool { return keyless }
+				ids := []string{"a", "b"}
+				if keyless {
+					ids = []string{""}
+				}
+				for _, id := range ids {
+					for _, provider := range []schemas.ModelProvider{"p1", "p2"} {
+						observe(c, provider, "m", id, nil)
+						r := c.routes[routeID{provider, "m", id}]
+						if provider == "p1" {
+							r.LatencyMS, r.BaselineLatencyMS = 100*factor, own
+						} else {
+							r.LatencyMS, r.BaselineLatencyMS = peer, peer
+						}
+					}
+				}
+				n := 0
+				for i := range 40 {
+					c.draw = func() float64 { return (float64(i) + 0.5) / 40 }
+					req := routeRequest("")
+					if err := c.Route(testContext(), req); err != nil {
+						t.Fatal(err)
+					}
+					if p, _, _ := req.GetRequestFields(); p == "p1" {
+						n++
+					}
+				}
+				return n
+			}
+			own, peer, both := share(100, 100*factor), share(100*factor, 100), share(100, 100)
+			if own != peer || both != own || both <= 0 || both >= 20 {
+				t.Fatalf("keyless=%v factor=%v local=%d peer=%d both=%d", keyless, factor, own, peer, both)
+			}
+		}
+	}
+}
+
 func TestAdaptiveProviderWeightUsesLiveModelLoad(t *testing.T) {
 	c, now := providersWithLatencyGap("p2")
 	ctx := testContext()
@@ -191,8 +377,9 @@ func TestAdaptiveAllFailedDirectionsKeepNativeScope(t *testing.T) {
 				if err := c.Route(ctx, req); err != nil {
 					t.Fatal(err)
 				}
-				if p, _, f := req.GetRequestFields(); p != tc.want || len(f) != 0 {
-					t.Fatalf("native scope changed: %s %+v, want %s without inferred failing fallbacks", p, f, tc.want)
+				p, _, f := req.GetRequestFields()
+				if p != tc.want || len(f) != 0 {
+					t.Fatalf("native scope changed: %s %+v, want %s", p, f, tc.want)
 				}
 			}
 		})

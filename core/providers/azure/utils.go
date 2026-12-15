@@ -158,10 +158,8 @@ func isAzureResponsesStreamPreamble(response *schemas.BifrostResponsesStreamResp
 		return false
 	}
 	if result := response.Response; result != nil {
-		if result.Error != nil || result.IncompleteDetails != nil ||
-			result.CompletedAt != nil || len(result.Output) > 0 ||
-			len(result.SearchResults) > 0 || len(result.Videos) > 0 ||
-			len(result.Citations) > 0 || len(result.ProviderExtraFields) > 0 {
+		if result.HasCommittedOutput() || result.Error != nil || result.IncompleteDetails != nil ||
+			result.CompletedAt != nil || len(result.ProviderExtraFields) > 0 {
 			return false
 		}
 		if result.Status != nil && *result.Status != "queued" &&

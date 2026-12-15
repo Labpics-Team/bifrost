@@ -361,7 +361,41 @@ func completeRequest(
 		respOwned = false
 		return nil, latency, providerResponseHeaders, nil
 	}
-	return body, latency, providerResponseHeaders, nil
+	return body, latency, providerResponseHeaders, providerUtils.CheckGenerationBody(body)
+}
+
+// Do not turn an error-only envelope into an empty message, or retry a
+// message just because the provider misreported a counter.
+func messageResult(ctx *schemas.BifrostContext, body []byte, response *AnthropicMessageResponse, err *schemas.BifrostError) *schemas.BifrostError {
+	if err != nil {
+		if !providerUtils.GetJSONField(body, "content").Exists() {
+			return err
+		}
+		if !providerUtils.RecoverGeneration(body, response, &response.Usage, "model", "usage") {
+			return providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(body, "id").String())
+		}
+	}
+	if bytes.Contains(body, []byte(`"error"`)) {
+		var failure AnthropicError
+		if sonic.Unmarshal(body, &failure) == nil && failure.Error != nil {
+			err := &schemas.BifrostError{StatusCode: schemas.Ptr(streamErrorStatus(failure.Error.Type)),
+				Error: &schemas.ErrorField{Message: failure.Error.Message, Type: &failure.Error.Type}}
+			if len(response.Content) == 0 {
+				return err
+			}
+			ctx.SetValue(providerUtils.PartialGenerationError, err)
+		}
+	}
+	return nil
+}
+
+func recoverMessageEvent(data []byte, event *AnthropicStreamEvent) bool {
+	var usage *AnthropicUsage
+	if providerUtils.RecoverGeneration(data, event, &usage, "message.model", "message.usage") && event.Message != nil {
+		event.Message.Usage = usage
+		return true
+	}
+	return providerUtils.RecoverGeneration(data, event, &event.Usage, "model", "usage")
 }
 
 // listModelsByKey performs a list models request for a single key.
@@ -685,6 +719,7 @@ func HandleAnthropicChatCompletionRequest(
 	defer ReleaseAnthropicMessageResponse(response)
 
 	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, response, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, config.ShouldSendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, config.ShouldSendBackRawResponse))
+	bifrostErr = messageResult(ctx, responseBody, response, bifrostErr)
 	if bifrostErr != nil {
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, config.ShouldSendBackRawRequest, config.ShouldSendBackRawResponse, latency)
 	}
@@ -1266,7 +1301,14 @@ func HandleAnthropicChatCompletionStreaming(
 			parseStart := time.Now()
 			umErr := sonic.Unmarshal([]byte(eventData), &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
-			if umErr != nil {
+			if umErr != nil && !recoverMessageEvent(eventDataBytes, &event) {
+				if providerUtils.GetJSONField(eventDataBytes, "message.content.0").Exists() || providerUtils.GetJSONField(eventDataBytes, "content_block").Exists() || providerUtils.GetJSONField(eventDataBytes, "delta").Exists() {
+					normalizeUsage()
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					failure := providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(eventDataBytes, "message.id").String())
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+					return
+				}
 				logger.Warn("Failed to parse message_start event: %v", umErr)
 				continue
 			}
@@ -1429,6 +1471,12 @@ func HandleAnthropicChatCompletionStreaming(
 			response, bifrostErr, isLastChunk := event.ToBifrostChatCompletionStream(ctx, structuredOutputToolName, streamState)
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
+				if event.Message != nil && len(event.Message.Content) != 0 {
+					ctx.SetValue(providerUtils.PartialGenerationError, bifrostErr)
+					if !providerUtils.SendInterruptedResult(ctx, postHookRunner, responseChan, postHookSpanFinalizer, event.Message.ToBifrostChatResponse(ctx), nil) {
+						bifrostErr = providerUtils.UnreadableGenerationResult(event.Message.ID)
+					}
+				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
@@ -1594,6 +1642,7 @@ func HandleAnthropicResponsesRequest(
 	defer ReleaseAnthropicMessageResponse(response)
 
 	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, response, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, config.ShouldSendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, config.ShouldSendBackRawResponse))
+	bifrostErr = messageResult(ctx, responseBody, response, bifrostErr)
 	if bifrostErr != nil {
 		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, config.ShouldSendBackRawRequest, config.ShouldSendBackRawResponse, latency)
 	}
@@ -1946,7 +1995,14 @@ func HandleAnthropicResponsesStream(
 			parseStart := time.Now()
 			umErr := sonic.Unmarshal([]byte(eventData), &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
-			if umErr != nil {
+			if umErr != nil && !recoverMessageEvent(eventDataBytes, &event) {
+				if providerUtils.GetJSONField(eventDataBytes, "message.content.0").Exists() || providerUtils.GetJSONField(eventDataBytes, "content_block").Exists() || providerUtils.GetJSONField(eventDataBytes, "delta").Exists() {
+					normalizeBilledUsage()
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					failure := providerUtils.UnreadableGenerationResult(providerUtils.GetJSONField(eventDataBytes, "message.id").String())
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, failure, responseChan, logger, postHookSpanFinalizer)
+					return
+				}
 				logger.Warn("Failed to parse message_start event: %v", umErr)
 				continue
 			}
@@ -2030,6 +2086,16 @@ func HandleAnthropicResponsesStream(
 				// If context was cancelled/timed out, let defer handle it
 				if ctx.Err() != nil {
 					return
+				}
+				if event.Message != nil && len(event.Message.Content) != 0 {
+					ctx.SetValue(providerUtils.PartialGenerationError, bifrostErr)
+					state := schemas.AcquireChatToResponsesStreamState()
+					defer schemas.ReleaseChatToResponsesStreamState(state)
+					state.SequenceNumber = chunkIndex
+					state.HasEmittedCreated = chunkIndex > 0
+					if !providerUtils.SendInterruptedResult(ctx, postHookRunner, responseChan, postHookSpanFinalizer, event.Message.ToBifrostChatResponse(ctx), state) {
+						bifrostErr = providerUtils.UnreadableGenerationResult(event.Message.ID)
+					}
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)

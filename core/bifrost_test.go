@@ -6461,7 +6461,7 @@ func TestExecuteRequestWithRetries_StopsAfterInjectedToolRan(t *testing.T) {
 // The first turn can run a tool without emitting any client-visible text.
 // A later failure must stop the chain even when that turn ran on a fallback.
 func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
-	var actions, reserveHits atomic.Int32
+	var actions, reserveHits, interrupted atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		stream := gjson.GetBytes(body, "stream").Bool()
@@ -6475,6 +6475,26 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 				return
 			}
 			writeJSON(w, 200, `{"id":"c2","object":"chat.completion","model":"reserve","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		case "interrupted":
+			if interrupted.Add(1) > 3 {
+				writeJSON(w, 503, `{"error":{"message":"unexpected turn"}}`)
+				return
+			}
+			if stream {
+				// Some relays do not repeat output_item.done in the terminal frame.
+				sseHandler(
+					`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc1","type":"function_call","status":"in_progress","call_id":"call_1","name":"increment","arguments":""}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc1","type":"function_call","status":"incomplete","call_id":"call_1","name":"increment","arguments":"{}"}}`,
+					`{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+				)(w, r)
+				return
+			}
+			if strings.Contains(r.URL.Path, "responses") {
+				writeJSON(w, 200, `{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"interrupted"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"receipt"}]},{"type":"function_call","call_id":"call_1","name":"increment","arguments":"{}"}]}`)
+				return
+			}
+			writeJSON(w, 200, `{"choices":[{"index":0,"message":{"role":"assistant","content":"receipt","tool_calls":[{"id":"call_1","type":"function","function":{"name":"increment","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"error":{"code":"server_error","message":"interrupted"}}`)
 		case "action":
 			if gjson.GetBytes(body, `messages.#(role=="tool")`).Exists() {
 				writeJSON(w, 503, `{"error":{"message":"failed after action","type":"server_error"}}`)
@@ -6501,6 +6521,32 @@ func TestFallbackStopsAfterInjectedToolRan(t *testing.T) {
 		actions.Add(1)
 		return "done", nil
 	}, schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "increment"}}))
+
+	t.Run("interruption before action", func(t *testing.T) {
+		ctx := sessionCtx("interrupted")
+		defer ctx.Cancel()
+		req := scenarioRequest(schemas.OpenAI, "interrupted", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "reserve"}})
+		reply, err := client.ChatCompletionRequest(ctx, req)
+		require.Nil(t, err)
+		require.Equal(t, "receipt", chatMessageText(firstChatMessage(reply)))
+		require.Equal(t, "error", *reply.Choices[0].FinishReason)
+		require.Nil(t, firstChatMessage(reply).ChatAssistantMessage)
+		response, err := client.ResponsesRequest(ctx, req.ToResponsesRequest())
+		require.Nil(t, err)
+		require.Equal(t, "failed", *response.Status)
+		require.Len(t, response.Output, 1)
+		chunks, err := client.ResponsesStreamRequest(ctx, req.ToResponsesRequest())
+		require.Nil(t, err, "attempts=%d actions=%d", interrupted.Load(), actions.Load())
+		var terminal *schemas.BifrostResponsesStreamResponse
+		for chunk := range chunks {
+			terminal = chunk.BifrostResponsesStreamResponse
+		}
+		require.Equal(t, int32(3), interrupted.Load())
+		require.Zero(t, actions.Load())
+		require.NotNil(t, terminal)
+		require.Equal(t, schemas.ResponsesStreamResponseTypeIncomplete, terminal.Type)
+		require.Zero(t, reserveHits.Load())
+	})
 
 	for _, stream := range []bool{false, true} {
 		for _, primary := range []string{"action", "unavailable"} {
@@ -6673,7 +6719,7 @@ func (u *scenarioUpstream) serve(w http.ResponseWriter, r *http.Request) {
 			serveMidStreamFailure(w, body.Model)
 			return
 		}
-		if reply.status == 0 || reply.status == http.StatusOK {
+		if reply.status == 0 || reply.status == http.StatusOK && reply.body == "" {
 			if body.Stream {
 				serveStream(w, body.Model)
 				return
@@ -7502,9 +7548,8 @@ func TestScenarioDirectKeyGoesOnlyToTheFirstProvider(t *testing.T) {
 	})
 }
 
-// A portable session turn gives its key one rate-limit retry, then tries an eligible sibling
-// before changing providers. The session follows the key that serves. An independent request
-// has no affinity to preserve and moves to a sibling after the first refusal.
+// The warm key gets the first attempt. Its own rate limit yields to a sibling
+// before changing providers, with the same retry budget as a cold request.
 func TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -7524,14 +7569,14 @@ func TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback(t *testing.T) {
 	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
 		t.Fatalf("a sibling should serve before the provider fallback: %+v", info)
 	}
-	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1, "sk-b1": 0})
+	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-" + info.Key: 1, "sk-b1": 0})
 	if u.count("sk-a2")+u.count("sk-a3") != 1 {
 		t.Fatal("the portable turn should be served by one sibling")
 	}
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
 	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", info.Key)
 
-	// Without a session the same rate limit needs no same-key retry on A.
+	// Without a session the same rate limit takes the same number of calls.
 	u.clearHits()
 	served, err = scenarioChat(client, sessionCtx(""), "", "m")
 	requireServed(t, served, err, provA)
@@ -7558,7 +7603,7 @@ func TestScenarioBoundKeyRateLimitSpillsWithoutProviderFallback(t *testing.T) {
 	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
 		t.Fatalf("an eligible sibling should rescue the turn: %+v", info)
 	}
-	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1})
+	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-" + info.Key: 1})
 	if u.count("sk-a2")+u.count("sk-a3") != 1 {
 		t.Fatal("the portable turn should be served by one sibling")
 	}

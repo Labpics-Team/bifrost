@@ -155,7 +155,7 @@ func (s *injectedChatStream) onChunk(resp *schemas.BifrostChatResponse, final bo
 	// An interrupted generation may carry a partial call, even alongside valid
 	// JSON for another call. Preserve the provider terminal state and do not run
 	// tools or open another model turn after it.
-	interrupted := s.finish != nil && (*s.finish == string(schemas.BifrostFinishReasonLength) || *s.finish == "content_filter")
+	interrupted := schemas.InterruptedChatFinish(s.finish)
 	if !interrupted && len(injected) > 0 && s.depth < s.set.maxDepth {
 		s.more = true
 		s.usage = schemas.MergeBifrostLLMUsage(s.usage, s.turnUsage)
@@ -938,14 +938,33 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 		turnUsage = ev.Response.Usage.ToBifrostLLMUsage()
 	}
 	s.usage = schemas.MergeBifrostLLMUsage(s.usage, turnUsage)
-	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 && s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
-		s.more = true
-		if s.set.callerAgentMode && s.sentCall {
-			s.pendingClient = ev
-		}
-		return nil
-	}
+	// The terminal frame can omit outputs already sent in output_item.done.
+	// An unfinished call in either place cannot authorize another turn.
 	s.more = false
+	if ev.Type == schemas.ResponsesStreamResponseTypeCompleted && len(s.injected) > 0 {
+		// Caller actions are visible but never part of the automatic replay.
+		replay := schemas.BifrostResponsesResponse{Output: s.replay}
+		caller := schemas.BifrostResponsesResponse{Output: s.output}
+		if ev.Response.ToolCallsInterrupted() || replay.ToolCallsInterrupted() || s.sentCall && caller.ToolCallsInterrupted() {
+			emits := s.finishTurn(ev, s.set.callerAgentMode && s.sentCall)
+			last := emits[len(emits)-1].event
+			if last.Response.Error != nil {
+				last.Type = schemas.ResponsesStreamResponseTypeFailed
+				last.Response.Status = schemas.Ptr(schemas.ResponsesResponseStatusFailed)
+			} else {
+				last.Type = schemas.ResponsesStreamResponseTypeIncomplete
+				last.Response.Status = schemas.Ptr(schemas.ResponsesResponseStatusIncomplete)
+			}
+			return emits
+		}
+		if s.depth < s.set.maxDepth && (s.set.callerAgentMode || !s.sentCall) {
+			s.more = true
+			if s.set.callerAgentMode && s.sentCall {
+				s.pendingClient = ev
+			}
+			return nil
+		}
+	}
 	return s.finishTurn(ev, s.set.callerAgentMode && s.sentCall)
 }
 
@@ -981,24 +1000,12 @@ func (s *injectedResponsesStream) emitAgentResults(template *schemas.BifrostResp
 	s.nextIndex++
 	id := "msg_" + uuid.NewString()
 	part := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: text}
-	emptyPart := part
-	emptyPart.Text = new("")
 	item := schemas.ResponsesMessage{
 		ID: &id, Type: new(schemas.ResponsesMessageTypeMessage), Status: new("completed"),
 		Role:    new(schemas.ResponsesInputMessageRoleAssistant),
 		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{part}},
 	}
-	added := item
-	added.Status = new("in_progress")
-	added.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}
-	events := []schemas.BifrostResponsesStreamResponse{
-		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, Item: &added},
-		{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, ItemID: &id, ContentIndex: new(0), Part: &emptyPart},
-		{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, ItemID: &id, ContentIndex: new(0), Delta: text},
-		{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, ItemID: &id, ContentIndex: new(0), Text: text},
-		{Type: schemas.ResponsesStreamResponseTypeContentPartDone, ItemID: &id, ContentIndex: new(0), Part: &part},
-		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, Item: &item},
-	}
+	events := responsesItemEvents(item)
 	emits := make([]responsesEmit, 0, len(events))
 	for i := range events {
 		events[i].ExtraFields = template.ExtraFields
@@ -1006,6 +1013,37 @@ func (s *injectedResponsesStream) emitAgentResults(template *schemas.BifrostResp
 	}
 	s.output = append(s.output, item)
 	return emits
+}
+
+// A generated summary and a local answer expose the same item lifecycle.
+func responsesItemEvents(item schemas.ResponsesMessage) []schemas.BifrostResponsesStreamResponse {
+	done := schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, Item: &item}
+	if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeMessage || item.Content == nil {
+		return []schemas.BifrostResponsesStreamResponse{done}
+	}
+	parts := item.Content.ContentBlocks
+	if text := item.Content.ContentStr; text != nil {
+		parts = []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: text}}
+	}
+	added := item
+	added.Status = new("in_progress")
+	added.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}
+	events := []schemas.BifrostResponsesStreamResponse{{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, Item: &added}}
+	for i, part := range parts {
+		empty := part
+		isText := part.Type == schemas.ResponsesOutputMessageContentTypeText && part.Text != nil
+		if isText {
+			empty.Text = new("")
+		}
+		events = append(events, schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, ItemID: item.ID, ContentIndex: &i, Part: &empty})
+		if isText {
+			events = append(events,
+				schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, ItemID: item.ID, ContentIndex: &i, Delta: part.Text},
+				schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, ItemID: item.ID, ContentIndex: &i, Text: part.Text})
+		}
+		events = append(events, schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartDone, ItemID: item.ID, ContentIndex: &i, Part: &part})
+	}
+	return append(events, done)
 }
 
 func (s *injectedResponsesStream) finishAgentTurn(calls []schemas.ChatAssistantMessageToolCall, results []*schemas.ChatMessage) []clientEmit {

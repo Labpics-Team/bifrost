@@ -87,6 +87,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 	req.SetProvider(selected)
+	req.PrimaryInferred = !pinned
 
 	// The catalog had no usable provider and key selection is bypassed: the selection is the
 	// integration's own provider, not a catalog option, and it gets no catalog fallbacks.
@@ -214,6 +215,16 @@ func resolveFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.Model
 		return "", nil
 	}
 	providers := catalog.GetProvidersForModel(model)
+	// Preserve the Responses socket's native default when a new model
+	// isn't listed yet. A rule or an actual catalog match always wins.
+	// Use the normal provider restrictions below and select a key as usual.
+	if len(providers) == 0 && ctx != nil && ctx.Value(schemas.BifrostContextKeyHTTPRequestType) == schemas.WebSocketResponsesRequest {
+		integration, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
+		if p := integrationTypeToDefaultProvider[integration]; p != "" && len(catalog.KeysAllowingModel(p, model)) > 0 {
+			providers = []schemas.ModelProvider{p}
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelInfo, fmt.Sprintf("Model %s is unlisted; trying the WebSocket default %s", model, p))
+		}
+	}
 	if len(providers) == 0 {
 		// Logged because this is one of only two ways the resolver can leave
 		// req.Provider empty, and the caller sees the same generic "could not auto

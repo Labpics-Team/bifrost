@@ -204,6 +204,68 @@ test.describe("Provider Key Management", () => {
     await expect(submit).toBeDisabled();
   });
 
+  test("a stationary click deletes only the selected key", async ({ page, request }) => {
+    const marker = `single-selection-${Date.now()}`;
+    importedKeyMarkers.push(marker);
+    const names = [`${marker}-1`, `${marker}-2`];
+    const created = await request.post(openAIKeysPath, {
+      data: { keys: names.map(name => ({ name, value: `synthetic-${name}`, models: [marker], weight: 1, enabled: false })) },
+    });
+    await expect(created).toBeOK();
+    const list = async () => {
+      const response = await request.get(openAIKeysPath);
+      await expect(response).toBeOK();
+      const { keys }: { keys: { id: string; name: string }[] } = await response.json();
+      return keys.filter(key => names.includes(key.name));
+    };
+    const original = await list();
+    expect(original).toHaveLength(2);
+    await page.reload();
+    await page.getByTestId("provider-key-search").fill(marker);
+    const rows = page.getByTestId("select-provider-key");
+    const all = page.getByTestId("select-all-provider-keys");
+    await expect(rows).toHaveCount(2);
+    const lower = rows.last();
+    const label = await lower.getAttribute("aria-label");
+    const target = original.find(key => label === `Select ${key.name}`)!;
+    expect(target).toBeDefined();
+    await rows.first().press("Space");
+    await expect(rows.first()).toBeChecked();
+    await expect(lower).not.toBeChecked();
+    await lower.click({ modifiers: ["Shift"] });
+    await expect(all).toBeChecked();
+    await all.click();
+    await expect(rows.first()).not.toBeChecked();
+    await expect(lower).not.toBeChecked();
+    await lower.scrollIntoViewIfNeeded();
+    const before = (await lower.boundingBox())!;
+    await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2);
+    await page.mouse.down();
+    try {
+      await expect(page.getByTestId("delete-provider-keys")).toBeVisible();
+      expect(await lower.boundingBox()).toEqual(before);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(lower).toBeChecked();
+    await expect(rows.first()).not.toBeChecked();
+    await expect(all).toHaveAttribute("aria-checked", "mixed");
+    await page.getByTestId("delete-provider-keys").click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText(target.name);
+    const logs = new URL((await dialog.getByRole("link").getAttribute("href"))!, page.url());
+    expect(logs.pathname).toBe("/workspace/logs");
+    expect(Object.fromEntries(logs.searchParams)).toMatchObject({
+      providers: "openai", selected_key_ids: target.id, period: "24h", grouped: "true", polling: "false",
+    });
+    await expect(dialog).not.toContainText(original.find(key => key.id !== target.id)!.name);
+    const sent = page.waitForRequest(req => req.method() === "DELETE" && new URL(req.url()).pathname === openAIKeysPath);
+    await page.getByTestId("submit-provider-key-delete").click();
+    expect((await sent).postDataJSON()).toEqual({ key_ids: [target.id] });
+    await expect(rows).toHaveCount(1);
+    expect(await list()).toEqual(original.filter(key => key.id !== target.id));
+  });
+
   test("imports, selects, edits and deletes a hundred keys as a batch", async ({ page }) => {
     const marker = `bulk-browser-test-${Date.now()}`;
     importedKeyMarkers.push(marker);

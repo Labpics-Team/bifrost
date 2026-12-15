@@ -4865,6 +4865,8 @@ func TestNeutralReasoningSnapshotCoversEveryField(t *testing.T) {
 func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) reflect.Value {
 	t.Helper()
 	switch field.Type {
+	case reflect.TypeOf(json.RawMessage{}):
+		return reflect.ValueOf(json.RawMessage(fmt.Sprintf(`{"variant":%d}`, variant)))
 	case reflect.TypeOf((*string)(nil)):
 		return reflect.ValueOf(new(fmt.Sprintf("%s-%d", field.Name, variant)))
 	case reflect.TypeOf((*int)(nil)):

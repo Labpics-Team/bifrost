@@ -520,6 +520,7 @@ const (
 	BifrostContextKeySessionID                           BifrostContextKey = "bifrost-session-id"                         // string session ID for the request (session stickiness)
 	BifrostContextKeySessionTTL                          BifrostContextKey = "bifrost-session-ttl"                        // time.Duration session TTL for the request (session stickiness)
 	BifrostContextKeyOpencodeSession                     BifrostContextKey = "bifrost-opencode-session"                   // string (resolved x-opencode-session value, namespaced per virtual key ID; set once per request by the egress transport for the OpenCode provider family - DO NOT SET MANUALLY)
+	BifrostContextKeyWebSocketPreference                 BifrostContextKey = "bifrost-websocket-preference"               // WebSocketKeyPreference for a single turn
 	BifrostContextKeySessionAffinity                     BifrostContextKey = "bifrost-session-affinity"                   // bool: whether the request lets its session decide where it goes (default true)
 	BifrostContextKeyMCPExtraHeaders                     BifrostContextKey = "bifrost-mcp-extra-headers"                  // map[string][]string (these headers are forwarded only to the MCP while tool execution if they are in the allowlist of the MCP client)
 	BifrostContextKeyMCPLogID                            BifrostContextKey = "bifrost-mcp-log-id"                         // string (unique UUID for each MCP tool log entry - set per goroutine by agent executor - DO NOT SET THIS MANUALLY)
@@ -783,6 +784,16 @@ const (
 // routing decision.
 const LoadBalancerMetadataPrefix = "bifrost_alb_"
 
+// WebSocketKeyPreference describes the last turn of one connection.
+// Caller pins and the current eligible pool always take precedence.
+type WebSocketKeyPreference struct {
+	KeyID          string
+	RefusedOn      *string // session reference of the refused turn, empty for an unplaced turn
+	OtherModel     bool
+	SocketOnly     *Route // previous_response_id refers to this live connection
+	RequestedModel string // before resolving a socket-only response's alias
+}
+
 // KeyAttemptRecord captures the outcome of a single request attempt within executeRequestWithRetries.
 // One record is appended per attempt regardless of whether the key changed between attempts.
 //
@@ -902,6 +913,8 @@ type Fallback struct {
 // NOTE: Bifrost Request is submitted back to pool after every use so DO NOT keep references to this struct after use, especially in go routines.
 type BifrostRequest struct {
 	RequestType RequestType
+	// Like Fallback.Inferred, follows a catalog choice if affinity moves it behind another route.
+	PrimaryInferred bool `json:"-"`
 
 	ListModelsRequest            *BifrostListModelsRequest
 	ModelRetrieveRequest         *BifrostModelRetrieveRequest
@@ -1554,6 +1567,31 @@ func (r *BifrostMCPRequest) GetToolArguments() interface{} {
 }
 
 //* Response Structs
+
+// InterruptedChatFinish reports a partial turn, even if a tool's
+// arguments happen to parse. Other providers can signal "stop" or omit
+// the finish reason on an otherwise complete tool call.
+func InterruptedChatFinish(reason *string) bool {
+	return reason != nil && (*reason == "error" || *reason == string(BifrostFinishReasonLength) || *reason == "content_filter" || *reason == "guardrail_intervened")
+}
+
+// ToolCallsInterrupted keeps partial output visible without executing it.
+func (r *BifrostResponsesResponse) ToolCallsInterrupted() bool {
+	if r == nil {
+		return false
+	}
+	if r.Error != nil || r.IncompleteDetails != nil || InterruptedChatFinish(r.StopReason) ||
+		r.Status != nil && *r.Status != "" && *r.Status != ResponsesResponseStatusCompleted {
+		return true
+	}
+	for _, item := range r.Output {
+		if item.Type != nil && (*item.Type == ResponsesMessageTypeFunctionCall || *item.Type == ResponsesMessageTypeCustomToolCall) &&
+			item.Status != nil && *item.Status != "" && *item.Status != ResponsesResponseStatusCompleted {
+			return true
+		}
+	}
+	return false
+}
 
 // BifrostResponse represents the complete result from any bifrost request.
 type BifrostResponse struct {

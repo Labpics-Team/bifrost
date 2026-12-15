@@ -36,12 +36,25 @@ test('real requests produce durable incidents and native request logs across res
   })
   const incidents = async () => (await (await page.request.get(`${gateway}/api/adaptive-routing/incidents`)).json()) as AdaptiveRoutingIncidentPage
   const getIncident = async (id: string) => (await (await page.request.get(`${gateway}/api/adaptive-routing/incidents/${id}`)).json()).incident as AdaptiveRoutingIncident
+  // The provider decides when a transient limit has cleared, even with no other key for this model.
+  const calls = async () => (await (await page.request.get(`${fixtureURL}/_fixture/status`)).json()).requests
+  const before = (await calls()).length
+  for (const failure of [429, 0]) {
+    await page.request.post(`${fixtureURL}/_fixture/mode`, { data: { failure } })
+    const reply = await request(`limit-${failure}-${Date.now()}`, { model: 'openai/unavailable-model' })
+    expect(reply.status()).toBe(failure || 200)
+    if (!failure) expect((await reply.json()).choices[0].message.content).toBe('Fixture response')
+  }
+  expect((await calls()).slice(before)).toMatchObject([
+    { key: 'failure', status: 429, stream: false },
+    { key: 'failure', status: 200, stream: false },
+  ])
   const refusedId = `adaptive-refused-${Date.now()}`
-  await page.request.post(`${fixtureURL}/_fixture/mode`, { data: { failure: 429 } })
+  await page.request.post(`${fixtureURL}/_fixture/mode`, { data: { failure: 404 } })
   const refusal = await request(refusedId, {}, 'failure-key')
-  expect(refusal.status(), await refusal.text()).toBe(429)
-  await expect.poll(async () => (await incidents()).incidents.some(row => row.key_id === 'failure-key' && !row.closed_at)).toBeTruthy()
-  const incident = (await incidents()).incidents.find(row => row.key_id === 'failure-key' && !row.closed_at)!
+  expect(refusal.status(), await refusal.text()).toBe(404)
+  await expect.poll(async () => (await incidents()).incidents.some(row => row.key_id === 'failure-key' && row.model === 'test-model' && !row.closed_at)).toBeTruthy()
+  const incident = (await incidents()).incidents.find(row => row.key_id === 'failure-key' && row.model === 'test-model' && !row.closed_at)!
   expect(incident.first_request_id).toBe(refusedId)
   expect(incident.scope).toBe('key_model')
 
@@ -55,9 +68,10 @@ test('real requests produce durable incidents and native request logs across res
 
   await page.goto(`${gateway}/workspace/adaptive-routing/incidents?incident=${incident.id}`)
   await expect(page.getByTestId('adaptive-incident-detail')).toBeVisible()
-  await expect(page.getByTestId('adaptive-incident-row').filter({ hasText: 'Failure key' }).getByTestId('adaptive-incident-cause')).toHaveText('Rate limit reached')
-  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'Rate limit reached' })).toBeVisible()
+  await expect(page.getByTestId('adaptive-incident-row').filter({ hasText: /test-model.*Failure key/ }).getByTestId('adaptive-incident-cause')).toHaveText('No model access')
+  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'No model access' })).toBeVisible()
   await expect(page.getByTestId('adaptive-incident-events')).toContainText(/./)
+  await expect(page.getByTestId('adaptive-incident-metrics')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('durable-incident.png'), fullPage: true })
   await page.getByTestId('adaptive-incident-request').first().click()
   await expect(page.getByRole('tab', { name: /^Routing/ })).toBeVisible()
@@ -79,7 +93,7 @@ test('real requests produce durable incidents and native request logs across res
   await page.request.post(`${fixtureURL}/_fixture/mode`, { data: { failure: 0 } })
   await page.goto(`${gateway}/workspace/adaptive-routing`)
   const timeline = page.getByTestId('adaptive-routing-history')
-  await expect(timeline.getByTestId('adaptive-routing-history-incident').filter({ hasText: 'Failure key' })).toBeVisible()
+  await expect(timeline.getByTestId('adaptive-routing-history-incident').filter({ hasText: /Failure key.*test-model/ })).toBeVisible()
   await page.getByTestId('adaptive-routing-group').filter({ hasText: 'test-model' }).click()
   await expect(page.getByTestId('adaptive-routing-key').filter({ hasText: 'Failure key' })).toContainText('Held')
   await page.screenshot({ path: testInfo.outputPath('native-adaptive-dashboard.png'), fullPage: true, animations: 'disabled' })
@@ -93,7 +107,7 @@ test('real requests produce durable incidents and native request logs across res
   }
   const resolved = await getIncident(incident.id)
   expect(resolved.status).toBe('resolved')
-  expect(resolved.failure_class).toBe('rate_limit')
+  expect(resolved.failure_class).toBe('model_access')
   expect(resolved.resolved_at).toBeTruthy()
   expect(resolved.closed_at).toBeTruthy()
   await page.request.post(`${fixtureURL}/_fixture/restart`, { data: {}, timeout: 90_000 })
@@ -117,8 +131,8 @@ test('real requests produce durable incidents and native request logs across res
   }).toEqual({ key: 'healthy-key', name: 'Healthy key', explanation: expect.stringMatching(/explicit/i) })
   await page.goto(`${gateway}/workspace/adaptive-routing/incidents?incident=${incident.id}`)
   await expect(page.getByTestId('adaptive-incident-detail')).toContainText('Resolved')
-  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'Rate limit reached' })).toBeVisible()
-  await expect(page.getByTestId('adaptive-incident-event-cause').first()).toContainText('Rate limit reached')
+  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'No model access' })).toBeVisible()
+  await expect(page.getByTestId('adaptive-incident-event-cause').first()).toContainText('No model access')
   // Incident history survives the independent retention/deletion of request evidence.
   const deleted = await page.request.delete(`${gateway}/api/logs`, { data: { ids: [refusedId] } })
   expect(deleted.ok(), await deleted.text()).toBeTruthy()
@@ -126,8 +140,8 @@ test('real requests produce durable incidents and native request logs across res
   await expect(page.getByText('log not found', { exact: false }).first()).toBeVisible()
   await page.goto(`${gateway}/workspace/adaptive-routing/incidents?incident=${incident.id}`)
   await expect(page.getByTestId('adaptive-incident-detail')).toContainText('Resolved')
-  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'Rate limit reached' })).toBeVisible()
-  await expect(page.getByTestId('adaptive-incident-event-cause').first()).toContainText('Rate limit reached')
+  await expect(page.getByTestId('adaptive-incident-detail').locator('dd').filter({ hasText: 'No model access' })).toBeVisible()
+  await expect(page.getByTestId('adaptive-incident-event-cause').first()).toContainText('No model access')
   await page.setViewportSize({ width: 390, height: 844 })
   await page.screenshot({ path: testInfo.outputPath('incident-mobile.png'), fullPage: true, animations: 'disabled' })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy()
@@ -172,4 +186,137 @@ test('real requests produce durable incidents and native request logs across res
   expect((await keyStatus()).samples).toBe(failedStatus.samples + 1)
   expect(javascriptErrors).toEqual([])
   await testInfo.attach('runtime-receipt', { body: JSON.stringify({ refusedId, healthyId, streamId, incident: resolved, transient: cooldown, fixture: await (await page.request.get(`${fixtureURL}/_fixture/status`)).json() }, null, 2), contentType: 'application/json' })
+})
+
+test('a removed credential hands off intact history only before the answer starts', async ({ request }) => {
+  const status = async () => (await (await request.get(`${fixtureURL}/_fixture/status`)).json())
+  const { gateway, fixture } = await status()
+  expect(fixture).toBe('adaptive-routing')
+  expect(new URL(gateway).hostname).toBe('127.0.0.1')
+  const login = await request.post(`${gateway}/api/session/login`, { data: { username: 'adaptive-test', password: 'adaptive-test-password' } })
+  expect(login.ok()).toBeTruthy()
+
+  const model = 'backup/future-model'
+  const headers = { 'session-id': 'rotation-test' }
+  const input = [
+    { type: 'context_compaction', id: 'cmp_1', encrypted_content: 'previous-window' },
+    { type: 'configuration_update', reasoning: { effort: 'high' } },
+    { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'original-signature', status: 'completed' },
+    { type: 'function_call', id: 'fc_1', name: 'write', call_id: 'call_1', arguments: '{}', status: 'completed' },
+    { type: 'function_call_output', call_id: 'call_1', output: 'already done' },
+    { type: 'clock_call', id: 'c_1', call_id: 'call_2' },
+    { type: 'clock_call_output', id: 'co_1', call_id: 'call_2', output: '12:00' },
+    { type: 'message', role: 'user', content: 'continue' },
+  ]
+  const data = { model, input, include: ['reasoning.encrypted_content'], store: false, prompt_cache_key: 'stable', tools: [{ type: 'clock' }],
+    reasoning: { experimental: { persistent: { deadline: '24h' } } } }
+  const send = async (outcomes: string[], overrides = {}, fallbacks?: string[]) => {
+    const before = (await status()).requests.length
+    const mode = await request.post(`${fixtureURL}/_fixture/mode`, { data: { outcomes } })
+    expect(mode.ok()).toBeTruthy()
+    const reply = await request.post(`${gateway}/v1/responses`, { data: { ...data, ...overrides, fallbacks }, headers })
+    const calls = (await status()).requests.slice(before)
+    expect(calls.map((call: { outcome: string }) => call.outcome)).toEqual(outcomes)
+    for (const { body } of calls) {
+      expect(body).toMatchObject({ input, include: data.include, prompt_cache_key: 'stable', reasoning: data.reasoning, tools: data.tools, ...overrides })
+      expect(body.reasoning).not.toHaveProperty('effort')
+    }
+    return { reply, keys: calls.map((call: { key: string }) => call.key) }
+  }
+  const warm = await request.post(`${gateway}/v1/responses`, {
+    headers: { ...headers, 'x-bf-api-key-id': 'temporary-key' }, data: { model, input: 'start' },
+  })
+  expect(warm.ok(), await warm.text()).toBeTruthy()
+  expect((await send(['success'])).keys).toEqual(['temporary'])
+  const deleted = await request.delete(`${gateway}/api/providers/backup/keys/temporary-key`)
+  expect(deleted.ok(), await deleted.text()).toBeTruthy()
+
+  const resumed = await send(['reject', 'success'])
+  expect([...resumed.keys].sort()).toEqual(['left', 'right'])
+  expect((await resumed.reply.json()).output[0].content[0].text).toBe('continued safely')
+  const bound = resumed.keys[1]
+  // Reuse the actual output, including previous tool work, on each turn.
+  // Even an accepted response may report that the model removed context.
+  let previous = await resumed.reply.json()
+  let history = [...input]
+  for (let turn = 0; turn < 6; turn++) {
+    history = [...history, ...previous.output, { type: 'message', role: 'user', content: `step ${turn}` }]
+    const { reply, keys } = await send([turn === 2 ? 'transformed' : 'success'], { input: history })
+    expect(keys).toEqual([bound])
+    expect((await status()).requests.at(-1).body.input).toEqual(history)
+    previous = await reply.json()
+    expect(previous.output[0].content[0].text).toBe('continued safely')
+    expect(previous.usage.input_tokens_details.cached_tokens).toBe(1024)
+    if (turn === 2) {
+      expect(previous.input_transformations).toMatchObject([{ id: 'rs_1', action: 'removed', reason: 'prefix_mismatch' }])
+    }
+  }
+  // The same adapter and session can receive Chat between Responses turns.
+  const cache = { prompt_cache_key: data.prompt_cache_key, prompt_cache_retention: '24h' }
+  const beforeChat = (await status()).requests.length
+  const chat = await request.post(`${gateway}/v1/chat/completions`, {
+    headers, data: { model, messages: [{ role: 'user', content: 'next' }], ...cache },
+  })
+  expect((await chat.json()).choices[0].message.content).toBe('Fixture response')
+  expect((await status()).requests.slice(beforeChat)).toMatchObject([{ key: bound, body: cache }])
+  expect((await send(['success'])).keys).toEqual([bound])
+  const stored = await send(['missing', 'success'], { stream: true, previous_response_id: 'resp_prior' })
+  expect(stored.keys).toEqual([bound, resumed.keys[0]])
+  expect(await stored.reply.text()).toContain('continued safely')
+
+  const byParameter = await send(['no_access', 'success'], { previous_response_id: 'resp_prior' })
+  expect(new Set(byParameter.keys).size).toBe(2)
+  expect((await byParameter.reply.json()).output[0].content[0].text).toBe('continued safely')
+
+  const invalid = await send(['invalid'])
+  expect(invalid.reply.status()).toBe(400)
+  const refused = await send(['reject', 'reject'])
+  expect(new Set(refused.keys).size).toBe(2)
+  expect(refused.reply.status()).toBe(400)
+  expect((await refused.reply.json()).error).toMatchObject({ code: 'invalid_encrypted_content', message: expect.stringContaining('export') })
+  // A checkpoint needs this route. The same turn with inline history may
+  // use the caller's other model, with the original signature and tool result.
+  const backups = ['backup/other-model']
+  expect((await send(['reject', 'reject'], {}, backups)).reply.status()).toBe(400)
+  const inline = { input: input.slice(1) }
+  const checkpoint = { type: 'future_state', id: 'opaque_1', encrypted_content: 'previous-window', metadata: { frame: [1, 2] } }
+  expect((await send(['reject', 'reject'], { input: [checkpoint, ...inline.input] }, backups)).reply.status()).toBe(400)
+  const alternate = await send(['reject', 'reject', 'success'], inline, backups)
+  expect(alternate.keys.at(-1)).toBe('backup')
+  expect((await alternate.reply.json()).output[0].content[0].text).toBe('continued safely')
+  // The fixture's catalog describes test-model as a basic Chat model. The
+  // default compatibility plugin may adapt its request only on that attempt.
+  const adapted = await request.post(`${gateway}/v1/responses`, {
+    headers, data: { ...data, ...inline, model: 'backup/test-model' },
+  })
+  expect((await adapted.json()).extra_fields.dropped_compat_plugin_params).toEqual(expect.arrayContaining(['reasoning', 'tools']))
+  expect((await status()).requests.at(-1).body.input).toEqual(inline.input)
+  expect((await send(['success'], inline)).keys[0]).not.toBe('backup')
+  for (const outcome of ['empty', 'error', 'truncated']) {
+    const recovered = await send([outcome, 'success'], outcome === 'truncated' ? { stream: true } : {})
+    expect(await recovered.reply.text()).toContain('continued safely')
+  }
+  const unknown = await send(['unknown'], inline, backups)
+  expect(unknown.reply.status()).toBe(502)
+  expect(await unknown.reply.text()).toContain('before resubmitting')
+  const job = await send(['background'], { stream: true, background: true, store: true })
+  const pending = await job.reply.text()
+  expect(pending).toContain('resp_running')
+  expect(pending).not.toContain('response.completed')
+
+  for (const turn of [inline, { ...inline, stream: true }]) {
+    const receipt = await send(['receipt'], turn, backups)
+    const payload = await receipt.reply.text()
+    expect(payload).toContain('resp_17')
+    expect(payload).toContain('receipt-17')
+    expect(payload).toContain('server_error')
+    const unreadable = await send(['unreadable'], turn, backups)
+    expect(await unreadable.reply.text()).toContain('resp_17')
+  }
+
+  const partial = await send(['partial'], { stream: true })
+  const stream = await partial.reply.text()
+  expect(stream).toContain('continued safely')
+  expect(stream).not.toContain('response.completed')
+  expect(stream).toContain('invalid_encrypted_content')
 })

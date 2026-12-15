@@ -153,7 +153,7 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	attempts := slices.Clone(hits)
 	mu.Unlock()
 	t.Logf("binding after 429=%q; native wire=%+v", keyAfterRefusal, attempts)
-	want := []attempt{{"a", false}, {"a", true}, {"b", false}, {"a", true}}
+	want := []attempt{{"a", false}, {"a", true}, {"b", true}, {"b", false}, {"a", true}}
 	if got != nil || out != "history intact" || !slices.Equal(attempts, want) {
 		t.Fatalf("unchanged session retry did not resume with its original history (error %v)", got)
 	}
@@ -167,7 +167,7 @@ func TestTemporaryRateLimitPreservesResponsesSession(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(hits[len(attempts):], []attempt{{"a", true}}) {
+	if !slices.Equal(hits[len(attempts):], []attempt{{"a", true}, {"b", true}}) {
 		t.Fatalf("a refused replay must not be rewritten or repeated: %+v", hits[len(attempts):])
 	}
 }
@@ -181,7 +181,7 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		return err
 	}
 
-	t.Run("a successful fallback cannot substitute for a refused encrypted replay", func(t *testing.T) {
+	t.Run("a reference after a signature still needs its owner", func(t *testing.T) {
 		u := newScenarioUpstream(t)
 		kv := newMockKVStore()
 		router := &scenarioRouter{route: chainOf(provA, provB)}
@@ -195,11 +195,17 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		if bound == "" {
 			t.Fatal("fixture did not bind the primary's key")
 		}
-		u.reply("sk-"+bound, refusal)
+		u.reply("sk-a1", refusal)
+		u.reply("sk-a2", refusal)
 		u.clearHits()
-		err = submitReplay(client, sessionCtx("s"), "", "m")
+		req := newEncryptedReasoningRequest("synthetic-history").ResponsesRequest
+		req.Provider, req.Model = "", "m"
+		req.Input = append(req.Input, schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeItemReference), ID: schemas.Ptr("msg_stored"),
+		})
+		_, err = client.ResponsesRequest(sessionCtx("s"), req)
 		requireStatus(t, err, http.StatusTooManyRequests, "")
-		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
+		requireHits(t, u, map[string]int{"sk-a1": 1, "sk-a2": 1, "sk-b1": 0})
 		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
 		requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", bound)
 		u.heal("sk-" + bound)
@@ -208,28 +214,46 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		served, err = scenarioChat(client, sessionCtx("s"), "", "m")
 		requireServed(t, served, err, provA)
 		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
+
+		// Moving A in front of B must not promote the inferred C to a
+		// configured fallback. Inline history can use B with its original input.
+		router.setRoute(fixedRoute(
+			schemas.Fallback{Provider: provB, Model: "another"},
+			schemas.Fallback{Provider: provA, Model: "m"},
+			schemas.Fallback{Provider: "unused", Model: "m", Inferred: true},
+		))
+		for _, inferred := range []bool{false, true} {
+			inline := newEncryptedReasoningRequest("synthetic-history")
+			inline.ResponsesRequest.Provider, inline.ResponsesRequest.Model = "", "m"
+			ctx := sessionCtx("s")
+			defer ctx.Cancel()
+			if err := router.PreRequestHook(ctx, inline); err != nil {
+				t.Fatal(err)
+			}
+			inline.PrimaryInferred = inferred
+			if err := client.resolveSessionRoute(ctx, schemas.Route{Model: "m"}, inline); err != nil {
+				t.Fatal(err)
+			}
+			provider, _, fallbacks := inline.GetRequestFields()
+			if provider != provA || inferred && len(fallbacks) != 0 ||
+				!inferred && (len(fallbacks) != 1 || fallbacks[0].Provider != provB || fallbacks[0].Model != "another") {
+				t.Fatalf("signed input: inferred=%v primary %v backups %+v", inferred, provider, fallbacks)
+			}
+		}
 	})
 
-	for _, tc := range []struct {
-		name    string
-		primary []int
-		want    []string
-	}{
-		{"a permanent refusal of protected history does not start a walk", []int{http.StatusUnauthorized}, []string{"a"}},
-		{"the bound key's later 401 supersedes its 429", []int{http.StatusTooManyRequests, http.StatusUnauthorized}, []string{"a", "a"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client, hits := threeKeySessionClient(t, map[string][]int{
-				"a": tc.primary, "b": {http.StatusTooManyRequests}, "c": {http.StatusTooManyRequests},
-			}, nil)
-			err := submitReplay(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
-			requireStatus(t, err, http.StatusUnauthorized, "")
-			if !slices.Equal(*hits, tc.want) {
-				t.Fatalf("unexpected retry sequence %v, want %v", *hits, tc.want)
-			}
-			requireSessionState(t, client.kvStore, "s", SessionStateKindKey, schemas.OpenAI, "gpt-4", "key-a")
-		})
-	}
+	// Every credential is refused before execution. Walk each once on
+	// this route, without treating any of them as the new owner.
+	t.Run("all credentials rejected", func(t *testing.T) {
+		client, hits := threeKeySessionClient(t, map[string][]int{
+			"a": {http.StatusUnauthorized}, "b": {http.StatusUnauthorized}, "c": {http.StatusUnauthorized},
+		}, nil)
+		err := submitReplay(client, sessionCtx("s"), schemas.OpenAI, "gpt-4")
+		if err == nil || !slices.Equal(*hits, []string{"a", "b", "c"}) {
+			t.Fatalf("attempts=%v error=%v", *hits, err)
+		}
+		requireSessionState(t, client.kvStore, "s", SessionStateKindKey, schemas.OpenAI, "gpt-4", "key-a")
+	})
 }
 
 func TestSessionStoredContinuation(t *testing.T) {

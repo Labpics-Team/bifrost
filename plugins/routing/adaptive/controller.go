@@ -256,9 +256,16 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 	c.mu.Lock()
 	adaptive := c.config.load().RouteSelectionEnabled
 	baseline := 0.0
+	accepting := false
 	if adaptive {
 		for _, key := range keys {
-			if r := c.routes[routeID{provider, model, key.ID}]; r != nil && r.LatencyMS > 0 && c.weightLocked(r.routeID, now) > 0 && (baseline == 0 || r.LatencyMS < baseline) {
+			id := routeID{provider, model, key.ID}
+			if c.weightLocked(id, now) == 0 {
+				continue
+			}
+			r := c.routes[id]
+			accepting = accepting || r.accepting()
+			if r != nil && r.LatencyMS > 0 && (baseline == 0 || r.LatencyMS < baseline) {
 				baseline = r.LatencyMS
 			}
 		}
@@ -268,15 +275,12 @@ func (c *Controller) SelectKey(ctx *schemas.BifrostContext, keys []schemas.Key, 
 		if !adaptive {
 			return c.configuredWeightLocked(id, key.Weight, now)
 		}
+		if !accepting {
+			return c.lastResortScoreLocked(id, now)
+		}
 		return c.keyWeightLocked(id, now, baseline)
 	}
 	selected := weightedIndex(keys, weight, c.draw())
-	if selected < 0 && adaptive {
-		// If transient failures exhaust adaptive weight, try the configured
-		// weights without including a key that the provider refused.
-		adaptive = false
-		selected = weightedIndex(keys, weight, c.draw())
-	}
 	if selected < 0 {
 		var earliest *condition
 		unheld := 0
@@ -645,7 +649,7 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 		return "recovering"
 	case r.Samples == 0:
 		return "unknown"
-	case r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio:
+	case r.degradation() != "":
 		return "degraded"
 	}
 	return "healthy"

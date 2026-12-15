@@ -64,7 +64,7 @@ export default function Providers() {
 	const providerFormIsDirty = useAppSelector((state) => state.provider.isDirty);
 
 	const [showRedirectionDialog, setShowRedirectionDialog] = useState(false);
-	const [showDeleteProviderDialog, setShowDeleteProviderDialog] = useState(false);
+	const [deleteTarget, setDeleteTarget] = useState<ModelProvider>();
 	const [pendingRedirection, setPendingRedirection] = useState<string | undefined>(undefined);
 	const [showCustomProviderSheet, setShowCustomProviderSheet] = useState(false);
 	const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
@@ -129,12 +129,14 @@ export default function Providers() {
 		if (newSelectedProvider) {
 			dispatch(setSelectedProvider(newSelectedProvider));
 		}
+		let current = true;
 		getProvider(provider)
 			.unwrap()
 			.then((providerInfo) => {
-				dispatch(setSelectedProvider(providerInfo));
+				if (current) dispatch(setSelectedProvider(providerInfo));
 			})
 			.catch((err) => {
+				if (!current) return;
 				if (err.status === 404) {
 					dispatch(
 						setSelectedProvider({
@@ -155,6 +157,9 @@ export default function Providers() {
 					description: t("providers.getConfigError", { message: getErrorMessage(err) }),
 				});
 			});
+		return () => {
+			current = false;
+		};
 	}, [provider, isLoadingProviders]);
 
 	useEffect(() => {
@@ -256,16 +261,16 @@ export default function Providers() {
 
 	return (
 		<div className="flex h-full w-full min-w-0 flex-col gap-4 p-4 md:flex-row md:p-0">
-			<ConfirmDeleteProviderDialog
-				provider={selectedProvider!}
-				show={showDeleteProviderDialog}
-				onCancel={() => setShowDeleteProviderDialog(false)}
-				onDelete={() => {
-					const next = configuredProviders.filter((p) => p.name !== selectedProvider?.name)[0];
-					setProvider(next?.name ?? null);
-					setShowDeleteProviderDialog(false);
-				}}
-			/>
+			{deleteTarget && (
+				<ConfirmDeleteProviderDialog
+					provider={deleteTarget}
+					onCancel={() => setDeleteTarget(undefined)}
+					onDelete={() => {
+						if (provider === deleteTarget.name) setProvider(configuredProviders.find((p) => p.name !== deleteTarget.name)?.name ?? null);
+						setDeleteTarget(undefined);
+					}}
+				/>
+			)}
 			{migrationSession && (
 				<MigrationDialog
 					show
@@ -421,8 +426,8 @@ export default function Providers() {
 						<div className="text-muted-foreground text-sm">{t("providers.selectProvider")}</div>
 					</div>
 				)}
-				{!isLoadingProvider && selectedProvider && (
-					<ModelProviderConfig provider={selectedProvider} onRequestDelete={() => setShowDeleteProviderDialog(true)} />
+				{!isLoadingProvider && selectedProvider && selectedProvider.name === provider && (
+					<ModelProviderConfig provider={selectedProvider} onRequestDelete={() => setDeleteTarget(selectedProvider)} />
 				)}
 			</div>
 		</div>

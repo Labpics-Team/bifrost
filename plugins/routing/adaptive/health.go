@@ -42,11 +42,30 @@ func (r *route) latencyRatio(peerBaseline float64) float64 {
 	return ratio
 }
 
+// Keep the incident's opening signal, even after the route has recovered.
+func (r *route) degradation() string {
+	switch {
+	case r.ErrorRate > 0.05:
+		return "error_rate"
+	case r.latencyRatio(0) >= degradedLatencyRatio:
+		return "latency"
+	default:
+		return ""
+	}
+}
+
 func latencyFactor(ratio float64) float64 {
 	return 0.5 + 0.5/math.Sqrt(max(1, ratio))
 }
 
-// A transient cooldown excludes traffic only until its deadline. Expiry is not
+// A cooldown may defer to an untried route or one still accepting
+// work. Once every choice has refused, old failures cannot prove that
+// the most recently tried route is the only one with capacity.
+func (r *route) accepting() bool {
+	return r == nil || r.Consecutive == 0
+}
+
+// A transient cooldown defers traffic until its deadline. Expiry is not
 // a successful observation: the key stays recovering until real outcomes earn
 // back its share, even when restored from an older checkpoint.
 func (r *route) failed(now time.Time) bool {
@@ -60,11 +79,17 @@ func (r *route) recovering() bool {
 // Health is independent of current load. During recovery clean outcomes
 // earn back traffic without a second penalty for the preceding failures.
 func (r *route) healthScore(peerBaseline float64) float64 {
-	latency := latencyFactor(r.latencyRatio(peerBaseline))
-	if r.recovering() {
-		return latency * (0.1 + 0.18*float64(min(r.Recoveries, 5)))
+	return r.reliability() * latencyFactor(r.latencyRatio(peerBaseline))
+}
+
+func (r *route) reliability() float64 {
+	if r == nil {
+		return 1
 	}
-	return latency * math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
+	if r.recovering() {
+		return 0.1 + 0.18*float64(min(r.Recoveries, 5))
+	}
+	return math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
 }
 
 // Bound the effect of long streams so a fast refusal cannot outweigh
@@ -95,8 +120,8 @@ func (c *Controller) keyWeightLocked(id routeID, now time.Time, peerBaseline flo
 	return score
 }
 
-// lastResortScoreLocked describes usable evidence after ordinary health
-// selection has exhausted its pool. A temporary refusal does not establish
+// lastResortScoreLocked describes usable evidence when the whole pool
+// is refusing work. A temporary refusal does not establish
 // the same absence of capacity as a rejected credential or model. No hold
 // is released and no ordinary eligibility is granted by this calculation.
 func (c *Controller) lastResortScoreLocked(id routeID, now time.Time) float64 {
@@ -125,5 +150,5 @@ func (c *Controller) recoveryDueLocked(r *route, now time.Time) bool {
 	// Activity and caller cancellations do not refresh health evidence. An old
 	// checkpoint without an observation time has unknown age and may be checked.
 	return (r.LastObserved.IsZero() || now.Sub(r.LastObserved) >= recoveryInterval) &&
-		(r.recovering() || r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio)
+		(r.recovering() || r.degradation() != "")
 }

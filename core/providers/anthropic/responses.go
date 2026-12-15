@@ -861,6 +861,7 @@ func copyResponsesReasoning(in *schemas.ResponsesParametersReasoning) *schemas.R
 		return schemas.Ptr(*p)
 	}
 	out.Context = copyStr(in.Context)
+	out.Experimental = bytes.Clone(in.Experimental)
 	out.Effort = copyStr(in.Effort)
 	out.GenerateSummary = copyStr(in.GenerateSummary)
 	out.Mode = copyStr(in.Mode)
@@ -891,6 +892,7 @@ func neutralReasoningUnchanged(recorded, current *schemas.ResponsesParametersRea
 		return false
 	}
 	return eqPtr(recorded.Context, current.Context) &&
+		bytes.Equal(recorded.Experimental, current.Experimental) &&
 		eqPtr(recorded.Effort, current.Effort) &&
 		eqPtr(recorded.GenerateSummary, current.GenerateSummary) &&
 		eqPtr(recorded.Mode, current.Mode) &&
@@ -5981,7 +5983,7 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 		// output cap or a content filter carries only incomplete_details. Reporting
 		// end_turn there hides the truncation from the client (#6782).
 		anthropicResp.StopReason = reason
-	} else {
+	} else if bifrostResp.Error == nil {
 		anthropicResp.StopReason = AnthropicStopReasonEndTurn
 		for _, block := range contentBlocks {
 			if block.Type == AnthropicContentBlockTypeToolUse {

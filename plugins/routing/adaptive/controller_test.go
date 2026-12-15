@@ -263,11 +263,26 @@ func TestAdaptiveFailOpenKeepsHeldKeysOutOfMixedPool(t *testing.T) {
 		}
 	}
 
+	// Only static selection uses configured weights. A stale weight of zero
+	// must not strand a recovered key when all adaptive candidates failed.
 	ctx := testContext()
+	for i, want := range []string{"b", "c"} {
+		c.draw = func() float64 { return (float64(i) + 0.5) / 2 }
+		key, err := c.SelectKey(ctx, keys, provider, model)
+		if err != nil || key.ID != want {
+			t.Fatalf("adaptive recovery got %q, want %q: %v", key.ID, want, err)
+		}
+	}
+	cfg := c.Config()
+	cfg.RouteSelectionEnabled = false
+	c.Apply(cfg)
+	c.draw = func() float64 { return 0 }
 	key, err := c.SelectKey(ctx, keys, provider, model)
 	if err != nil || key.ID != "c" {
-		t.Fatalf("zero adaptive weights must use configured weights among unheld keys: key=%q, err=%v", key.ID, err)
+		t.Fatalf("static mode must use configured weights among unheld keys: key=%q, err=%v", key.ID, err)
 	}
+	cfg.RouteSelectionEnabled = true
+	c.Apply(cfg)
 	hold := c.holdLocked(routeID{provider, model, "a"}, *now)
 	if ctx.Value(probeContextKey{}) != nil || hold.ProbeID != 0 {
 		t.Fatal("an unheld alternative must prevent forced recheck of the hold")
@@ -422,7 +437,7 @@ func BenchmarkAdaptiveKeySelection(b *testing.B) {
 }
 
 func TestAdaptiveSelfLatencyDegradesEvenWithoutPeer(t *testing.T) {
-	c, _ := testController()
+	c, _ := providerController()
 	latency := func(ms int64) {
 		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
 		a.Observe(&schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{Latency: ms}}}, nil)
@@ -438,6 +453,12 @@ func TestAdaptiveSelfLatencyDegradesEvenWithoutPeer(t *testing.T) {
 	after := c.Status()[0]
 	if before.State != "healthy" || after.State != "degraded" || after.ErrorRate != 0 || after.Score >= before.Score {
 		t.Fatalf("latency degradation not reflected in state and score: before=%+v after=%+v", before, after)
+	}
+	for _, key := range []string{"a", ""} {
+		i := c.incidentLocked(routeID{Provider: "p1", Model: "m", KeyID: key})
+		if i == nil || i.FailureClass != "latency" {
+			t.Fatalf("unexplained latency incident on %q: %+v", key, i)
+		}
 	}
 	for range 40 {
 		latency(100)

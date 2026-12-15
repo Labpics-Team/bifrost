@@ -193,6 +193,42 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 	return ResolveHarnessSessionID(headers)
 }
 
+// ApplySessionHeaders applies the same session identity and overrides to
+// HTTP requests and WebSocket turns from their lowercased request headers.
+func ApplySessionHeaders(bifrostCtx *schemas.BifrostContext, headers map[string]string) {
+	if sessionID := ResolveSessionIDFromHeaders(headers); sessionID != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
+	}
+	// Session stickiness: per-request TTL override (duration string or seconds integer)
+	if value, ok := headers["x-bf-session-ttl"]; ok {
+		valueStr := strings.TrimSpace(value)
+		var ttlDuration time.Duration
+		var err error
+		if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
+			if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
+				ttlDuration = time.Duration(seconds) * time.Second
+				err = nil
+			}
+		}
+		if err == nil && ttlDuration > 0 {
+			bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
+		}
+	}
+	// Session affinity: whether this request lets its session decide where it goes.
+	if value, ok := headers["x-bf-session-affinity"]; ok {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "on", "true", "1":
+			bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+		case "off", "false", "0":
+			bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+		default:
+			if logger != nil {
+				logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+			}
+		}
+	}
+}
+
 // ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
 // hold a fasthttp header rather than the lowercased header map
 // ConvertToBifrostContext builds, notably the tracing middleware, which runs
@@ -652,37 +688,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		// header is not forwarded to the provider by the direct-forwarding path
 		// below; the value itself is resolved once after this loop, by the same
 		// function the tracing middleware calls, so the two cannot disagree.
-		if keyStr == "x-bf-session-id" {
-			return true
-		}
-		// Session stickiness: per-request TTL override (duration string or seconds integer)
-		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
-			}
-			return true
-		}
-		// Session affinity: whether this request lets its session decide where it goes.
-		if keyStr == "x-bf-session-affinity" {
-			switch strings.ToLower(strings.TrimSpace(string(value))) {
-			case "on", "true", "1":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
-			case "off", "false", "0":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
-			default:
-				if logger != nil {
-					logger.Warn("x-bf-session-affinity is not on or off, ignoring")
-				}
-			}
+		if keyStr == "x-bf-session-id" || keyStr == "x-bf-session-ttl" || keyStr == "x-bf-session-affinity" {
 			return true
 		}
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-eh-"); ok {
@@ -916,9 +922,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 	// this costs no extra header iteration, and routing both the explicit and
 	// the harness case through one resolver keeps stickiness and the OTEL
 	// session.id trace attribute in agreement.
-	if sessionID := ResolveSessionIDFromHeaders(allHeaders); sessionID != "" {
-		bifrostCtx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
-	}
+	ApplySessionHeaders(bifrostCtx, allHeaders)
 
 	// Collect all request query params for downstream use (e.g., governance routing CEL rules
 	// that read params["..."]). Keys are lowercased for case-insensitive lookup.

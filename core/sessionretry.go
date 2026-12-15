@@ -3,83 +3,85 @@ package bifrost
 import (
 	"bytes"
 	"strings"
-	"time"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// Only native affinity is a soft preference. Explicit pins and custom policies
-// keep their contract. Raw streams and opaque replay keep their existing key:
-// accepting a request on another credential does not prove state portability.
-func sessionRetryKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, req *schemas.BifrostRequest) string {
-	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index > 0 {
-		return ""
-	}
-	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	if resolved.keyID == "" || resolved.keyRoute != (schemas.Route{Provider: provider, Model: model}) || req == nil {
-		return ""
-	}
-	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); raw {
-		return ""
-	}
-	if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
-		return ""
-	}
-	switch {
-	case req.ChatRequest != nil:
-		if len(req.ChatRequest.RawRequestBody) != 0 {
-			return ""
-		}
-	case req.ResponsesRequest != nil:
-		if len(req.ResponsesRequest.RawRequestBody) != 0 {
-			return ""
-		}
-	default:
-		return ""
-	}
-	if resolved.scope != portableInput {
-		return ""
-	}
-	return resolved.keyID
-}
-
-// A provider extension of unknown meaning is not proof of a reference. Keep
-// its key preference, but only actual state constrains the whole route.
+// An inline signature can travel with the original history on a configured
+// fallback. An external reference needs its owner even after signed items.
 type replayScope uint8
 
 const (
 	portableInput replayScope = iota
-	unknownInput
+	signedInput
 	placedInput
 )
 
-// RequiresSessionPlacement lets a routing hook preserve a named destination
-// when changing it could sever a continuation before affinity can run.
+// RequiresSessionPlacement keeps automatic routing from moving stateful input.
+// Explicit fallbacks are resolved by core after the session has its first choice.
 func RequiresSessionPlacement(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
-	return replayOf(ctx, req) == placedInput
+	return sessionReplayScope(ctx, req) != portableInput
 }
 
-func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
+func responseInput(req *schemas.BifrostRequest) *schemas.BifrostResponsesRequest {
+	if req.ResponsesRequest != nil {
+		return req.ResponsesRequest
+	}
+	return req.CountTokensRequest
+}
+
+func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
 	if req == nil {
 		return portableInput
 	}
-	scope := portableInput
-	r := req.ResponsesRequest
-	if r == nil {
-		r = req.CountTokensRequest
-	}
+	r := responseInput(req)
 	if req.CompactionRequest != nil && nonempty(req.CompactionRequest.PreviousResponseID) {
 		return placedInput
 	}
-	if r.UsesStoredContext() {
+	if r.HasConversationReference() || genAIContextField(ctx, r) != "" {
 		return placedInput
 	}
-	if !schemas.IsSessionAffinityActive(ctx) {
+	// Item references require a provider lookup even when the client
+	// opts out of affinity. Inline checkpoints have their own wire guard.
+	input, _ := encryptedReasoningCarriers(req)
+	active := schemas.IsSessionAffinityActive(ctx)
+	scope := portableInput
+	if input != nil {
+		for i := range *input {
+			m := &(*input)[i]
+			if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeItemReference || active && m.IsOpaqueHistoryItem() {
+				return placedInput
+			}
+			if !active {
+				continue
+			}
+			switch responsesItemType(m) {
+			case "code_interpreter_call", "file_search_call":
+				return placedInput
+			}
+			if isReasoningReference(m) || len(m.ProviderNativeParts) != 0 {
+				return placedInput
+			}
+			if m.ResponsesReasoning != nil && nonempty(m.EncryptedContent) {
+				scope = signedInput
+			}
+			if m.Content != nil {
+				scope = max(scope, blockScope(m.Content.ContentBlocks))
+			}
+			scope = max(scope, toolScope(m.ResponsesToolMessage))
+			if scope == placedInput {
+				return scope
+			}
+		}
+	}
+	if !active {
 		return portableInput
 	}
 	if r != nil && r.Params != nil {
-		scope = extensionScope(r.Params.ExtraParams)
+		if hasStateReference(r.Params.ExtraParams) {
+			return placedInput
+		}
 		for _, tool := range r.Params.Tools {
 			if tool.ResponsesToolFileSearch != nil && len(tool.VectorStoreIDs) != 0 ||
 				tool.ResponsesToolImageGeneration != nil && tool.InputImageMask != nil && nonempty(tool.InputImageMask.FileID) {
@@ -102,45 +104,15 @@ func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replaySc
 					}
 				}
 			}
-			switch tool.Type {
-			case schemas.ResponsesToolTypeFunction, schemas.ResponsesToolTypeCustom, schemas.ResponsesToolTypeNamespace,
-				schemas.ResponsesToolTypeLocalShell, schemas.ResponsesToolTypeApplyPatch, schemas.ResponsesToolTypeToolSearch:
-			default:
-				scope = max(scope, unknownInput)
-			}
-		}
-	}
-	if input, _ := encryptedReasoningCarriers(req); input != nil {
-		for i := range *input {
-			m := &(*input)[i]
-			switch responsesItemType(m) {
-			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
-			case "item_reference", "compaction", "code_interpreter_call", "file_search_call":
-				return placedInput
-			default:
-				scope = max(scope, unknownInput)
-			}
-			if isReasoningReference(m) || len(m.ProviderNativeParts) != 0 {
-				return placedInput
-			}
-			if m.ResponsesReasoning != nil && nonempty(m.EncryptedContent) {
-				return placedInput
-			}
-			if m.Content != nil && hasPlacedBlocks(m.Content.ContentBlocks) || hasPlacedToolState(m.ResponsesToolMessage) {
-				return placedInput
-			}
 		}
 	}
 	if req.ChatRequest != nil {
 		if p := req.ChatRequest.Params; p != nil {
-			scope = max(scope, extensionScope(p.ExtraParams))
-			if c := p.Container; c != nil && (nonempty(c.ContainerStr) || c.ContainerObject != nil && nonempty(c.ContainerObject.ID)) {
+			if hasStateReference(p.ExtraParams) {
 				return placedInput
 			}
-			for _, tool := range p.Tools {
-				if tool.Type != schemas.ChatToolTypeFunction && tool.Type != schemas.ChatToolTypeCustom {
-					scope = max(scope, unknownInput)
-				}
+			if c := p.Container; c != nil && (nonempty(c.ContainerStr) || c.ContainerObject != nil && nonempty(c.ContainerObject.ID)) {
+				return placedInput
 			}
 		}
 		for _, m := range req.ChatRequest.Input {
@@ -152,7 +124,7 @@ func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replaySc
 				}
 			}
 			if m.ChatToolMessage != nil && signatureID(m.ToolCallID) {
-				return placedInput
+				scope = signedInput
 			}
 			if m.ChatAssistantMessage == nil {
 				continue
@@ -162,14 +134,14 @@ func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replaySc
 			}
 			for _, detail := range m.ReasoningDetails {
 				if nonempty(detail.Signature) || nonempty(detail.Data) {
-					return placedInput
+					scope = signedInput
 				}
 			}
 			for _, call := range m.ToolCalls {
 				extra := bytes.TrimSpace(call.ExtraContent)
 				if signatureID(call.ID) || nonempty(call.ThoughtSignature) ||
 					len(extra) != 0 && !bytes.Equal(extra, []byte("{}")) && !bytes.Equal(extra, []byte("null")) {
-					return placedInput
+					scope = signedInput
 				}
 			}
 		}
@@ -177,52 +149,59 @@ func replayOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replaySc
 	return scope
 }
 
-func hasPlacedBlocks(blocks []schemas.ResponsesMessageContentBlock) bool {
+func blockScope(blocks []schemas.ResponsesMessageContentBlock) replayScope {
+	scope := portableInput
 	for i := range blocks {
 		b := &blocks[i]
-		if nonempty(b.Signature) || nonempty(b.EncryptedContent) || nonempty(b.FileID) || b.ResponsesOutputMessageContentCompaction != nil {
-			return true
+		if nonempty(b.FileID) || b.ResponsesOutputMessageContentCompaction != nil {
+			return placedInput
+		}
+		if nonempty(b.Signature) || nonempty(b.EncryptedContent) {
+			scope = signedInput
 		}
 	}
-	return false
+	return scope
 }
 
-func hasPlacedToolState(t *schemas.ResponsesToolMessage) bool {
+func toolScope(t *schemas.ResponsesToolMessage) replayScope {
 	if t == nil {
-		return false
+		return portableInput
 	}
-	if signatureID(t.CallID) || t.EncryptedFunctionArgs != nil && len(*t.EncryptedFunctionArgs) != 0 ||
-		t.Output != nil && (hasPlacedBlocks(t.Output.ResponsesFunctionToolCallOutputBlocks) ||
-			t.Output.ResponsesComputerToolCallOutput != nil && nonempty(t.Output.ResponsesComputerToolCallOutput.FileID)) ||
-		t.ResponsesAdvisorCall != nil && nonempty(t.ResponsesAdvisorCall.EncryptedContent) ||
+	if t.EncryptedFunctionArgs != nil && len(*t.EncryptedFunctionArgs) != 0 ||
 		t.ResponsesShellCall != nil && t.Environment != nil && nonempty(t.Environment.ContainerID) {
-		return true
+		return placedInput
+	}
+	scope := portableInput
+	if signatureID(t.CallID) || t.ResponsesAdvisorCall != nil && nonempty(t.ResponsesAdvisorCall.EncryptedContent) {
+		scope = signedInput
 	}
 	if t.Action != nil && t.Action.ResponsesWebSearchToolCallAction != nil {
 		for _, source := range t.Action.ResponsesWebSearchToolCallAction.Sources {
 			if nonempty(source.EncryptedContent) {
-				return true
+				scope = signedInput
 			}
 		}
 	}
-	return false
+	if t.Output != nil {
+		if t.Output.ResponsesComputerToolCallOutput != nil && nonempty(t.Output.ResponsesComputerToolCallOutput.FileID) {
+			return placedInput
+		}
+		scope = max(scope, blockScope(t.Output.ResponsesFunctionToolCallOutputBlocks))
+	}
+	return scope
 }
 
-func extensionScope(extra map[string]any) replayScope {
-	scope := portableInput
+func hasStateReference(extra map[string]any) bool {
 	for field, value := range extra {
 		if value == nil {
 			continue
 		}
 		switch field {
 		case "cached_content", "cachedContent", "continuation_token", "environment_id", "container", "previous_response_id", "conversation":
-			return placedInput
-		case "cache_control", "stop", "seed", "top_p", "top_k", "speed", "response_schema":
-		default:
-			scope = unknownInput
+			return true
 		}
 	}
-	return scope
+	return false
 }
 
 func nonempty(s *string) bool { return s != nil && *s != "" }
@@ -239,14 +218,41 @@ func (bifrost *Bifrost) resolvePinnedFallbackKey(ctx *schemas.BifrostContext, pr
 	}
 }
 
-// Bounded rent uses the gateway's existing pause and request
-// budgets. It grants no additional attempt and invents no recovery deadline.
-func sessionRetryWaitFits(ctx *schemas.BifrostContext, pause, maximum time.Duration) bool {
-	if ctx.Err() != nil || pause > maximum {
+// Only an explicit rejection before dispatching any output says that the
+// *same* request may need another key. It is local to this history, never
+// evidence that the credential is unhealthy for other work.
+func historyRefused(err *schemas.BifrostError) bool {
+	if err == nil || err.IsBifrostError || err.StatusCode == nil || err.Error == nil {
 		return false
 	}
-	if deadline, ok := ctx.Deadline(); ok && pause >= time.Until(deadline) {
+	if *err.StatusCode != 400 && *err.StatusCode != 404 {
 		return false
+	}
+	if code := err.Error.Code; code != nil && (*code == "previous_response_not_found" || *code == "conversation_not_found") {
+		return true
+	}
+	if *err.StatusCode == 404 {
+		param, _ := err.Error.Param.(string)
+		switch param {
+		case "previous_response_id", "conversation", "conversation.id", "file_id":
+			return true
+		}
+		return strings.HasSuffix(param, ".file_id")
+	}
+	// A model rejecting the field itself will reject it on every key.
+	return isEncryptedReasoningRejection(err) && !containsAnyMarker(strings.ToLower(err.Error.Message), unsupportedFieldMarkers)
+}
+
+const resumeHistory = "Restore access to the original project, or export the saved conversation and start a new session with that transcript and the completed tool results."
+
+// ExplainHistoryRefusal keeps the provider code intact so a client can
+// recover automatically, and gives the user a way out if it cannot.
+func ExplainHistoryRefusal(err *schemas.BifrostError) bool {
+	if !historyRefused(err) {
+		return false
+	}
+	if !strings.HasSuffix(err.Error.Message, resumeHistory) {
+		err.Error.Message = strings.TrimSuffix(err.Error.Message, ".") + ". " + resumeHistory
 	}
 	return true
 }

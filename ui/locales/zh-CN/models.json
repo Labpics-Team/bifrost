@@ -84,6 +84,7 @@
 		"doesNotSendDoneMarkerHelp": "供应商是否在出现 finish_reason 时结束流式响应，而不发送 [DONE] 标记",
 		"editConfigAria": "编辑供应商配置",
 		"viewConfigAria": "查看供应商配置",
+		"sessionAccess": "部分历史记录可能存储在提供商端。删除前，请保存会话上下文，或确认替代方案可以访问相同的历史记录。",
 		"deleteTitle": "删除供应商",
 		"deleteDescription": "确定要删除此供应商吗？此操作无法撤销。",
 		"deleting": "删除中…",

@@ -148,7 +148,8 @@
 			"newest": "Más recientes primero",
 			"oldest": "Más antiguos primero",
 			"attention": "Atención primero",
-			"longest": "Más largos primero"
+			"longest": "Más largos primero",
+			"shortest": "Más cortos primero"
 		},
 		"filterFields": {
 			"provider": "Proveedor",
@@ -172,8 +173,29 @@
 			"transient": "Fallo temporal del proveedor",
 			"unknown": "Fallo desconocido",
 			"timeout": "Tiempo de espera agotado",
-			"cancelled": "Solicitud cancelada"
-		}
+			"cancelled": "Solicitud cancelada",
+			"all_keys": "Fallaron todas las claves",
+			"some_keys": "Fallaron algunas claves",
+			"error_rate": "Tasa de errores por encima del umbral",
+			"latency": "Latencia muy superior a la habitual",
+			"performance": "Latencia o tasa de errores elevada"
+		},
+		"checkAccess": "Revisar la clave o la cuota",
+		"noAction": "No se requiere intervención",
+		"everyModel": "todos los modelos",
+		"needsAttention": "Requieren atención",
+		"medianResolution": "Mediana del tiempo de resolución",
+		"longestOngoing": "El más largo en curso",
+		"ongoing": "Abiertos",
+		"allTime": "Todo el periodo",
+		"keyHeld": "Clave retenida",
+		"lowerScore": "Puntuación reducida",
+		"routeFailed": "Ruta no disponible",
+		"routeDegraded": "Ruta degradada",
+		"outOf": "de",
+		"stillOpen": "abiertos",
+		"confirmedResolved": "resueltos",
+		"checkCount": "Comprobaciones"
 	},
 	"labels": {
 		"total": "Total",

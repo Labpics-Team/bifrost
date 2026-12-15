@@ -4,6 +4,7 @@
 package websocket
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,8 @@ type UpstreamConn struct {
 	provider  schemas.ModelProvider
 	keyID     string
 	endpoint  string
+	handshake [sha256.Size]byte
+	direct    bool // dialed outside the shared pool
 	createdAt time.Time
 	lastUsed  atomic.Int64 // unix nano
 
@@ -35,16 +38,30 @@ type UpstreamConn struct {
 }
 
 // newUpstreamConn creates a new UpstreamConn wrapping the given websocket connection.
-func newUpstreamConn(conn *ws.Conn, provider schemas.ModelProvider, keyID, endpoint string) *UpstreamConn {
+func newUpstreamConn(conn *ws.Conn, provider schemas.ModelProvider, keyID, endpoint string, headers http.Header) *UpstreamConn {
 	uc := &UpstreamConn{
 		conn:      conn,
 		provider:  provider,
 		keyID:     keyID,
 		endpoint:  endpoint,
+		handshake: handshakeDigest(headers),
 		createdAt: time.Now(),
 	}
 	uc.lastUsed.Store(time.Now().UnixNano())
 	return uc
+}
+
+// An admin can rotate a key in place. Compare the effective handshake,
+// without retaining credentials or closing sockets for unrelated edits.
+func handshakeDigest(headers http.Header) (out [sha256.Size]byte) {
+	h := sha256.New()
+	_ = headers.Write(h) // stable header order
+	h.Sum(out[:0])
+	return out
+}
+
+func (c *UpstreamConn) MatchesHandshake(endpoint string, headers http.Header) bool {
+	return c.endpoint == endpoint && c.handshake == handshakeDigest(headers)
 }
 
 // WriteMessage sends a message to the upstream provider. Thread-safe.
@@ -253,13 +270,19 @@ func isConnectionDead(err error) bool {
 	return msg == "EOF" || msg == "unexpected EOF"
 }
 
+// Direct reports whether the owner should close this socket without
+// releasing a pool slot.
+func (c *UpstreamConn) Direct() bool { return c.direct }
+
 // DialUpstream creates a new upstream connection without adding it to the pool.
 func DialUpstream(url string, headers http.Header, provider schemas.ModelProvider, keyID string, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
 	wsConn, resp, err := Dial(url, headers, proxyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", url, wrapHandshakeError(resp, err))
 	}
-	return newUpstreamConn(wsConn, provider, keyID, url), nil
+	conn := newUpstreamConn(wsConn, provider, keyID, url, headers)
+	conn.direct = true
+	return conn, nil
 }
 
 // Dial creates a new WebSocket connection to the given URL with the provided headers,
