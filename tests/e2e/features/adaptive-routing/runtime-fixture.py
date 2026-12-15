@@ -33,6 +33,7 @@ class Fixture:
         self.generation = 0
         self.failure = 429
         self.requests = deque(maxlen=100)
+        self.outcomes = deque()
         self.lock = threading.Lock()
         upstream = f"http://127.0.0.1:{args.upstream_port}"
         config = {
@@ -51,9 +52,13 @@ class Fixture:
                     "network_config": {"base_url": upstream, "default_request_timeout_in_seconds": 5, "max_retries": 0},
                 },
                 "backup": {
-                    "keys": [{"id": "backup-key", "name": "Backup key", "value": "sk-adaptive-backup", "models": ["test-model"], "weight": 1}],
+                    "keys": [
+                        {"id": key + "-key", "name": key, "value": "sk-adaptive-" + key,
+                         "models": ["test-model"] if key == "backup" else ["future-model"], "weight": 1}
+                        for key in ("backup", "temporary", "left", "right")
+                    ],
                     "custom_provider_config": {"base_provider_type": "openai"},
-                    "network_config": {"base_url": upstream, "default_request_timeout_in_seconds": 5, "max_retries": 0},
+                    "network_config": {"base_url": upstream, "default_request_timeout_in_seconds": 5, "max_retries": 1},
                 },
             },
         }
@@ -118,12 +123,53 @@ def handler_for(fixture):
                 return self.send_json({"test-model": {"provider": "openai", "mode": "chat", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002, "max_input_tokens": 4096, "max_output_tokens": 256}})
             self.send_json({})
 
+        def serve_responses(self, key, body):
+            outcome = fixture.outcomes.popleft() if fixture.outcomes else "success"
+            fixture.requests.append({"key": key, "outcome": outcome, "body": body})
+            error = {"code": "invalid_encrypted_content", "message": "History belongs to another project"}
+            if outcome == "reject":
+                return self.send_json({"error": error}, 400)
+            if outcome == "no_access":
+                return self.send_json({"error": {"type": "invalid_request_error", "message": "No response found", "param": "previous_response_id"}}, 404)
+            if outcome == "invalid":
+                return self.send_json({"error": {"code": "invalid_request_error", "message": "Unsupported parameter", "param": "prompt_cache_key"}}, 400)
+            text = "continued safely"
+            reply = {"id": "resp_ok", "object": "response", "model": body["model"], "created_at": int(time.time()),
+                     "status": "completed", "output": [{"id": "msg_ok", "type": "message", "role": "assistant", "status": "completed",
+                                                      "content": [{"type": "output_text", "text": text, "annotations": []}]}]}
+            if not body.get("stream"):
+                return self.send_json(reply)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def send(kind, index, **fields):
+                event = {"type": kind, "sequence_number": index, **fields}
+                self.wfile.write(f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode())
+                self.wfile.flush()
+
+            if outcome == "background":
+                send("response.created", 0, response={"id": "resp_running", "object": "response", "status": "queued", "background": True})
+                return
+            if outcome == "missing":
+                send("response.created", 0, response={"id": "resp_fail", "object": "response", "status": "in_progress", "background": False})
+            else:
+                send("response.output_text.delta", 0, output_index=0, content_index=0, item_id="msg_ok", delta=text)
+            if outcome == "success":
+                send("response.completed", 1, response=reply)
+            elif outcome == "partial":
+                send("response.failed", 1, response={**reply, "status": "failed", "error": error})
+            elif outcome == "missing":
+                send("response.failed", 1, response={"id": "resp_fail", "status": "failed", "object": "response",
+                                                      "error": {"code": "previous_response_not_found", "message": "Unknown stored turn"}})
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             if self.path == "/_fixture/mode":
                 failure = body.get("failure", 0)
-                if failure not in (0, 401, 429, 503):
+                if failure not in (0, 401, 404, 429, 503):
                     return self.send_json({"error": "unsupported test response"}, 400)
+                fixture.outcomes = deque(body.get("outcomes", []))
                 fixture.failure = failure
                 return self.send_json({"failure": fixture.failure})
             if self.path == "/_fixture/restart":
@@ -133,8 +179,12 @@ def handler_for(fixture):
                 except Exception as error:
                     return self.send_json({"error": str(error)}, 500)
             key = self.headers.get("Authorization", "").removeprefix("Bearer sk-adaptive-")
+            if self.path.endswith("/responses"):
+                return self.serve_responses(key, body)
             status = fixture.failure if key == "failure" else 0
             fixture.requests.append({"key": key, "status": status or 200, "stream": bool(body.get("stream"))})
+            if status == 404:
+                return self.send_json({"error": {"message": "No access to this model", "type": "invalid_request_error", "code": "model_not_found", "param": "model"}}, status)
             if status:
                 return self.send_json({"error": {"message": "Controlled provider refusal", "type": "rate_limit_error" if status == 429 else "server_error", "code": "fixture_refusal"}}, status, {"Retry-After": "120"})
             response = {"id": "chatcmpl-fixture", "created": int(time.time()), "model": body.get("model", "test-model")}
