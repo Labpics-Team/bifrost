@@ -243,6 +243,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		writeWSError(session, 500, "server_error", "failed to create request context")
 		return
 	}
+	bifrostCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.WebSocketResponsesRequest)
+	bifrostCtx.SetValue(schemas.BifrostContextKeyIntegrationType, string(schemas.OpenAI))
 	if parentRequestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
 	}
