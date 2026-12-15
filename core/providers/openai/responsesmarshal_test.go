@@ -48,6 +48,8 @@ func TestHTTPFailurePreservesCommittedWork(t *testing.T) {
 			{receipt, true, true},
 			{receipt + `,"usage":{"input_tokens":"bad"}`, true, true},
 			{`"response":{"id":"resp_1",` + receipt + `}`, true, true},
+			{`"result":{"id":"resp_1",` + receipt + `}`, true, true},
+			{`"result":{"id":"req_1","output":[]}`, false, false},
 			{`"id":"resp_1","background":true`, true, true},
 			{`"usage":{"output_tokens":10}`, true, true},
 			{`"output":true`, true, false},

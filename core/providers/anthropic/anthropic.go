@@ -1346,6 +1346,9 @@ func HandleAnthropicChatCompletionStreaming(
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamUsageProvisional, false)
 				result := msg.ToBifrostChatResponse(ctx)
+				if result.Usage != nil {
+					recordAnthropicContainerSession(&result.Usage.ToolUsage, jsonBody, msg.Container)
+				}
 				for i := range result.Choices {
 					if ctx.Value(providerUtils.PartialGenerationError) != nil {
 						result.Choices[i].FinishReason = schemas.Ptr("error")

@@ -3228,7 +3228,8 @@ func InterruptedGeneration(failure *schemas.BifrostError) map[string]any {
 		return nil
 	}
 	nested, _ := body["response"].(map[string]any)
-	for _, result := range []map[string]any{nested, body} {
+	envelope, _ := body["result"].(map[string]any)
+	for _, result := range []map[string]any{nested, envelope, body} {
 		if result == nil {
 			continue
 		}

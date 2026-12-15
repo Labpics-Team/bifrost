@@ -295,6 +295,8 @@ def faults(binary):
                             require(failure or not clean_stop(provider, frames), detail)
                         elif mode == "committed":
                             require(len(requests) == 1 and failure and status == 424, detail)
+                        elif mode == 503 and provider == "openai" and not stream:
+                            require(len(requests) == retries + 1 and failure and status == 503, detail)
                         elif mode == 400:
                             require(len(requests) == 1 and failure, detail)
                         else:
