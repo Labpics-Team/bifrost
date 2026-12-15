@@ -475,7 +475,16 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			}
 		}
 		if len(affinityOnly) > 0 {
-			ctx.SetValue(affinityOnlyKey{}, affinityOnly)
+			// A stored reference may require a wire only a held provider
+			// can serve. Core chooses the first compatible route and drops
+			// inferred backups before it sends the request.
+			if bifrost.RequiresSessionPlacement(ctx, req) {
+				for _, d := range affinityOnly {
+					appendUnique(schemas.Fallback{Provider: d.Provider, Model: d.Model, Inferred: true})
+				}
+			} else {
+				ctx.SetValue(affinityOnlyKey{}, affinityOnly)
+			}
 		}
 	}
 	if redirected {

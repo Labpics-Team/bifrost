@@ -2,7 +2,7 @@ package bifrost
 
 import (
 	"context"
-	"io"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,11 +171,16 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 	var reject atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		body, err := io.ReadAll(r.Body)
-		if err != nil || !strings.Contains(string(body), "context-ref") {
-			t.Errorf("missing context on %s: %s (%v)", r.URL, body, err)
+		var body map[string]any
+		err := json.NewDecoder(r.Body).Decode(&body)
+		count := strings.Contains(r.URL.Path, "countTokens")
+		if count {
+			body, _ = body["generateContentRequest"].(map[string]any)
 		}
-		if strings.Contains(r.URL.Path, "countTokens") {
+		if err != nil || body["cachedContent"] != "cached_content-ref" && body["continuationToken"] != "continuation_token-ref" {
+			t.Errorf("missing context on %s: %v (%v)", r.URL, body, err)
+		}
+		if count {
 			writeJSON(w, 200, `{"totalTokens":1147,"cachedContentTokenCount":1024}`)
 			return
 		}
@@ -192,6 +197,10 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 	account.SetCustomProviderConfig(native, &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini})
 	account.configs[native].NetworkConfig.MaxRetries = 0
 	account.SetKeysForProvider(native, []schemas.Key{scenarioKey("g1", 1)})
+	const generateOnly schemas.ModelProvider = "generate-only"
+	account.AddProviderWithBaseURL(generateOnly, 4, 256, server.URL)
+	account.SetCustomProviderConfig(generateOnly, &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: &schemas.AllowedRequests{Responses: true}})
+	account.SetKeysForProvider(generateOnly, []schemas.Key{scenarioKey("g2", 1)})
 	client := scenarioClient(t, account, nil, newMockKVStore())
 	for _, field := range []string{"cached_content", "continuation_token"} {
 		for _, id := range []string{"", "warm"} {
@@ -202,7 +211,7 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 					defer ctx.Cancel()
 					ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
 					req := scenarioRequest(provB, "m", fallbacks).ToResponsesRequest()
-					req.Params = &schemas.ResponsesParameters{ExtraParams: map[string]any{field: "context-ref"}}
+					req.Params = &schemas.ResponsesParameters{ExtraParams: map[string]any{field: field + "-ref"}}
 					before := hits.Load()
 					var err *schemas.BifrostError
 					if count {
@@ -234,6 +243,7 @@ func TestGenAIHistoryAcrossRoutes(t *testing.T) {
 					invoke(400, count)
 					invoke(200, count, next)
 				}
+				invoke(200, true, schemas.Fallback{Provider: generateOnly, Model: "m"}, next)
 				reject.Store(true)
 				invoke(429, false, next, schemas.Fallback{Provider: native, Model: "backup"})
 				reject.Store(false)
@@ -313,6 +323,11 @@ func TestGenAIContextEligibleKeys(t *testing.T) {
 	if !client.routeCarriesGenAIContext(ctx, req, route, "cachedContent") {
 		t.Fatal("the native key is available")
 	}
+	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{"another"})
+	if client.routeCarriesGenAIContext(ctx, req, route, "cachedContent") {
+		t.Fatal("an excluded provider blocked the compatible fallback")
+	}
+	ctx.ClearValue(schemas.BifrostContextKeyRoutingAllowedProviders)
 	ctx.SetGrant(genAIGrant{stubGrant: &stubGrant{}})
 	if client.routeCarriesGenAIContext(ctx, req, route, "cachedContent") {
 		t.Fatal("an inaccessible key blocked the compatible fallback")

@@ -5489,8 +5489,8 @@ func (bifrost *Bifrost) SelectKeyForProviderRequestType(ctx *schemas.BifrostCont
 	if ctx == nil {
 		ctx = bifrost.ctx
 	}
-	baseProvider, needsKey := bifrost.providerKeyRequirements(providerKey)
-	if !needsKey {
+	baseProvider, custom := bifrost.providerAdapter(providerKey)
+	if !providerRequiresKey(custom) {
 		return schemas.Key{}, nil
 	}
 	supportedKeys, canRotate, err := bifrost.selectKeyFromProviderForModelWithPool(ctx, requestType, providerKey, model, baseProvider, additionalModels...)
@@ -5511,17 +5511,17 @@ func (bifrost *Bifrost) SelectKeyForProviderRequestType(ctx *schemas.BifrostCont
 // KeySupportsModel reports whether key may serve model under the same rules key selection applies.
 // Used to re-check a session's pinned key when the session switches models mid-flight.
 func (bifrost *Bifrost) KeySupportsModel(providerKey schemas.ModelProvider, key schemas.Key, model string) bool {
-	baseProvider, _ := bifrost.providerKeyRequirements(providerKey)
+	baseProvider, _ := bifrost.providerAdapter(providerKey)
 	return keySupportsModel(baseProvider, &key, model)
 }
 
 // A socket uses the same provider type and key requirement as the HTTP worker.
-func (bifrost *Bifrost) providerKeyRequirements(providerKey schemas.ModelProvider) (schemas.ModelProvider, bool) {
+func (bifrost *Bifrost) providerAdapter(providerKey schemas.ModelProvider) (schemas.ModelProvider, *schemas.CustomProviderConfig) {
 	if config, err := bifrost.account.GetConfigForProvider(providerKey); err == nil && config != nil &&
 		config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
-		return config.CustomProviderConfig.BaseProviderType, providerRequiresKey(config.CustomProviderConfig)
+		return config.CustomProviderConfig.BaseProviderType, config.CustomProviderConfig
 	}
-	return providerKey, true
+	return providerKey, nil
 }
 
 // ComputeRawStorageForProvider determines whether raw request/response payloads should be
@@ -8511,8 +8511,11 @@ func carriesGenAIContext(base schemas.ModelProvider, req *schemas.BifrostRequest
 // Skip only an incompatible prefix of an offered chain. In particular, a
 // local conversion error must never hide the first real provider's error.
 func (bifrost *Bifrost) routeCarriesGenAIContext(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, route schemas.Route, field string) bool {
-	base, needsKey := bifrost.providerKeyRequirements(route.Provider)
-	if base != schemas.Gemini && base != schemas.Vertex {
+	if allowed := ctx.RoutingAllowedProviders(false); allowed != nil && !slices.Contains(allowed, route.Provider) {
+		return false
+	}
+	base, custom := bifrost.providerAdapter(route.Provider)
+	if !custom.IsOperationAllowed(req.RequestType) || base != schemas.Gemini && base != schemas.Vertex {
 		return false
 	}
 	var ids []string
@@ -8525,8 +8528,8 @@ func (bifrost *Bifrost) routeCarriesGenAIContext(ctx *schemas.BifrostContext, re
 			ids, restricted = access.KeysForModel(string(route.Provider), route.Model)
 		}
 	}
-	if !needsKey {
-		return route.KeyID == "" && !restricted && carriesGenAIContext(base, req, route.Model, field, &schemas.Key{})
+	if !providerRequiresKey(custom) {
+		return route.KeyID == "" && carriesGenAIContext(base, req, route.Model, field, &schemas.Key{})
 	}
 	keys, err := bifrost.getAllSupportedKeys(ctx, route.Provider, base)
 	if err != nil {

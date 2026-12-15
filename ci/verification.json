@@ -291,6 +291,7 @@
       "TestAdaptiveRateLimitsKeepNativeAttemptsEligible",
       "TestAdaptiveSustainedCapacityThroughRecovery",
       "TestAdaptiveUsefulThroughput",
+      "TestAdaptiveProviderPreservesPlacementCandidates",
       "TestAdaptiveRecoveryDoesNotLoseShareAtFifthSuccess",
       "TestAdaptiveProviderWeightUsesLiveModelLoad",
       "TestAdaptiveRateLimitsPreserveCapacityThroughCore",

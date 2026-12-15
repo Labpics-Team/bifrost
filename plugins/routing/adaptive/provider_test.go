@@ -55,6 +55,34 @@ func TestAdaptiveProviderChoosesHealthyAndPreservesNamedTraffic(t *testing.T) {
 	}
 }
 
+// A healthy adapter may be unable to carry a stored reference. Only core
+// can resolve that after key aliases. Health cannot hide the last option.
+func TestAdaptiveProviderPreservesPlacementCandidates(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		c, _ := providerController()
+		cfg := c.Config()
+		cfg.PruneFailedFallbacks = prune
+		if err := c.Apply(cfg); err != nil {
+			t.Fatal(err)
+		}
+		failProvider(c, "p1")
+		for _, id := range []string{"", "new"} {
+			ctx := testContext()
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "genai")
+			ctx.SetValue(schemas.BifrostContextKeySessionID, id)
+			req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Model: "m", Params: &schemas.ResponsesParameters{ExtraParams: map[string]any{"cached_content": "cachedContents/1"}}}}
+			if err := c.Route(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			primary, _, fallbacks := req.GetRequestFields()
+			if primary != "p2" || len(fallbacks) != 1 || fallbacks[0].Provider != "p1" || !fallbacks[0].Inferred {
+				t.Errorf("session=%q prune=%v: %s %+v", id, prune, primary, fallbacks)
+			}
+			ctx.Cancel()
+		}
+	}
+}
+
 func TestAdaptiveProviderRedirectAndFallbackPin(t *testing.T) {
 	c, _ := providerController()
 	cfg := c.Config()
