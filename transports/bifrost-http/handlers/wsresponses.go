@@ -249,7 +249,7 @@ func (h *WSResponsesHandler) selectSessionKey(ctx *schemas.BifrostContext, sessi
 			return key, nil
 		}
 	}
-	return h.client.SelectKeyForNextTurn(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model, session.RefusedResponsesKey(req.Provider, req.Model))
+	return h.client.SelectKeyForNextTurn(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model, session.TakeRefusedResponsesKey(req.Provider, req.Model))
 }
 
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.

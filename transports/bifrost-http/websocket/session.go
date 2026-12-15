@@ -286,11 +286,12 @@ func (s *Session) RefuseResponsesKey(route schemas.Route) {
 	s.responsesRefusal = route
 }
 
-// RefusedResponsesKey reports a refusal on the same provider and model.
-func (s *Session) RefusedResponsesKey(provider schemas.ModelProvider, model string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+// TakeRefusedResponsesKey gives the next matching turn one fresh pick.
+func (s *Session) TakeRefusedResponsesKey(provider schemas.ModelProvider, model string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if r := s.responsesRefusal; r.Provider == provider && r.Model == model {
+		s.responsesRefusal = schemas.Route{}
 		return r.KeyID
 	}
 	return ""

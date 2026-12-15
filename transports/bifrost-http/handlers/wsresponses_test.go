@@ -502,7 +502,7 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
-	firstReply      *string // an empty reply closes the socket after accepting a turn
+	replies         []string // an empty reply closes the socket after accepting a turn
 	wsBodies        []string
 
 	mu         sync.Mutex
@@ -529,13 +529,14 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
 			f.wsBodies = append(f.wsBodies, string(data))
-			first := len(f.wsBodies) == 1
+			index := len(f.wsBodies) - 1
 			f.mu.Unlock()
-			if first && f.firstReply != nil {
-				if *f.firstReply != "" {
-					_ = c.WriteMessage(websocket.TextMessage, []byte(*f.firstReply))
+			if index < len(f.replies) {
+				if f.replies[index] == "" {
+					return
 				}
-				return
+				_ = c.WriteMessage(websocket.TextMessage, []byte(f.replies[index]))
+				continue
 			}
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
@@ -686,8 +687,8 @@ func TestResponsesWSRespectsSessionHeaders(t *testing.T) {
 	require.Equal(t, []string{"Bearer sk-b", "Bearer sk-b"}, fake.wsAuth)
 }
 
-// A prior HTTP turn chose A. A refuses the first socket turn, B serves the
-// next, then the active policy limits this session to A again.
+// A prior HTTP turn chose A. A is busy, B cannot see this history, then
+// A recovers. The next policy change limits the warm session to B.
 func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 	store, err := kvstore.New(kvstore.Config{})
 	require.NoError(t, err)
@@ -698,7 +699,8 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 	require.NoError(t, store.Set(bifrost.SessionStateKey(ctx, bifrost.SessionStateKindKey, "openai", "shared"), "key-a"))
 
 	refusal := `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"Busy"}}`
-	fake := &fakeOpenAIResponses{firstReply: &refusal}
+	missing := `{"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"Unknown response"}}`
+	fake := &fakeOpenAIResponses{replies: []string{refusal, missing}}
 	allowed := &allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.KVStore = store
@@ -707,17 +709,20 @@ func TestResponsesWSFollowsCurrentPool(t *testing.T) {
 			return keys[0], nil
 		}
 	})
-	for i, want := range []string{"rate_limit_exceeded", "response.completed", "response.completed"} {
-		if i == 2 {
-			allowed.ids = []string{"key-a"}
+	for i, want := range []string{"rate_limit_exceeded", "previous_response_not_found", "response.completed", "response.completed"} {
+		if i == 3 {
+			allowed.ids = []string{"key-b"}
 		}
-		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello","fallbacks":["openai/alternate"]}`))
+		h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/shared","input":"hello","previous_response_id":"resp_1","fallbacks":["openai/alternate"]}`))
 		require.Contains(t, awaitTerminalWSMessage(t, relayed), want)
 	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a"}, fake.wsAuth)
-	require.Equal(t, []string{"key-a", "key-b", "key-a"}, *allowed.billed)
+	require.Equal(t, []string{"Bearer sk-a", "Bearer sk-b", "Bearer sk-a", "Bearer sk-b"}, fake.wsAuth)
+	require.Equal(t, []string{"key-a", "key-b", "key-a", "key-b"}, *allowed.billed)
+	for _, body := range fake.wsBodies {
+		require.Contains(t, body, `"previous_response_id":"resp_1"`)
+	}
 	require.Contains(t, fake.wsBodies[1], `"model":"deployed-b"`)
 	require.NotContains(t, fake.wsBodies[1], "fallbacks")
 }
@@ -729,7 +734,7 @@ func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 		{"receipt", `{"type":"response.failed","error":{"code":"invalid_encrypted_content"},"response":{"status":"failed","output":[{"type":"mcp_call","status":"completed","output":"receipt-17"}]}}`, "receipt-17"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeOpenAIResponses{firstReply: &tc.reply}
+			fake := &fakeOpenAIResponses{replies: []string{tc.reply}}
 			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
 			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"input":"submit"}`))
 			msg := awaitTerminalWSMessage(t, relayed)
