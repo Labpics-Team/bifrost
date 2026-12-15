@@ -654,7 +654,8 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	// A native Responses client can request encrypted history before a
 	// new model appears in the catalogue. Honour an explicit capability.
 	params := bifrostReq.Params
-	nativeReasoning := baseProvider == schemas.OpenAI && params != nil && params.Reasoning != nil &&
+	openAIHost := baseProvider == schemas.OpenAI || baseProvider == schemas.Azure
+	nativeReasoning := openAIHost && params != nil && params.Reasoning != nil &&
 		(len(params.Reasoning.Experimental) > 0 || slices.Contains(params.Include, "reasoning.encrypted_content"))
 	supportsReasoning := caps.SupportsReasoning(nativeReasoning || IsOpenAIReasoningModel(capModel))
 
@@ -818,7 +819,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 
 		// Older Claude streams minted long IDs for inline assistant messages.
 		// OpenAI can replay the history from its content alone.
-		if (baseProvider == schemas.OpenAI || baseProvider == schemas.Azure) &&
+		if openAIHost &&
 			message.ID != nil && len(*message.ID) > MaxToolCallIDLength &&
 			(message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
 			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant && message.Content != nil {
@@ -998,7 +999,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			messages = append(messages, message)
 		} else if message.ResponsesReasoning != nil {
 			usesContentBlocks := caps.SupportsReasoningContentBlocks(defaultSupportsReasoningContentBlocks(baseProvider, capModel))
-			nativeReplay := baseProvider == schemas.OpenAI && message.Type != nil && *message.Type == schemas.ResponsesMessageTypeReasoning &&
+			nativeReplay := openAIHost && message.Type != nil && *message.Type == schemas.ResponsesMessageTypeReasoning &&
 				(hasOpenAIReplayID(&message) || schemas.IsSessionAffinityActive(ctx))
 			isReasoning := supportsReasoning || nativeReplay && caps.SupportsReasoning(true)
 

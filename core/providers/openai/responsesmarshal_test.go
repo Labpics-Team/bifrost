@@ -43,6 +43,22 @@ func TestOpenAIResponsesRequest_PersistentReasoning(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "disabled", gjson.GetBytes(data, "reasoning.effort").String())
 	require.False(t, gjson.GetBytes(data, "reasoning.experimental").Exists())
+
+	// A deployment name need not identify a model known to the gateway.
+	const turn = `{"model":"future-model","input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"}],"tools":[{"type":"clock"}],"include":["reasoning.encrypted_content"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		t.Run(string(provider), func(t *testing.T) {
+			var request OpenAIResponsesRequest
+			require.NoError(t, sonic.UnmarshalString(turn, &request))
+			req := request.ToBifrostResponsesRequest(ctx)
+			req.Provider = provider
+			data, err := ToOpenAIResponsesRequest(ctx, req).MarshalJSON()
+			require.NoError(t, err)
+			for _, path := range []string{"input", "reasoning", "tools", "include"} {
+				require.JSONEq(t, gjson.Get(turn, path).Raw, gjson.GetBytes(data, path).Raw, string(data))
+			}
+		})
+	}
 }
 
 func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.T) {
