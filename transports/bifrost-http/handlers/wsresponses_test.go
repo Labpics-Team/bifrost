@@ -760,7 +760,8 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 		busy,
 		`{"type":"response.completed","response":{"id":"resp_saved","store":true}}`,
 		`{"type":"response.completed","response":{"id":"resp_other","store":true}}`,
-		busy, busy,
+		busy,
+		`{"type":"error","status":404,"error":{"param":"previous_response_id","message":"Unknown stored response"}}`,
 	}}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) {
 		cfg.KVStore = store
@@ -777,7 +778,7 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_stored","input":"other"}`, "response.completed"},
 		{`{"type":"response.create","model":"openai/shared","input":"independent"}`, "rate_limit_exceeded"},
 		// Only a refusal of resp_other itself releases its preference for B.
-		{other, "rate_limit_exceeded"},
+		{other, "export the saved conversation"},
 		{other, "response.completed"},
 		{`{"type":"response.create","model":"openai/shared","previous_response_id":"resp_saved","input":"return"}`, "response.completed"},
 	} {
@@ -799,13 +800,14 @@ func TestResponsesWSKeepsLiveReferenceAfterRefusal(t *testing.T) {
 func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 	for _, tc := range []struct{ name, reply, want string }{
 		{"disconnect", "", "upstream_connection_error"},
+		{"socket reference", `{"type":"error","status":400,"error":{"code":"invalid_encrypted_content","message":"Could not read the previous turn"}}`, "export the saved conversation"},
 		{"top-level receipt", `{"type":"error","error":{"code":"invalid_encrypted_content"},"id":"job","output":[{"type":"mcp_call","status":"completed","output":"receipt-18"}]}`, "receipt-18"},
 		{"receipt", `{"type":"response.failed","error":{"code":"invalid_encrypted_content"},"response":{"status":"failed","output":[{"type":"mcp_call","status":"completed","output":"receipt-17"}]}}`, "receipt-17"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeOpenAIResponses{replies: []string{tc.reply}}
 			h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
-			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"input":"submit"}`))
+			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"previous_response_id":"resp_previous","input":"submit"}`))
 			msg := awaitTerminalWSMessage(t, relayed)
 			require.Contains(t, msg, tc.want)
 			fake.mu.Lock()

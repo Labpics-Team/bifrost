@@ -8134,11 +8134,8 @@ func executeRequestWithRetries[T any](
 		// Without a key provider there is nothing to rotate to, so the failure earns only
 		// the same-key retry it has always earned.
 		shouldRetry := class == schemas.FailureClassTransient || isPerKeyFailure
-		refusedHistory := protectHistory && historyRefused(bifrostError)
+		refusedHistory := protectHistory && ExplainHistoryRefusal(bifrostError)
 		if refusedHistory {
-			if !strings.HasSuffix(bifrostError.Error.Message, resumeHistory) {
-				bifrostError.Error.Message = strings.TrimSuffix(bifrostError.Error.Message, ".") + ". " + resumeHistory
-			}
 			isPerKeyFailure = true
 			shouldRetry = keyProvider != nil
 		} else if keyProvider == nil {

@@ -504,7 +504,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		streamResp := parseUpstreamWSEvent(data, req.Provider, req.Model)
 		// Only a standalone protocol rejection can take the HTTP recovery path.
 		// A failed job may include both an error and a completed tool call.
-		if !forwardedAny && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError && streamResp.Response == nil &&
+		if !forwardedAny && !req.HasConversationReference() && streamResp != nil && streamResp.Type == schemas.ResponsesStreamResponseTypeError && streamResp.Response == nil &&
 			providerUtils.GetJSONField(data, "error.code").String() == "invalid_encrypted_content" && openai.IsResponsesRefusal(streamResp, data) {
 			logger.Warn("upstream WS refused replayed encrypted reasoning for %s/%s, retrying through the HTTP bridge", req.Provider, req.Model)
 			closeUpstream()
@@ -543,6 +543,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			}
 		}
 
+		var refused bool
+		if isTerminal {
+			data, refused = wsTurnRefusal(streamResp, data)
+		}
 		if writeErr := session.WriteMessage(msgType, data); writeErr != nil {
 			closeUpstream()
 			// Only finalize post-hooks if they haven't already run for this chunk.
@@ -568,7 +572,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 					}
 				}
 				session.SetResponsesTurn(route, nil, local)
-			} else if wsTurnRefused(streamResp, data) {
+			} else if refused {
 				session.SetResponsesTurn(route, schemas.Ptr(hooks.ReferenceKey), "")
 			}
 			return true
@@ -577,17 +581,33 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 }
 
 // A provider refusal releases only the socket preference for the next turn.
-// The client receives the original frame and decides whether to send another.
-func wsTurnRefused(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
+// A stored reference may be WebSocket-only. Keep the protocol and the
+// provider's error, even when the response mentions encrypted content.
+func wsTurnRefusal(event *schemas.BifrostResponsesStreamResponse, data []byte) ([]byte, bool) {
 	if !openai.IsResponsesRefusal(event, data) {
-		return false
+		return data, false
 	}
 	failure := openai.ResponsesStreamFailure(event)
 	if status := int(providerUtils.GetJSONField(data, "status").Int()); status >= 400 && status < 600 {
 		failure.StatusCode = &status
 	}
+	path := ""
+	if event.Error != nil {
+		path = "error."
+	} else if event.Response != nil && event.Response.Error != nil {
+		path = "response.error."
+	}
+	if failure.Error.Param == nil {
+		failure.Error.Param = providerUtils.GetJSONField(data, path+"param").Value()
+	}
+	if bifrost.ExplainHistoryRefusal(failure) {
+		if annotated, err := providerUtils.SetJSONField(data, path+"message", failure.Error.Message); err == nil {
+			data = annotated
+		}
+		return data, true
+	}
 	class := bifrost.ClassifyFailure(failure)
-	return class.IsPerKey() || class == schemas.FailureClassTransient
+	return data, class.IsPerKey() || class == schemas.FailureClassTransient
 }
 
 func resolveWSStreamIdleTimeout(config *lib.Config, provider schemas.ModelProvider) time.Duration {

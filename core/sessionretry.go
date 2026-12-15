@@ -240,3 +240,15 @@ func historyRefused(err *schemas.BifrostError) bool {
 }
 
 const resumeHistory = "Restore access to the original project, or export the saved conversation and start a new session with that transcript and the completed tool results."
+
+// ExplainHistoryRefusal keeps the provider code intact so a client can
+// recover automatically, and gives the user a way out if it cannot.
+func ExplainHistoryRefusal(err *schemas.BifrostError) bool {
+	if !historyRefused(err) {
+		return false
+	}
+	if !strings.HasSuffix(err.Error.Message, resumeHistory) {
+		err.Error.Message = strings.TrimSuffix(err.Error.Message, ".") + ". " + resumeHistory
+	}
+	return true
+}
