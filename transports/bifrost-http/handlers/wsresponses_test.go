@@ -801,15 +801,19 @@ func TestResponsesWSHonorsPostHooks(t *testing.T) {
 
 func TestResponsesWSHiddenActionPreventsReplay(t *testing.T) {
 	fake := &fakeOpenAIResponses{
-		prelude: []string{`{"type":"response.output_item.done","item":{"type":"mcp_call","id":"mcp_1","status":"completed","output":"saved"}}`},
+		prelude: []string{`{"type":"response.output_item.done","item":{"type":"mcp_call","id":"mcp_1","status":"completed","output":"receipt-only-17"}}`},
 		replies: []string{fakeEncryptedRefusal},
 	}
 	rule := &wsRoutingRule{allowedKeysPlugin: allowedKeysPlugin{ids: []string{"key-a", "key-b"}, billed: new([]string)}}
 	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake, func(cfg *schemas.BifrostConfig) { cfg.LLMPlugins = []schemas.LLMPlugin{rule} })
 	h.handleResponseCreate(session, &sessionHeaders{}, []byte(`{"type":"response.create","model":"openai/shared","input":"hello"}`))
-	msg := awaitTerminalWSMessage(t, relayed)
-	require.Contains(t, msg, "invalid_encrypted_content")
-	require.NotContains(t, msg, "saved")
+	select {
+	case msg := <-relayed:
+		require.Contains(t, msg, "invalid_encrypted_content", "the hidden tool event must not reach the client")
+		require.NotContains(t, msg, "receipt-only-17")
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing terminal error")
+	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Len(t, fake.wsBodies, 1)
