@@ -552,6 +552,9 @@ func (c *Controller) updateHealthIncident(a *attempt, request string, now time.T
 			// Keep each scope's recorded refusal when several scopes recover together.
 			if i.FailureClass == "" {
 				i.FailureClass = string(r.FailureClass)
+				if i.FailureClass == "" || i.FailureClass == string(schemas.FailureClassUnknown) && scopeState == "degraded" {
+					i.FailureClass = r.degradation()
+				}
 			}
 			setIncidentState(i, scopeState, now, request)
 			t.incidents = append(t.incidents, i)
@@ -598,7 +601,8 @@ func (c *Controller) updateProviderIncident(a *attempt, request string, now time
 		if i == nil && (!c.config.load().HistoryEnabled || len(c.incidents) >= maxOptionalIncidents) {
 			return transition{}
 		}
-		state := c.providerHealthStateLocked(provider, model, keys, now)
+		health := c.providerHealthLocked(provider, model, keys, now)
+		state := health.state()
 		if state == "" {
 			return transition{}
 		}
@@ -610,6 +614,7 @@ func (c *Controller) updateProviderIncident(a *attempt, request string, now time
 		}
 		if i == nil {
 			i = c.newIncidentLocked(id, "", now, request)
+			i.FailureClass = health.signal
 		}
 		setIncidentState(i, state, now, request)
 		return transition{incidents: []*Incident{i}, events: []IncidentEvent{incidentEvent(i, "state_changed", request, fmt.Sprintf("Provider health for this model changed to %s.", state), now)}}

@@ -645,7 +645,7 @@ func (c *Controller) stateLocked(r *route, now time.Time) string {
 		return "recovering"
 	case r.Samples == 0:
 		return "unknown"
-	case r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio:
+	case r.degradation() != "":
 		return "degraded"
 	}
 	return "healthy"

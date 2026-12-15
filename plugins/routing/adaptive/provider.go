@@ -12,17 +12,18 @@ import (
 )
 
 type direction struct {
-	provider   schemas.ModelProvider
-	model      string
-	score      float64
-	inflight   int
-	lastResort float64 // Used only when no direction has ordinary weight.
-	latency    float64
-	due        *condition
-	recover    *route
-	eligible   bool
-	known      bool
-	denied     bool
+	provider    schemas.ModelProvider
+	model       string
+	score       float64
+	reliability float64
+	inflight    int
+	lastResort  float64 // Used only when no direction has ordinary weight.
+	latency     float64
+	due         *condition
+	recover     *route
+	eligible    bool
+	known       bool
+	denied      bool
 }
 
 func (d direction) weight() float64 {
@@ -184,6 +185,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		d.known, d.eligible = true, true
 		id := routeID{Provider: provider, Model: model}
 		d.score = c.healthScoreLocked(id, now, 0)
+		d.reliability = c.routes[id].reliability()
 		d.lastResort = c.lastResortScoreLocked(id, now)
 		if r := c.routes[id]; r != nil {
 			d.latency = r.LatencyMS
@@ -258,6 +260,9 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 		}
 		usable += share
 		d.score += share * score
+		if score > 0 {
+			d.reliability += share * r.reliability()
+		}
 		if r != nil {
 			d.inflight += r.Inflight
 			if score > 0 && r.LatencyMS > 0 {
@@ -270,6 +275,7 @@ func (c *Controller) direction(ctx *schemas.BifrostContext, access schemas.Acces
 	// each outstanding attempt once across the provider/model.
 	if usable > 0 {
 		d.score /= usable
+		d.reliability /= usable
 	}
 	if unheld > 0 {
 		d.lastResort /= unheld
@@ -298,6 +304,7 @@ func sameDirection(a, b schemas.Fallback) bool {
 // Route runs after native CEL and virtual-key routing. The catalog supplies
 // generated directions and the request's native Access supplies pair/key admission.
 func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	ctx.ClearValue(affinityOnlyKey{})
 	cfg := c.Config()
 	if !c.enabled.Load() || !cfg.DirectionSelectionEnabled || c.providers == nil {
 		return nil
@@ -350,7 +357,10 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 	}
 	if baseline > 0 {
 		for i := range directions {
-			directions[i].score *= latencyFactor(directions[i].latency / baseline)
+			// One slowdown can show up against both the local history
+			// and peers. As for a key, apply only the stronger signal.
+			d := &directions[i]
+			d.score = min(d.score, d.reliability*latencyFactor(d.latency/baseline))
 		}
 	}
 	// Break ties for fallback and check order.
@@ -451,12 +461,18 @@ func (c *Controller) Route(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 		appendUnique(fb)
 	}
 	if !named || checking || cfg.AppendFallbacksToPinned {
+		var affinityOnly []schemas.Route
 		for _, d := range directions {
-			// Native affinity must still see a temporarily degraded session
-			// route. A health preference does not invalidate its continuation.
-			if d.score > 0 || schemas.IsSessionAffinityActive(ctx) && (d.lastResort > 0 || d.due != nil && bifrost.RequiresSessionPlacement(ctx, req)) {
+			// A temporary failure may already have cleared. Don't add a
+			// rejected credential to new work just to test it again.
+			if d.score > 0 || !prune && d.lastResort > 0 {
 				appendUnique(schemas.Fallback{Provider: d.provider, Model: d.model, Inferred: true})
+			} else if !named && d.provider != selected.Provider && schemas.IsSessionAffinityActive(ctx) {
+				affinityOnly = append(affinityOnly, schemas.Route{Provider: d.provider, Model: d.model})
 			}
+		}
+		if len(affinityOnly) > 0 {
+			ctx.SetValue(affinityOnlyKey{}, affinityOnly)
 		}
 	}
 	if redirected {

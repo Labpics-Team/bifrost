@@ -422,7 +422,7 @@ func BenchmarkAdaptiveKeySelection(b *testing.B) {
 }
 
 func TestAdaptiveSelfLatencyDegradesEvenWithoutPeer(t *testing.T) {
-	c, _ := testController()
+	c, _ := providerController()
 	latency := func(ms int64) {
 		a := c.BeginProviderAttempt(testContext(), schemas.ProviderAttemptInfo{Provider: "p1", Model: "m", KeyID: "a"})
 		a.Observe(&schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{Latency: ms}}}, nil)
@@ -438,6 +438,12 @@ func TestAdaptiveSelfLatencyDegradesEvenWithoutPeer(t *testing.T) {
 	after := c.Status()[0]
 	if before.State != "healthy" || after.State != "degraded" || after.ErrorRate != 0 || after.Score >= before.Score {
 		t.Fatalf("latency degradation not reflected in state and score: before=%+v after=%+v", before, after)
+	}
+	for _, key := range []string{"a", ""} {
+		i := c.incidentLocked(routeID{Provider: "p1", Model: "m", KeyID: key})
+		if i == nil || i.FailureClass != "latency" {
+			t.Fatalf("unexplained latency incident on %q: %+v", key, i)
+		}
 	}
 	for range 40 {
 		latency(100)

@@ -1,7 +1,6 @@
 package adaptive
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
@@ -9,8 +8,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// SessionAffinity decorates the native Bifrost affinity policy with adaptive
-// eligibility. A session is a preference, not an explicit caller or rule pin.
+// SessionAffinity enforces routing permissions and returns unused checks.
+// Shared health ranks new work. Only this session's outcome can move it.
 func (c *Controller) SessionAffinity(native schemas.SessionAffinity) schemas.SessionAffinity {
 	return &adaptiveAffinity{Controller: c, SessionAffinity: native}
 }
@@ -20,8 +19,12 @@ type adaptiveAffinity struct {
 	schemas.SessionAffinity
 }
 
+// These eligible providers may carry a warm session. Offering them to
+// affinity must not arm a fallback timeout on an unrelated new request.
+type affinityOnlyKey struct{}
+
 func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested schemas.Route, chain []schemas.Route) (result []schemas.Route) {
-	if ctx == nil || requested.Provider != "" || len(chain) < 2 {
+	if ctx == nil || requested.Provider != "" || len(chain) == 0 {
 		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
 	}
 	adaptive := a.Enabled() && supportsRequest(ctx)
@@ -39,9 +42,6 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 			}
 		}()
 	}
-	// Only restrict affinity, not the caller's fallback chain. Unknown health
-	// is not a failure and stays eligible.
-	placed := bifrost.IsPlacedReplay(ctx)
 	var eligible []schemas.Route
 	for i, route := range chain {
 		// Hooks own the primary. Filter only routes affinity could promote,
@@ -54,9 +54,7 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 		if !excluded {
 			if adaptive {
 				d := a.direction(ctx, access, route.Provider, route.Model, route.KeyID)
-				// A continuation may be the only traffic that can recheck
-				// its own key. ResolveKey still has to claim that exact check.
-				excluded = d.denied || (d.known && d.lastResort == 0 && !(placed && d.due != nil && route.KeyID == ""))
+				excluded = d.denied || d.known && !d.eligible
 			} else {
 				keys, restricted, permitted := directionAccess(access, route.Provider, route.Model, strings.TrimSpace(route.KeyID))
 				hasNoSelectableKey := restricted && len(keys) == 0 && (a.keyless == nil || !a.keyless(route.Provider))
@@ -74,16 +72,23 @@ func (a *adaptiveAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested s
 			eligible = append(eligible, route)
 		}
 	}
+	only, _ := ctx.Value(affinityOnlyKey{}).([]schemas.Route)
 	if eligible == nil {
-		return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
+		if len(only) == 0 {
+			return a.SessionAffinity.ResolveRoute(ctx, requested, chain)
+		}
+		eligible = chain
 	}
-	resolved := a.SessionAffinity.ResolveRoute(ctx, requested, eligible)
-	if len(resolved) == 0 || len(eligible) == 0 || resolved[0] == eligible[0] {
+	resolved := a.SessionAffinity.ResolveRoute(ctx, requested, slices.Concat(eligible, only))
+	if len(resolved) == 0 || resolved[0] == eligible[0] {
 		return chain
 	}
 	// The native policy moved a still-eligible session route to the front.
 	// Keep all explicitly configured fallbacks in their original order.
 	at := slices.Index(chain, resolved[0])
+	if at < 0 && slices.Contains(only, resolved[0]) {
+		return append([]schemas.Route{resolved[0]}, chain...)
+	}
 	if at < 1 {
 		return chain
 	}
@@ -101,25 +106,8 @@ func (a *adaptiveAffinity) ResolveKey(ctx *schemas.BifrostContext, provider sche
 	if !bound || !a.Enabled() || !supportsRequest(ctx) {
 		return key, bound
 	}
-	a.syncKey(provider, key)
-	id := routeID{provider, model, key.ID}
-	now := a.now()
 	lease, checking := ctx.Value(probeContextKey{}).(probeReservation)
-	a.mu.Lock()
-	held := a.holdLocked(id, now) != nil
-	admitted := held && checking && lease.routeID == id && a.reservationCurrentLocked(lease, now)
-	a.mu.Unlock()
-	if held {
-		// A placed replay cannot enter SelectKey, which normally claims
-		// due checks. Respect an existing admission or claim this key only.
-		if bifrost.IsPlacedReplay(ctx) {
-			return key, admitted || a.reserveCondition(ctx, id)
-		}
-		// Native Observe will settle the binding from the actual outcome.
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineLoadbalancing, schemas.LogLevelInfo, fmt.Sprintf("Session preference for %s on %s/%s is unavailable; selecting an eligible key", key.Name, provider, model))
-		return schemas.Key{}, false
-	}
-	if checking && !lease.providerOnly && lease.routeID != id {
+	if checking && !lease.providerOnly && lease.routeID != (routeID{provider, model, key.ID}) {
 		a.releaseUnusedProbe(ctx, lease)
 	}
 	return key, true

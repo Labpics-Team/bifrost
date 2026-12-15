@@ -563,6 +563,13 @@ func TestAdaptiveResolvedIncidentKeepsFailureCauseAfterRestart(t *testing.T) {
 	if err != nil || detail.Incident.FailureClass != string(schemas.FailureClassRateLimit) {
 		t.Fatalf("detail cause depends on the event page: %+v %v", detail, err)
 	}
+	// The provider aggregate explains the observed effect across credentials.
+	// An unrelated key must never be labelled with its sibling's refusal.
+	aggregate, err := loaded.ListIncidents(context.Background(), IncidentQuery{Scope: "provider_model"})
+	if err != nil || len(aggregate.Incidents) != 1 || aggregate.Incidents[0].FailureClass != "error_rate" || aggregate.Incidents[0].Status != "resolved" {
+		t.Fatalf("provider evidence lost after recovery: %+v %v", aggregate, err)
+	}
+
 }
 
 func TestAdaptiveProbeAdmissionIsVolatileUntilCompletion(t *testing.T) {
@@ -889,7 +896,7 @@ func TestAdaptivePartialHoldDegradesProviderAndDefersDiagnostic(t *testing.T) {
 	}
 	c.flushDiagnostics()
 	i := c.incidentLocked(routeID{Provider: "p1", Model: "new-model"})
-	if i == nil || i.State != "degraded" {
+	if i == nil || i.State != "degraded" || i.FailureClass != "some_keys" {
 		t.Fatalf("partial provider failure not recorded: %+v", i)
 	}
 }

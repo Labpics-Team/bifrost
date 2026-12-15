@@ -131,6 +131,50 @@ func TestAdaptiveSharesTrafficAcrossUsableProviders(t *testing.T) {
 	share("persistent rate limits", 1, 10)
 }
 
+// A slowdown observed by both baselines must have the same effect as
+// the same slowdown observed by one. Sweep the selector, not the formula.
+func TestAdaptiveLatencyCountsOnce(t *testing.T) {
+	for _, keyless := range []bool{false, true} {
+		for _, factor := range []float64{2, 4, 9} {
+			share := func(own, peer float64) int {
+				c, _ := providerController()
+				c.keyless = func(schemas.ModelProvider) bool { return keyless }
+				ids := []string{"a", "b"}
+				if keyless {
+					ids = []string{""}
+				}
+				for _, id := range ids {
+					for _, provider := range []schemas.ModelProvider{"p1", "p2"} {
+						observe(c, provider, "m", id, nil)
+						r := c.routes[routeID{provider, "m", id}]
+						if provider == "p1" {
+							r.LatencyMS, r.BaselineLatencyMS = 100*factor, own
+						} else {
+							r.LatencyMS, r.BaselineLatencyMS = peer, peer
+						}
+					}
+				}
+				n := 0
+				for i := range 40 {
+					c.draw = func() float64 { return (float64(i) + 0.5) / 40 }
+					req := routeRequest("")
+					if err := c.Route(testContext(), req); err != nil {
+						t.Fatal(err)
+					}
+					if p, _, _ := req.GetRequestFields(); p == "p1" {
+						n++
+					}
+				}
+				return n
+			}
+			own, peer, both := share(100, 100*factor), share(100*factor, 100), share(100, 100)
+			if own != peer || both != own || both <= 0 || both >= 20 {
+				t.Fatalf("keyless=%v factor=%v local=%d peer=%d both=%d", keyless, factor, own, peer, both)
+			}
+		}
+	}
+}
+
 func TestAdaptiveProviderWeightUsesLiveModelLoad(t *testing.T) {
 	c, now := providersWithLatencyGap("p2")
 	ctx := testContext()
@@ -191,8 +235,9 @@ func TestAdaptiveAllFailedDirectionsKeepNativeScope(t *testing.T) {
 				if err := c.Route(ctx, req); err != nil {
 					t.Fatal(err)
 				}
-				if p, _, f := req.GetRequestFields(); p != tc.want || len(f) != 0 {
-					t.Fatalf("native scope changed: %s %+v, want %s without inferred failing fallbacks", p, f, tc.want)
+				p, _, f := req.GetRequestFields()
+				if p != tc.want || len(f) != 0 {
+					t.Fatalf("native scope changed: %s %+v, want %s", p, f, tc.want)
 				}
 			}
 		})

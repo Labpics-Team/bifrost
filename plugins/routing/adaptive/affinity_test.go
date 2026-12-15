@@ -13,7 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/kvstore"
 )
 
-func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
+func TestAdaptiveNativeAffinityPrecedesSharedHealth(t *testing.T) {
 	c, now := providerController()
 	kv, err := kvstore.New(kvstore.Config{})
 	if err != nil {
@@ -47,13 +47,13 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 	}
 	observe(c, "p1", "m", "a", responseError(401))
 	heldCtx := ctx()
-	if _, ok := affinity.ResolveKey(heldCtx, "p1", "m", testKeys); ok {
-		t.Fatal("held key retained by affinity")
+	if key, ok := affinity.ResolveKey(heldCtx, "p1", "m", testKeys); !ok || key.ID != "a" {
+		t.Fatal("another session displaced the warm key")
 	}
 	if key, _ := bifrost.SessionStateString(kv, keyBinding); key != "a" {
 		t.Fatal("selection changed the native binding before a served outcome")
 	}
-	key, err := c.SelectKey(heldCtx, testKeys, "p1", "m")
+	key, err := c.SelectKey(testContext(), testKeys, "p1", "m")
 	if err != nil || key.ID != "b" {
 		t.Fatalf("healthy sibling not selected: %v %v", key.ID, err)
 	}
@@ -62,11 +62,31 @@ func TestAdaptiveNativeAffinityCannotKeepFailedRouteOrKey(t *testing.T) {
 		t.Fatal("native outcome did not move the binding to the served key")
 	}
 	observe(c, "p1", "m", "b", responseError(401))
-	if selected := affinity.ResolveRoute(ctx(), requested, chain); selected[0] != p2 || len(selected) != 2 {
-		t.Fatalf("failed route promoted or fallback pruned: %+v", selected)
+	if selected := affinity.ResolveRoute(ctx(), requested, chain); selected[0] != p1 || len(selected) != 2 {
+		t.Fatalf("shared health displaced a warm route or pruned a fallback: %+v", selected)
 	}
-	if _, found := bifrost.SessionStateString(kv, routeBinding); found {
-		t.Fatal("native failed route binding not cleared")
+	if _, found := bifrost.SessionStateString(kv, routeBinding); !found {
+		t.Fatal("native route binding cleared without a session outcome")
+	}
+	// The same admissible route can be a session preference without
+	// becoming a fallback or arming a TTFT deadline for a new session.
+	for _, warm := range []bool{false, true} {
+		caller := ctx()
+		if !warm {
+			caller.SetValue(schemas.BifrostContextKeySessionID, "first-turn")
+		}
+		req := routeRequest("")
+		if err := c.Route(caller, req); err != nil {
+			t.Fatal(err)
+		}
+		p, _, fallbacks := req.GetRequestFields()
+		if p != "p2" || len(fallbacks) != 0 {
+			t.Fatalf("held route scheduled for new work: %s %+v", p, fallbacks)
+		}
+		got := affinity.ResolveRoute(caller, requested, []schemas.Route{p2})
+		if warm && (len(got) != 2 || got[0] != p1) || !warm && (len(got) != 1 || got[0] != p2) {
+			t.Fatalf("warm=%v got %+v", warm, got)
+		}
 	}
 	// A due recovery check must not steal a healthy session.
 	if err := kv.SetWithTTL(routeBinding, bifrost.RouteStateValue(p2), time.Hour); err != nil {
@@ -258,8 +278,8 @@ func TestAdaptiveNativeAffinityRespectsConfiguredKeyWeightsMode(t *testing.T) {
 		t.Fatalf("disabled adaptive key selection still overrides affinity: %s %v", key.ID, ok)
 	}
 	observe(c, "p1", "m", "a", responseError(401))
-	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); ok && key.ID == "a" {
-		t.Fatal("configured weights mode followed a held credential")
+	if key, ok := affinity.ResolveKey(ctx, "p1", "m", testKeys); !ok || key.ID != "a" {
+		t.Fatal("a different session changed the binding")
 	}
 }
 
@@ -464,8 +484,8 @@ func TestAdaptivePlacedReplayRechecksItsOwnKey(t *testing.T) {
 		}
 	}
 	hold("a")
-	request(schemas.OpenAI, true, "")   // Too early to recheck a.
-	request(schemas.OpenAI, false, "b") // A portable turn can use b.
+	request(schemas.OpenAI, true, "a") // A hold never vetoes the session.
+	request(schemas.OpenAI, false, "a")
 	*now = now.Add(time.Minute)
 	request(schemas.OpenAI, true, "a") // A named provider skips adaptive route selection.
 	hold("a")
@@ -480,7 +500,7 @@ func TestAdaptivePlacedReplayRechecksItsOwnKey(t *testing.T) {
 		t.Fatal("fixture could not reserve a")
 	}
 	lease := other.Value(probeContextKey{}).(probeReservation)
-	request("", true, "") // Cannot take another request's check or try b.
+	request("", true, "a") // The lease limits optional checks, not session traffic.
 	if !c.reservationCurrentLocked(lease, *now) || !c.reserveCondition(testContext(), routeID{schemas.OpenAI, "m", "b"}) {
 		t.Fatal("blocked continuation stole a or stranded b's unused check")
 	}

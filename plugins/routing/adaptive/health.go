@@ -42,6 +42,18 @@ func (r *route) latencyRatio(peerBaseline float64) float64 {
 	return ratio
 }
 
+// Keep the incident's opening signal, even after the route has recovered.
+func (r *route) degradation() string {
+	switch {
+	case r.ErrorRate > 0.05:
+		return "error_rate"
+	case r.latencyRatio(0) >= degradedLatencyRatio:
+		return "latency"
+	default:
+		return ""
+	}
+}
+
 func latencyFactor(ratio float64) float64 {
 	return 0.5 + 0.5/math.Sqrt(max(1, ratio))
 }
@@ -60,11 +72,17 @@ func (r *route) recovering() bool {
 // Health is independent of current load. During recovery clean outcomes
 // earn back traffic without a second penalty for the preceding failures.
 func (r *route) healthScore(peerBaseline float64) float64 {
-	latency := latencyFactor(r.latencyRatio(peerBaseline))
-	if r.recovering() {
-		return latency * (0.1 + 0.18*float64(min(r.Recoveries, 5)))
+	return r.reliability() * latencyFactor(r.latencyRatio(peerBaseline))
+}
+
+func (r *route) reliability() float64 {
+	if r == nil {
+		return 1
 	}
-	return latency * math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
+	if r.recovering() {
+		return 0.1 + 0.18*float64(min(r.Recoveries, 5))
+	}
+	return math.Max(0.05, math.Pow(1-r.ErrorRate, 3))
 }
 
 // Bound the effect of long streams so a fast refusal cannot outweigh
