@@ -238,6 +238,9 @@ func TestAzureResponsesOutputPreamble(t *testing.T) {
 		event string
 		want  bool
 	}{
+		{"foreground startup", `{"type":"response.created","response":{"id":"resp_1","status":"in_progress","background":false}}`, true},
+		{"accepted background job", `{"type":"response.created","response":{"id":"resp_1","status":"queued","background":true}}`, false},
+		{"queued background job", `{"type":"response.queued","response":{"id":"resp_1","status":"queued","background":true}}`, false},
 		{
 			"empty assistant item",
 			`{"type":"response.output_item.added","item":{"type":"message","role":"assistant","status":"in_progress","content":[]}}`,

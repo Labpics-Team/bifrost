@@ -651,6 +651,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 	caps := schemas.ResolveModelCaps(baseProvider, capModel)
 
+	// A native Responses client can request encrypted history before a
+	// new model appears in the catalogue. Honour an explicit capability.
+	params := bifrostReq.Params
+	nativeReasoning := baseProvider == schemas.OpenAI && params != nil && params.Reasoning != nil &&
+		(len(params.Reasoning.Experimental) > 0 || slices.Contains(params.Include, "reasoning.encrypted_content"))
+	supportsReasoning := caps.SupportsReasoning(nativeReasoning || IsOpenAIReasoningModel(capModel))
+
 	var messages []schemas.ResponsesMessage
 	// OpenAI models (except for gpt-oss) do not support reasoning content blocks, so we need to convert them to summaries, if there are any
 	// OpenAI also doesn't support compaction content blocks, so we need to convert them to text blocks,
@@ -991,7 +998,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			messages = append(messages, message)
 		} else if message.ResponsesReasoning != nil {
 			usesContentBlocks := caps.SupportsReasoningContentBlocks(defaultSupportsReasoningContentBlocks(baseProvider, capModel))
-			isReasoning := caps.SupportsReasoning(IsOpenAIReasoningModel(capModel))
+			nativeReplay := baseProvider == schemas.OpenAI && message.Type != nil && *message.Type == schemas.ResponsesMessageTypeReasoning &&
+				(hasOpenAIReplayID(&message) || schemas.IsSessionAffinityActive(ctx))
+			isReasoning := supportsReasoning || nativeReplay && caps.SupportsReasoning(true)
 
 			// Models that read reasoning from summary[] have nothing to gain from a
 			// reasoning-only message carrying content blocks alone, so skip it.
@@ -1038,7 +1047,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				// Strip cross-provider encrypted content that non-reasoning models cannot decrypt.
 				// Reasoning models (o1/o3/o4/GPT-5) may use EncryptedContent for multi-turn state.
 				// Compaction items always carry encrypted_content and must never be stripped.
-				isCompactionMessage := message.Type != nil && *message.Type == schemas.ResponsesMessageTypeCompaction
+				isCompactionMessage := message.Type != nil && message.Type.IsCompaction()
 				if !isReasoning && !isCompactionMessage {
 					message.ResponsesReasoning.EncryptedContent = nil
 				}
@@ -1118,8 +1127,6 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		stripResponsesCacheBreakpoints(messages, false)
 	}
 
-	// Updating params
-	params := bifrostReq.Params
 	asyncToolsSupported := caps.SupportsAsyncTools(defaultSupportsAsyncTools(capModel))
 	messages = normalizeAsyncCallItems(messages, asyncToolsSupported)
 	// Create the responses request with properly mapped parameters
@@ -1265,7 +1272,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// Handle OpenAI-specific parameter filtering
 			// Only o1/o3 series models support reasoning.effort
 			// Regular models like gpt-4o, gpt-4, gpt-3.5-turbo don't support it
-			if (bifrostReq.Provider == schemas.OpenAI || bifrostReq.Provider == schemas.Azure) && !caps.SupportsReasoning(IsOpenAIReasoningModel(capModel)) {
+			if (bifrostReq.Provider == schemas.OpenAI || bifrostReq.Provider == schemas.Azure) && !supportsReasoning {
 				// Clear reasoning for non-reasoning OpenAI models to avoid API errors
 				req.ResponsesParameters.Reasoning = nil
 			}
@@ -1299,7 +1306,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		if base == schemas.OpenAI || base == schemas.Azure {
 			// Codex asks for encrypted reasoning on every request; models that do not
 			// reason reject it ("Encrypted content is not supported with this model").
-			if !caps.SupportsReasoning(IsOpenAIReasoningModel(capModel)) &&
+			if !supportsReasoning &&
 				slices.Contains(req.ResponsesParameters.Include, "reasoning.encrypted_content") {
 				req.ResponsesParameters.Include = slices.DeleteFunc(slices.Clone(req.ResponsesParameters.Include), func(s string) bool {
 					return s == "reasoning.encrypted_content"
@@ -1616,6 +1623,8 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 		schemas.ResponsesToolTypeComputerUsePreview,
 		schemas.ResponsesToolTypeProgrammaticToolCalling:
 		return provider != schemas.BedrockMantle && provider != schemas.Bedrock
+	case schemas.ResponsesToolTypeClock:
+		return provider == schemas.OpenAI || provider == schemas.Azure
 	case schemas.ResponsesToolTypeXSearch:
 		return provider == schemas.XAI
 	}

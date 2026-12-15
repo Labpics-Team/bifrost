@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 )
@@ -88,7 +89,7 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 				}
 			}
 			key, _ := SessionStateString(kv, binding)
-			if requestErr != nil || output != "ok" || hitsA.Load() != 2 || hitsB.Load() != 1 || key != "b" {
+			if requestErr != nil || output != "ok" || hitsA.Load() != 1 || hitsB.Load() != 1 || key != "b" {
 				t.Fatalf("output=%q error=%v attempts=%d/%d binding=%q", output, requestErr, hitsA.Load(), hitsB.Load(), key)
 			}
 			// A parallel branch moved back to A. The response itself still lives
@@ -98,7 +99,7 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 			}
 			next := scenarioRequest(schemas.OpenAI, "m", nil).ToResponsesRequest()
 			next.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_b")}
-			if _, err := client.ResponsesRequest(sessionCtx(name), next); err != nil || hitsA.Load() != 2 || hitsB.Load() != 2 {
+			if _, err := client.ResponsesRequest(sessionCtx(name), next); err != nil || hitsA.Load() != 1 || hitsB.Load() != 2 {
 				t.Fatalf("stored branch sent to wrong key: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 			}
 			requireSessionState(t, kv, name, SessionStateKindKey, schemas.OpenAI, "m", "a")
@@ -109,29 +110,24 @@ func TestSessionRetryPreservesPortableResponsesWire(t *testing.T) {
 	}
 }
 
-func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
+func TestSessionRetryUsesNativeKeyPool(t *testing.T) {
 	for _, tc := range []struct {
-		name                            string
-		hint                            string
-		state                           string
-		failures, retries, wantA, wantB int
-		pin, opaque, stream, wantError  bool
+		name, state, hint      string
+		retries, wantA, wantB  int
+		pin, stream, wantError bool
 	}{
-		{name: "recovers on warm key", failures: 1, retries: 2, wantA: 2},
-		{name: "repeated refusal spills", failures: 10, retries: 4, wantA: 2, wantB: 1},
-		{name: "long hint spills", hint: "60", failures: 10, retries: 2, wantA: 1, wantB: 1},
-		{name: "rent respects budget", failures: 10, retries: 1, wantA: 2, wantError: true},
-		{name: "zero retries", failures: 10, wantA: 1, wantError: true},
-		{name: "explicit pin", failures: 10, retries: 3, pin: true, wantA: 4, wantError: true},
-		{name: "opaque history", failures: 10, retries: 3, opaque: true, wantA: 4, wantError: true},
-		{name: "file reference", state: "file", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
-		{name: "image reference", state: "image", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
-		{name: "container reference", state: "container", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
-		{name: "unknown extension", state: "extension", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
-		{name: "native tool", state: "tool", failures: 10, retries: 2, opaque: true, wantA: 3, wantError: true},
-		{name: "stream recovers on warm key", failures: 1, retries: 2, stream: true, wantA: 2},
-		{name: "stream refusal spills", failures: 10, retries: 4, stream: true, wantA: 2, wantB: 1},
-		{name: "stream long hint spills", hint: "60", failures: 10, retries: 2, stream: true, wantA: 1, wantB: 1},
+		{name: "one retry", retries: 1, wantA: 1, wantB: 1},
+		{name: "long hint", hint: "60", retries: 2, wantA: 1, wantB: 1},
+		{name: "zero retries", wantA: 1, wantError: true},
+		{name: "explicit pin", retries: 3, pin: true, wantA: 4, wantError: true},
+		{name: "signature", state: "signature", retries: 3, wantA: 1, wantB: 1},
+		{name: "file reference", state: "file", retries: 2, wantA: 1, wantB: 1},
+		{name: "image reference", state: "image", retries: 2, wantA: 1, wantB: 1},
+		{name: "container reference", state: "container", retries: 2, wantA: 1, wantB: 1},
+		{name: "unknown extension", state: "extension", retries: 2, wantA: 1, wantB: 1},
+		{name: "native tool", state: "tool", retries: 2, wantA: 1, wantB: 1},
+		{name: "stream", retries: 2, stream: true, wantA: 1, wantB: 1},
+		{name: "stream long hint", hint: "60", retries: 2, stream: true, wantA: 1, wantB: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := newScenarioUpstream(t)
@@ -139,14 +135,14 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 			account.configs[provA].NetworkConfig.MaxRetries = tc.retries
 			kv := newMockKVStore()
 			client := scenarioClient(t, account, nil, kv)
-			ctx := sessionCtx("rent")
+			ctx := sessionCtx("rotation")
 			defer ctx.Cancel()
 			stateKey := SessionStateKey(ctx, SessionStateKindKey, string(provA), "m")
 			if err := kv.SetWithTTL(stateKey, "a", time.Hour); err != nil {
 				t.Fatal(err)
 			}
 			u.mu.Lock()
-			u.status["sk-a"], u.remaining["sk-a"] = http.StatusTooManyRequests, tc.failures
+			u.status["sk-a"], u.remaining["sk-a"] = http.StatusTooManyRequests, tc.retries+1
 			u.mu.Unlock()
 			if tc.hint != "" {
 				u.reply("sk-a", scenarioReply{status: http.StatusTooManyRequests, body: azureRateLimitBody, header: map[string]string{"Retry-After": tc.hint}})
@@ -155,7 +151,7 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "a")
 			}
 			request := scenarioRequest(provA, "m", nil)
-			if tc.opaque && tc.state == "" {
+			if tc.state == "signature" {
 				request.Input = append(request.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{{Signature: schemas.Ptr("synthetic-signature")}}}})
 			}
 			switch tc.state {
@@ -188,11 +184,6 @@ func TestSessionRetryRentsOnceThenUsesAvailableKey(t *testing.T) {
 				t.Fatalf("error = %v, wantError = %v", err, tc.wantError)
 			}
 			requireHits(t, u, map[string]int{"sk-a": tc.wantA, "sk-b": tc.wantB})
-			if tc.opaque {
-				if key, _ := SessionStateString(kv, stateKey); key != "a" {
-					t.Fatalf("temporary refusal lost opaque replay's binding: %q", key)
-				}
-			}
 			if tc.wantB > 0 {
 				if key, _ := SessionStateString(kv, stateKey); key != "b" {
 					t.Fatalf("successful spill binding = %q", key)
@@ -221,5 +212,135 @@ func TestSessionToolReferences(t *testing.T) {
 	call.Output = &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{FileID: schemas.Ptr("file_session")}}}
 	if !RequiresSessionPlacement(ctx, req) {
 		t.Fatal("file reference inside tool output became portable")
+	}
+}
+
+// A provider can accept work and then fail before the first output token.
+func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
+	for _, source := range []string{"error", "stream", "timeout"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := sessionCtx("test")
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			job := &schemas.BifrostPassthroughJob{ID: "stored-job"}
+			calls := 0
+			handle := func(_ schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				calls++
+				err := createBifrostError("service unavailable", Ptr(503), nil, false)
+				switch source {
+				case "stream":
+					ctx.SetValue(schemas.BifrostContextKeyStreamProviderJob, job)
+				default:
+					err.ExtraFields.ProviderJob = job
+					if source == "timeout" {
+						deadline := providerUtils.NewAttemptAbort(time.Hour)
+						deadline.Expire()
+						ctx.SetValue(schemas.BifrostContextKeyStreamAttemptAbort, deadline)
+					}
+				}
+				return nil, err
+			}
+			_, err := executeRequestWithRetries(ctx, createTestConfig(2, time.Millisecond, time.Millisecond), handle, nil, schemas.ResponsesStreamRequest, schemas.OpenAI, "m", nil, NewDefaultLogger(schemas.LogLevelError))
+			if calls != 1 || err == nil || shouldContinueWithFallbacks(ctx, err) {
+				t.Fatalf("request replayable after %d calls: %v", calls, err)
+			}
+			if err.ExtraFields.ProviderJob != job {
+				t.Fatal("lost the original job")
+			}
+			if source == "timeout" && !isFirstTokenTimeoutError(err) {
+				t.Fatal("lost the timeout")
+			}
+		})
+	}
+	t.Run("one-shot body", func(t *testing.T) {
+		const payload = `{"model":"m","input":"original user work"}`
+		var calls atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != payload {
+				t.Errorf("received %q, err=%v", body, err)
+			}
+			writeJSON(w, 503, `{"error":{"message":"unavailable"}}`)
+		}))
+		t.Cleanup(up.Close)
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
+		account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 2
+		client := scenarioClient(t, account, nil, newMockKVStore())
+		ctx := sessionCtx("upload")
+		defer ctx.Cancel()
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(payload))
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(payload))
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
+		request := scenarioRequest(schemas.OpenAI, "m", []schemas.Fallback{{Provider: schemas.OpenAI, Model: "another"}}).ToResponsesRequest()
+		request.Input = nil
+		_, err := client.ResponsesRequest(ctx, request)
+		if calls.Load() != 1 || err == nil || err.StatusCode == nil || *err.StatusCode != 503 {
+			t.Fatalf("one-shot upload: calls=%d err=%v", calls.Load(), err)
+		}
+	})
+}
+
+func TestSessionStoredKeyFallback(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	var closed atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if gjson.GetBytes(body, "previous_response_id").Str != "resp_prior" {
+			t.Errorf("dropped history: %s", body)
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer sk-a":
+			hitsA.Add(1)
+			writeJSON(w, 404, `{"error":{"code":"previous_response_not_found","message":"Unknown stored response"}}`)
+		case "Bearer sk-b":
+			hitsB.Add(1)
+			if closed.Load() {
+				writeJSON(w, 404, `{"error":{"param":"previous_response_id","message":"Unknown stored response"}}`)
+				return
+			}
+			writeJSON(w, 200, `{"id":"resp_b","object":"response","model":"m","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"resumed"}]}]}`)
+		default:
+			t.Error("unrelated credential saw stored state")
+		}
+	}))
+	t.Cleanup(up.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1), scenarioKey("c", 1)})
+	pinned := schemas.Fallback{Provider: schemas.OpenAI, Model: "m", KeyID: "a"}
+	allowed := schemas.Fallback{Provider: schemas.OpenAI, Model: "m", KeyID: "b"}
+	other := schemas.Fallback{Provider: schemas.OpenAI, Model: "another", KeyID: "c"}
+	router := &scenarioRouter{route: fixedRoute(pinned, other, allowed)}
+	client := scenarioClient(t, account, router, newMockKVStore())
+	ctx := sessionCtx("placed")
+	defer ctx.Cancel()
+	req := scenarioRequest("", "m", nil).ToResponsesRequest()
+	req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prior")}
+	reply, err := client.ResponsesRequest(ctx, req)
+	if err != nil || hitsA.Load() != 1 || hitsB.Load() != 1 || reply == nil || len(reply.Output) != 1 ||
+		reply.Output[0].Content == nil || len(reply.Output[0].Content.ContentBlocks) != 1 || *reply.Output[0].Content.ContentBlocks[0].Text != "resumed" {
+		t.Fatalf("pinned key fallback: A=%d B=%d error=%v response=%v", hitsA.Load(), hitsB.Load(), err, reply)
+	}
+
+	// The same explicit backup must not re-enter an exhausted unpinned pool.
+	closed.Store(true)
+	hitsA.Store(0)
+	hitsB.Store(0)
+	fresh := NewMockAccount()
+	fresh.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
+	fresh.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+	pinned.KeyID = ""
+	client = scenarioClient(t, fresh, &scenarioRouter{route: fixedRoute(pinned, allowed, allowed)}, newMockKVStore())
+	otherCtx := sessionCtx("unpinned")
+	defer otherCtx.Cancel()
+	req = scenarioRequest("", "m", nil).ToResponsesRequest()
+	req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prior")}
+	_, err = client.ResponsesRequest(otherCtx, req)
+	if err == nil || hitsA.Load() != 1 || hitsB.Load() != 1 || err.StatusCode == nil || *err.StatusCode != 404 {
+		t.Fatalf("exhausted history: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 	}
 }

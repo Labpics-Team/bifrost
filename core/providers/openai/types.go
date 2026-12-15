@@ -1603,6 +1603,7 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 	// Copy reasoning but set MaxTokens to nil
 	if resp.Reasoning != nil {
 		aux.Reasoning = &schemas.ResponsesParametersReasoning{
+			Experimental:    resp.Reasoning.Experimental,
 			Effort:          resp.Reasoning.Effort,
 			GenerateSummary: resp.Reasoning.GenerateSummary,
 			Summary:         resp.Reasoning.Summary,

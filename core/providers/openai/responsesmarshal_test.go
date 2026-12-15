@@ -16,6 +16,35 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Keep the deadline and clock together when requested. Preserve an explicit
+// effort on clients that use it, without filling it in for other clients.
+func TestOpenAIResponsesRequest_PersistentReasoning(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	const wire = `{"model":"gpt-6.3-astra","input":"continue","background":true,"prompt_cache_key":"prefix","tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`
+	var request OpenAIResponsesRequest
+	require.NoError(t, sonic.UnmarshalString(wire, &request))
+	decoded := request.ToBifrostResponsesRequest(ctx)
+	decoded.Provider = schemas.OpenAI
+	data, err := ToOpenAIResponsesRequest(ctx, decoded).MarshalJSON()
+	require.NoError(t, err)
+	for _, path := range []string{"reasoning.experimental", "tools", "background", "prompt_cache_key"} {
+		require.JSONEq(t, gjson.Get(wire, path).Raw, gjson.GetBytes(data, path).Raw, path)
+	}
+	require.False(t, gjson.GetBytes(data, "reasoning.effort").Exists(), string(data))
+
+	// Clients can also send an explicit effort. Do not normalize it into
+	// an effort tier or manufacture an experimental policy.
+	var explicit OpenAIResponsesRequest
+	require.NoError(t, sonic.UnmarshalString(`{"model":"gpt-6.3-astra","input":"continue","reasoning":{"effort":"disabled"}}`, &explicit))
+	decoded = explicit.ToBifrostResponsesRequest(ctx)
+	decoded.Provider = schemas.OpenAI
+	data, err = ToOpenAIResponsesRequest(ctx, decoded).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "disabled", gjson.GetBytes(data, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(data, "reasoning.experimental").Exists())
+}
+
 func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -46,7 +46,7 @@ type sessionResolution struct {
 	fallbackKeyRoute   schemas.Route // the last fallback's binding was observed, not followed
 	fallbackKeyVersion uint64
 	reference          schemas.Route // exact owner of an earlier response or tool turn
-	scope              replayScope   // fixed before selecting the route or arming a fallback timer
+	placed             bool          // fixed before selecting the route or arming a fallback timer
 	unavailable        bool          // a referenced placement is no longer offered
 	local              bool          // a plugin answered without dispatch
 }
@@ -187,11 +187,16 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return candidate, len(eligible) > 1
 	}
+	// A replacement key can have access to the same history. Only a
+	// successful continuation may replace the preference we observed.
 	if IsPlacedReplay(ctx) {
-		a.remember(ctx, func(r *sessionResolution) { r.unavailable = true })
-		return schemas.Key{}, false
+		a.remember(ctx, func(r *sessionResolution) {
+			r.keyRoute = schemas.Route{Provider: provider, Model: model}
+			r.keyVersion = version
+		})
+	} else {
+		a.forget(key, version, fmt.Sprintf("ineligible key binding on %s/%s", provider, model))
 	}
-	a.forget(key, version, fmt.Sprintf("ineligible key binding on %s/%s", provider, model))
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session last used for %s/%s is no longer eligible, so one is being picked", provider, model))
 	return schemas.Key{}, false
 }
@@ -209,7 +214,7 @@ func markLocalAnswer(ctx *schemas.BifrostContext) {
 // IsPlacedReplay reports whether affinity is resolving a stateful continuation.
 func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	return resolved.scope == placedInput
+	return resolved.placed
 }
 
 // Observe implements schemas.SessionAffinity: a served request binds the session to the route
@@ -237,8 +242,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	}
 	// A refused continuation neither moves nor refreshes its placement.
 	// Availability and access still come from the current eligible pool.
-	if outcome.Served == nil && (resolved.scope == placedInput || cancelledByCaller(outcome.Err) ||
-		resolved.scope == unknownInput && ClassifyFailure(outcome.Err) == schemas.FailureClassRateLimit) {
+	if outcome.Served == nil && (resolved.placed || cancelledByCaller(outcome.Err)) {
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
@@ -401,21 +405,37 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// else, so whichever way this request goes, including the returns below that never ask the
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
-	if scope := replayOf(ctx, req); scope != portableInput {
-		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: scope, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
+	if RequiresSessionPlacement(ctx, req) {
+		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{placed: true, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
 	}
 	bifrost.applySessionRoute(ctx, requested, req)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
 	provider, model, fallbacks := req.GetRequestFields()
 	if resolved.unavailable || resolved.reference.Provider != "" && (resolved.reference.Provider != provider || resolved.reference.Model != model) {
-		return providerUtils.NewBifrostBadRequestError("The route that served this session is unavailable for its stored history. Restore that route or send a self-contained request.")
+		return providerUtils.NewBifrostBadRequestError("The route that served this session is unavailable for its stored history. " + resumeHistory)
 	}
-	// The native route must be promoted before alternatives are removed. A
-	// fallback-only TTFT timer must never cut off the sole usable placement.
-	if resolved.scope == placedInput {
-		if len(fallbacks) > 0 {
-			req.SetFallbacks(nil)
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Kept the route carrying session state. No fallback established access to that state.")
+	// Only an explicit alternative key for the same provider and model
+	// can continue this placement. Implicit siblings already share a pool.
+	if resolved.placed && len(fallbacks) != 0 {
+		var compatible []schemas.Fallback
+		pin, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
+		name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
+		// Without a pin, core already walks this pool. A second walk would
+		// forget which credentials refused this history.
+		pin = strings.TrimSpace(pin)
+		if pin != "" || strings.TrimSpace(name) != "" {
+			seen := map[string]bool{pin: true}
+			for _, fb := range fallbacks {
+				key := strings.TrimSpace(fb.KeyID)
+				if !fb.Inferred && fb.Provider == provider && fb.Model == model && key != "" && !seen[key] {
+					seen[key] = true
+					compatible = append(compatible, fb)
+				}
+			}
+		}
+		if len(compatible) != len(fallbacks) {
+			req.SetFallbacks(compatible)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Kept only fallback keys on the route carrying session state.")
 		}
 	}
 	return nil

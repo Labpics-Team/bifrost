@@ -780,6 +780,10 @@ func TestResponsesStoredContext(t *testing.T) {
 	for _, tc := range []struct{ field, id string }{
 		{"previous_response_id", "resp_prev"},
 		{"conversation", "conv_prev"},
+		{"item_reference", "msg_prev"},
+		{"compaction", "cmp_prev"},
+		{"context_compaction", "cmp_prev"},
+		{"compaction_summary", "cmp_prev"},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -789,8 +793,18 @@ func TestResponsesStoredContext(t *testing.T) {
 					return
 				}
 				var fields map[string]json.RawMessage
-				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || string(fields[tc.field]) != `"`+tc.id+`"` {
-					t.Errorf("lost %s on native route: %s (%v)", tc.field, fields[tc.field], err)
+				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil {
+					t.Error(err)
+				} else if tc.field == "conversation" || tc.field == "previous_response_id" {
+					if string(fields[tc.field]) != `"`+tc.id+`"` {
+						t.Errorf("lost %s on native route: %s", tc.field, fields[tc.field])
+					}
+				} else {
+					var input []map[string]any
+					if err := json.Unmarshal(fields["input"], &input); err != nil || len(input) != 2 || input[0]["id"] != tc.id || input[0]["type"] != tc.field ||
+						(tc.field != "item_reference" && input[0]["encrypted_content"] != "checkpoint") {
+						t.Errorf("lost native history: %s", fields["input"])
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprint(w, `{"id":"resp_next","object":"response","model":"openai/gpt-5.4","status":"completed","output":[]}`)
@@ -807,10 +821,17 @@ func TestResponsesStoredContext(t *testing.T) {
 				}},
 				Params: &schemas.ResponsesParameters{},
 			}
-			if tc.field == "conversation" {
+			switch tc.field {
+			case "conversation":
 				req.Params.Conversation = &schemas.ResponsesResponseConversation{ResponsesResponseConversationStr: &tc.id}
-			} else {
+			case "previous_response_id":
 				req.Params.PreviousResponseID = &tc.id
+			default:
+				item := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageType(tc.field)), ID: &tc.id}
+				if tc.field != "item_reference" {
+					item.ResponsesReasoning = &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("checkpoint")}
+				}
+				req.Input = append([]schemas.ResponsesMessage{item}, req.Input...)
 			}
 			for _, stream := range []bool{false, true} {
 				var err *schemas.BifrostError

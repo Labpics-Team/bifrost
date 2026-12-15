@@ -148,12 +148,8 @@ func sessionChat(t *testing.T, client *Bifrost) string {
 	return resp.ExtraFields.RoutingInfo.Key
 }
 
-// Once the session's key is rejected, a sibling already rate-limited by this request is passed
-// over for one that has not been tried, as a request without a session would.
-// TestFixedKeyRetriesTheSameKeyAfterATransientFailure pins that a key the request is held to, by a
-// caller's pin or by its session's binding, is retried after a rate limit or a server error rather
-// than swapped for a sibling. Only a key the provider refuses outright moves a fixed request to
-// another key (TestSessionKeyRejectedOutrightMovesToItsSibling).
+// A caller pin holds across retries. A session follows the native
+// key walk only after its own key refuses the request.
 func TestFixedKeyRetriesTheSameKeyAfterATransientFailure(t *testing.T) {
 	for _, failure := range []struct {
 		name   string
@@ -214,13 +210,17 @@ func TestFixedKeyRetriesTheSameKeyAfterATransientFailure(t *testing.T) {
 				if bifrostErr != nil {
 					t.Fatalf("the retry should have served, got %v", bifrostErr.Error.Message)
 				}
-				if key := resp.ExtraFields.RoutingInfo.Key; key != "Key A" {
-					t.Fatalf("served by %q, want Key A", key)
+				key, auth := "Key A", "Bearer sk-a"
+				if hold == "session binding" && failure.status == http.StatusTooManyRequests {
+					key, auth = "Key B", "Bearer sk-b"
+				}
+				if got := resp.ExtraFields.RoutingInfo.Key; got != key {
+					t.Fatalf("served by %q, want %q", got, key)
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				if want := []string{"Bearer sk-a", "Bearer sk-a"}; !slices.Equal(used, want) {
-					t.Fatalf("upstream saw %v, want the held key twice: %v", used, want)
+				if want := []string{"Bearer sk-a", auth}; !slices.Equal(used, want) {
+					t.Fatalf("upstream saw %v, want %v", used, want)
 				}
 			})
 		}

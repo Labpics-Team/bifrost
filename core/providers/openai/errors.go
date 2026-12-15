@@ -112,7 +112,7 @@ func streamErrorStatus(field *schemas.ErrorField) int {
 	switch {
 	case matchesStreamErrorSignal(code, errType, "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "insufficient_quota"):
 		return fasthttp.StatusTooManyRequests
-	case matchesStreamErrorSignal(code, errType, "context_length_exceeded", "invalid_prompt", "invalid_request_error", "invalid_encrypted_content"):
+	case matchesStreamErrorSignal(code, errType, "context_length_exceeded", "invalid_prompt", "invalid_request_error", "invalid_encrypted_content", "previous_response_not_found", "conversation_not_found"):
 		return fasthttp.StatusBadRequest
 	}
 	// Unknown: the upstream failed and gave nothing to go on, which is what Bifrost

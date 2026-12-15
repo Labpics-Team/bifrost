@@ -4979,7 +4979,7 @@ func WaitForStreamUsage(ctx *schemas.BifrostContext) bool {
 
 // ErrStoredResponsesContext is shared by adapters that can send only the input
 // in this request. Dropping a history reference would start a new conversation.
-const ErrStoredResponsesContext = "this endpoint cannot continue stored Responses history (previous_response_id or conversation). Send the full input or use the endpoint that stored the history."
+const ErrStoredResponsesContext = "this endpoint cannot convert a stored response, conversation, item reference or encrypted checkpoint to messages. Use the original Responses endpoint or start a new session with the exported conversation and completed tool results."
 
 // ResponsesViaChat serves a Responses request through a provider's chat endpoint.
 func ResponsesViaChat(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest,

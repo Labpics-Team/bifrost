@@ -67,10 +67,28 @@ type BifrostResponsesRequest struct {
 	anthropicBillingHeader *anthropicBillingHeader
 }
 
-// UsesStoredContext reports a history pointer that a stateless conversion
-// cannot represent. Sending Input alone would start a different conversation.
-func (r *BifrostResponsesRequest) UsesStoredContext() bool {
+// HasConversationReference reports a request scoped to an existing conversation or response.
+func (r *BifrostResponsesRequest) HasConversationReference() bool {
 	return r != nil && r.Params != nil && (r.Params.PreviousResponseID != nil && *r.Params.PreviousResponseID != "" || r.Params.Conversation != nil)
+}
+
+// UsesStoredContext guards stateless adapters. Neither a reference nor an
+// opaque checkpoint can be converted into ordinary chat messages.
+func (r *BifrostResponsesRequest) UsesStoredContext() bool {
+	if r == nil {
+		return false
+	}
+	if r.HasConversationReference() {
+		return true
+	}
+	for i := range r.Input {
+		m := &r.Input[i]
+		if m.Type != nil && (*m.Type == ResponsesMessageTypeItemReference ||
+			m.Type.IsCompaction() && m.ResponsesReasoning != nil && m.EncryptedContent != nil && *m.EncryptedContent != "") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *BifrostResponsesRequest) GetRawRequestBody() []byte {
@@ -1387,13 +1405,14 @@ type ResponsesPrompt struct {
 }
 
 type ResponsesParametersReasoning struct {
-	Context         *string `json:"context,omitempty"`          // "auto" | "current_turn" | "all_turns" (which reasoning items are rendered back to the model on later turns)
-	Effort          *string `json:"effort"`                     // "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" (any value other than "none" will enable reasoning)
-	GenerateSummary *string `json:"generate_summary,omitempty"` // Deprecated: use summary instead
-	Mode            *string `json:"mode,omitempty"`             // "standard" | "pro" (reasoning execution mode)
-	Summary         *string `json:"summary"`                    // "auto" | "concise" | "detailed"
-	MaxTokens       *int    `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
-	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
+	Context         *string         `json:"context,omitempty"`          // "auto" | "current_turn" | "all_turns" (which reasoning items are rendered back to the model on later turns)
+	Experimental    json.RawMessage `json:"experimental,omitempty"`     // Preserve the Responses extension object as modes evolve.
+	Effort          *string         `json:"effort,omitempty"`           // "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" (any value other than "none" will enable reasoning)
+	GenerateSummary *string         `json:"generate_summary,omitempty"` // Deprecated: use summary instead
+	Mode            *string         `json:"mode,omitempty"`             // "standard" | "pro" (reasoning execution mode)
+	Summary         *string         `json:"summary"`                    // "auto" | "concise" | "detailed"
+	MaxTokens       *int            `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
+	Type            *string         `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 
 	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
 }
@@ -1706,6 +1725,12 @@ const (
 	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
+// IsCompaction identifies the opaque history checkpoint, including the
+// two spellings accepted by Codex. The compaction_trigger control is not one.
+func (t ResponsesMessageType) IsCompaction() bool {
+	return t == ResponsesMessageTypeCompaction || t == "context_compaction" || t == "compaction_summary"
+}
+
 // ResponsesMessage is a union type that can contain different types of input items
 // Only one of the fields should be set at a time
 type ResponsesMessage struct {
@@ -1884,6 +1909,10 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 	}
 
 	m.setToolArguments(aux.Arguments)
+	if m.Type != nil && m.Type.IsCompaction() && m.ResponsesReasoning != nil && m.EncryptedContent != nil {
+		// Native checkpoints travel as a unit, including opaque metadata.
+		m.rawPreserved = append([]byte(nil), data...)
+	}
 
 	// Gemini-shaped histories can carry a reasoning item's summary under a
 	// "reasoning" wrapper instead of OpenAI's top-level field. Lift it so the text
@@ -3600,6 +3629,7 @@ type ResponsesToolType string
 
 const (
 	ResponsesToolTypeFunction                ResponsesToolType = "function"
+	ResponsesToolTypeClock                   ResponsesToolType = "clock"
 	ResponsesToolTypeFileSearch              ResponsesToolType = "file_search"
 	ResponsesToolTypeComputerUsePreview      ResponsesToolType = "computer_use_preview"
 	ResponsesToolTypeComputer                ResponsesToolType = "computer" // OpenAI computer tool for GPT-6 Astra / GPT-5.6 (no display or environment fields)

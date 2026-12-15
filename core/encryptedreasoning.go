@@ -829,7 +829,7 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 	for _, message := range input {
 		// Compaction carries the previous context window, not detachable reasoning.
 		// https://developers.openai.com/api/docs/guides/compaction
-		if responsesItemType(&message) == string(schemas.ResponsesMessageTypeCompaction) {
+		if schemas.ResponsesMessageType(responsesItemType(&message)).IsCompaction() {
 			stripped = append(stripped, message)
 			continue
 		}
@@ -1015,7 +1015,7 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs, clearIDs bo
 	changed := false
 	for _, item := range input.Array() {
 		// Preserve the complete opaque compaction item, as on the typed path.
-		if item.Get("type").Str == string(schemas.ResponsesMessageTypeCompaction) {
+		if schemas.ResponsesMessageType(item.Get("type").Str).IsCompaction() {
 			items = append(items, item.Raw)
 			continue
 		}

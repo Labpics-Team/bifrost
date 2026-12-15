@@ -236,6 +236,9 @@ func ClassifyFailure(err *schemas.BifrostError) schemas.FailureClass {
 	if err.IsBifrostError {
 		return schemas.FailureClassUnknown
 	}
+	if historyRefused(err) {
+		return schemas.FailureClassCallerFault
+	}
 	status := 0
 	if err.StatusCode != nil {
 		status = *err.StatusCode
