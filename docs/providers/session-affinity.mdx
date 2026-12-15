@@ -58,7 +58,9 @@ The binding determines the first choice. Core owns retries. A per-key refusal ca
 
 ### Continuing stored or signed history
 
-A stored response ID or conversation needs its provider and model. A stateless conversion cannot carry the reference. In an active session the gateway also protects signatures, encrypted checkpoints and provider resources. It sends the original history to an eligible key on that route. Only the provider can confirm that the key can read it. An explicit rejection of a stored reference or encrypted history can try another eligible key before output starts. This rejection applies to the request alone.
+A stored response ID, conversation, file or opaque checkpoint needs its original route. An eligible replacement key can still have access. An explicit rejection of this history can try another key before output starts. Only the provider can confirm access.
+
+When the client keeps a complete conversation with inline signatures, an explicitly configured fallback can also serve it. Each adapter receives the original input. Its own [compatibility settings](/features/compat-plugin) and model capabilities determine what reaches the provider. On later turns, keep the original items and tool results in the client. A gateway cannot reconstruct items the client discarded or force a provider to recognize another project's signature.
 
 If no key has access, restore access to the project that owns the state. If that is impossible, export the conversation from the client and open a fresh session in the same workspace with the transcript. Include decisions, files, unfinished steps and completed actions. Check the result of any interrupted action before resuming work. A transcript preserves visible work, but cannot recreate private provider state.
 

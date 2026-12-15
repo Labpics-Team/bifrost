@@ -6416,7 +6416,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	// fallback served turn one and native affinity has no binding there.
 	keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 	owner := schemas.Route{Provider: servedRoute.Provider, Model: servedRoute.Model, KeyID: keyID}
-	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{placed: true, reference: owner})
+	ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: placedInput, reference: owner})
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
 	result, bifrostErr := bifrost.tryRequest(ctx, req)
@@ -6516,7 +6516,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// over to the next fallback while the last one always runs to an answer.
 	firstTokenTimeout, _ := ctx.Value(schemas.BifrostContextKeyStreamFirstTokenTimeout).(time.Duration)
 	attemptFirstTokenTimeout := func(hasLaterFallback bool) time.Duration {
-		if !hasLaterFallback || firstTokenTimeout <= 0 || IsPlacedReplay(ctx) || isLargePayloadPassthrough(ctx) {
+		if !hasLaterFallback || firstTokenTimeout <= 0 || isLargePayloadPassthrough(ctx) {
 			return 0
 		}
 		return firstTokenTimeout
@@ -8602,10 +8602,11 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 
 		// Determine the base provider type for key requirement checks
 		baseProvider := provider.GetProviderKey()
+		// Record the configured identity before resolving its wire adapter.
+		req.Context.SetValue(schemas.BifrostContextKeyIsCustomProvider, !IsStandardProvider(baseProvider))
 		if cfg := config.CustomProviderConfig; cfg != nil && cfg.BaseProviderType != "" {
 			baseProvider = cfg.BaseProviderType
 		}
-		req.Context.SetValue(schemas.BifrostContextKeyIsCustomProvider, !IsStandardProvider(baseProvider))
 		// Lets downstream converters resolve a custom provider key back to the built-in provider it wraps.
 		req.Context.SetValue(schemas.BifrostContextKeyBaseProviderType, baseProvider)
 		// Re-stamped per attempt so a fallback cannot inherit the previous provider's opt-in.

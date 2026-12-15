@@ -310,7 +310,9 @@ func TestSessionStoredKeyFallback(t *testing.T) {
 	t.Cleanup(up.Close)
 	account := NewMockAccount()
 	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 100, up.URL)
-	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1), scenarioKey("c", 1)})
+	first := scenarioKey("a", 1)
+	first.Name = "first"
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{first, scenarioKey("b", 1), scenarioKey("c", 1)})
 	pinned := schemas.Fallback{Provider: schemas.OpenAI, Model: "m", KeyID: "a"}
 	allowed := schemas.Fallback{Provider: schemas.OpenAI, Model: "m", KeyID: "b"}
 	other := schemas.Fallback{Provider: schemas.OpenAI, Model: "another", KeyID: "c"}
@@ -324,6 +326,19 @@ func TestSessionStoredKeyFallback(t *testing.T) {
 	if err != nil || hitsA.Load() != 1 || hitsB.Load() != 1 || reply == nil || len(reply.Output) != 1 ||
 		reply.Output[0].Content == nil || len(reply.Output[0].Content.ContentBlocks) != 1 || *reply.Output[0].Content.ContentBlocks[0].Text != "resumed" {
 		t.Fatalf("pinned key fallback: A=%d B=%d error=%v response=%v", hitsA.Load(), hitsB.Load(), err, reply)
+	}
+
+	// A caller can name a key while the fallback chain identifies it by ID.
+	hitsA.Store(0)
+	hitsB.Store(0)
+	byName := sessionCtx("by-name")
+	defer byName.Cancel()
+	byName.SetValue(schemas.BifrostContextKeyAPIKeyName, first.Name)
+	router.setRoute(fixedRoute(schemas.Fallback{Provider: schemas.OpenAI, Model: "m"}, pinned, allowed))
+	req = scenarioRequest("", "m", nil).ToResponsesRequest()
+	req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prior")}
+	if _, err := client.ResponsesRequest(byName, req); err != nil || hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("caller pin: A=%d B=%d error=%v", hitsA.Load(), hitsB.Load(), err)
 	}
 
 	// The same explicit backup must not re-enter an exhausted unpinned pool.

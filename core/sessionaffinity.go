@@ -46,7 +46,7 @@ type sessionResolution struct {
 	fallbackKeyRoute   schemas.Route // the last fallback's binding was observed, not followed
 	fallbackKeyVersion uint64
 	reference          schemas.Route // exact owner of an earlier response or tool turn
-	placed             bool          // fixed before selecting the route or arming a fallback timer
+	scope              replayScope   // fixed before selecting the route or arming a fallback timer
 	unavailable        bool          // a referenced placement is no longer offered
 	local              bool          // a plugin answered without dispatch
 }
@@ -111,7 +111,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		return route.Provider == boundRoute.Provider && route.Model == boundRoute.Model
 	})
 	if at < 0 {
-		if IsPlacedReplay(ctx) {
+		if r, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution); r.scope == placedInput {
 			a.remember(ctx, func(r *sessionResolution) { r.unavailable = true })
 			return chain
 		}
@@ -214,7 +214,7 @@ func markLocalAnswer(ctx *schemas.BifrostContext) {
 // IsPlacedReplay reports whether affinity is resolving a stateful continuation.
 func IsPlacedReplay(ctx *schemas.BifrostContext) bool {
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	return resolved.placed
+	return resolved.scope != portableInput
 }
 
 // Observe implements schemas.SessionAffinity: a served request binds the session to the route
@@ -242,7 +242,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	}
 	// A refused continuation neither moves nor refreshes its placement.
 	// Availability and access still come from the current eligible pool.
-	if outcome.Served == nil && (resolved.placed || cancelledByCaller(outcome.Err)) {
+	if outcome.Served == nil && (resolved.scope != portableInput || cancelledByCaller(outcome.Err)) {
 		return
 	}
 	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
@@ -405,8 +405,8 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// else, so whichever way this request goes, including the returns below that never ask the
 	// affinity, Observe cannot take the earlier request's choices for this one's.
 	ctx.ClearValue(sessionAffinityResolvedKey)
-	if RequiresSessionPlacement(ctx, req) {
-		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{placed: true, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
+	if scope := sessionReplayScope(ctx, req); scope != portableInput {
+		ctx.SetValue(sessionAffinityResolvedKey, sessionResolution{scope: scope, reference: bifrost.storedResponseOwner(ctx, requested.Model, req)})
 	}
 	bifrost.applySessionRoute(ctx, requested, req)
 	resolved, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
@@ -414,28 +414,37 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	if resolved.unavailable || resolved.reference.Provider != "" && (resolved.reference.Provider != provider || resolved.reference.Model != model) {
 		return providerUtils.NewBifrostBadRequestError("The route that served this session is unavailable for its stored history. " + resumeHistory)
 	}
-	// Only an explicit alternative key for the same provider and model
-	// can continue this placement. Implicit siblings already share a pool.
-	if resolved.placed && len(fallbacks) != 0 {
-		var compatible []schemas.Fallback
+	if resolved.scope != portableInput && len(fallbacks) != 0 {
 		pin, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
 		name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
-		// Without a pin, core already walks this pool. A second walk would
-		// forget which credentials refused this history.
 		pin = strings.TrimSpace(pin)
-		if pin != "" || strings.TrimSpace(name) != "" {
-			seen := map[string]bool{pin: true}
-			for _, fb := range fallbacks {
-				key := strings.TrimSpace(fb.KeyID)
-				if !fb.Inferred && fb.Provider == provider && fb.Model == model && key != "" && !seen[key] {
-					seen[key] = true
+		named := strings.TrimSpace(name) != ""
+		if pin == "" && named {
+			pin = bifrost.callerKeyID(ctx, provider)
+		}
+		seen := map[string]bool{pin: true}
+		var compatible []schemas.Fallback
+		for _, fb := range fallbacks {
+			if fb.Inferred {
+				continue
+			}
+			if fb.Provider != provider || fb.Model != model {
+				if resolved.scope == signedInput {
 					compatible = append(compatible, fb)
 				}
+				continue
+			}
+			// Without a pin, core already walks this pool. A second walk
+			// would forget which credentials refused this history.
+			key := strings.TrimSpace(fb.KeyID)
+			if (pin != "" || named) && key != "" && !seen[key] {
+				seen[key] = true
+				compatible = append(compatible, fb)
 			}
 		}
 		if len(compatible) != len(fallbacks) {
 			req.SetFallbacks(compatible)
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Kept only fallback keys on the route carrying session state.")
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, "Kept only configured fallbacks compatible with the supplied history.")
 		}
 	}
 	return nil
@@ -460,7 +469,7 @@ func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested
 	// the promoted provider has no such key, so that attempt would fail at key selection and the
 	// fallback would run without the pin. A pin on another provider's key is left to the session,
 	// which may well be moving the request to that provider.
-	if bifrost.callerPinsKeyOf(ctx, provider) {
+	if bifrost.callerKeyID(ctx, provider) != "" {
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Request pins the caller's key on %s, so the session keeps the routing decision for %s", provider, requested.Model))
 		return
 	}
@@ -482,10 +491,14 @@ func (bifrost *Bifrost) applySessionRoute(ctx *schemas.BifrostContext, requested
 	req.SetModel(resolved[0].Model)
 	// A demoted primary keeps its pin as a fallback pin, which the fallback loop re-applies
 	// after clearing the previous attempt's context; a promoted fallback brings its own.
-	// The session only reorders the chain the hooks produced, so a chain Bifrost inferred stays inferred.
-	inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
 	next := make([]schemas.Fallback, 0, len(resolved)-1)
 	for _, route := range resolved[1:] {
+		// In a mixed chain an implicit backup must not inherit the
+		// permission of a different, explicitly configured target.
+		inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
+		if i := slices.Index(chain, route); i > 0 {
+			inferred = fallbacks[i-1].Inferred
+		}
 		next = append(next, schemas.Fallback{Provider: route.Provider, Model: route.Model, KeyID: route.KeyID, Inferred: inferred})
 	}
 	req.SetFallbacks(next)
@@ -512,33 +525,33 @@ func routingKeyPinFromContext(ctx *schemas.BifrostContext) string {
 	return strings.TrimSpace(pin)
 }
 
-// callerPinsKeyOf reports whether the caller pinned the request, by key id or name, to one of
-// provider's keys. A routing rule's pin takes the primary attempt over entirely: RunPreRequestHooks
+// callerKeyID resolves a caller's ID or name on this provider.
+// A routing rule's pin takes the primary attempt over entirely: RunPreRequestHooks
 // commits it into the same api-key-id and key selection reads that id before any name, so with a
 // rule pin present the caller's pins say nothing about the primary, and the session moves the rule's
 // pin with its route as usual.
-func (bifrost *Bifrost) callerPinsKeyOf(ctx *schemas.BifrostContext, provider schemas.ModelProvider) bool {
+func (bifrost *Bifrost) callerKeyID(ctx *schemas.BifrostContext, provider schemas.ModelProvider) string {
 	if routingKeyPinFromContext(ctx) != "" {
-		return false
+		return ""
 	}
 	id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string)
 	id = strings.TrimSpace(id)
 	name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string)
 	name = strings.TrimSpace(name)
 	if id == "" && name == "" {
-		return false
+		return ""
 	}
 	keys, err := bifrost.account.GetKeysForProvider(ctx, provider)
 	if err != nil {
-		return false
+		return ""
 	}
 	for _, key := range keys {
 		// Key selection matches the id first and the name only when no id was given.
 		if (id != "" && key.ID == id) || (id == "" && key.Name == name) {
-			return true
+			return key.ID
 		}
 	}
-	return false
+	return ""
 }
 
 // setRoutingPin makes keyID the pin the primary attempt reads, in the routing pin and in the

@@ -181,7 +181,7 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		return err
 	}
 
-	t.Run("a successful fallback cannot substitute for a refused encrypted replay", func(t *testing.T) {
+	t.Run("a reference after a signature still needs its owner", func(t *testing.T) {
 		u := newScenarioUpstream(t)
 		kv := newMockKVStore()
 		router := &scenarioRouter{route: chainOf(provA, provB)}
@@ -198,7 +198,12 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		u.reply("sk-a1", refusal)
 		u.reply("sk-a2", refusal)
 		u.clearHits()
-		err = submitReplay(client, sessionCtx("s"), "", "m")
+		req := newEncryptedReasoningRequest("synthetic-history").ResponsesRequest
+		req.Provider, req.Model = "", "m"
+		req.Input = append(req.Input, schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeItemReference), ID: schemas.Ptr("msg_stored"),
+		})
+		_, err = client.ResponsesRequest(sessionCtx("s"), req)
 		requireStatus(t, err, http.StatusTooManyRequests, "")
 		requireHits(t, u, map[string]int{"sk-a1": 1, "sk-a2": 1, "sk-b1": 0})
 		requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
@@ -209,6 +214,28 @@ func TestSessionRateLimitEvidenceBelongsToTheFollowedPlacement(t *testing.T) {
 		served, err = scenarioChat(client, sessionCtx("s"), "", "m")
 		requireServed(t, served, err, provA)
 		requireHits(t, u, map[string]int{"sk-" + bound: 1, "sk-b1": 0})
+
+		// Moving A in front of B must not promote the inferred C to a
+		// configured fallback. Inline history can use B with its original input.
+		router.setRoute(fixedRoute(
+			schemas.Fallback{Provider: provB, Model: "another"},
+			schemas.Fallback{Provider: provA, Model: "m"},
+			schemas.Fallback{Provider: "unused", Model: "m", Inferred: true},
+		))
+		inline := newEncryptedReasoningRequest("synthetic-history")
+		inline.ResponsesRequest.Provider, inline.ResponsesRequest.Model = "", "m"
+		ctx := sessionCtx("s")
+		defer ctx.Cancel()
+		if err := router.PreRequestHook(ctx, inline); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.resolveSessionRoute(ctx, schemas.Route{Model: "m"}, inline); err != nil {
+			t.Fatal(err)
+		}
+		provider, _, fallbacks := inline.GetRequestFields()
+		if provider != provA || len(fallbacks) != 1 || fallbacks[0].Provider != provB || fallbacks[0].Model != "another" {
+			t.Fatalf("signed input: primary %v backups %+v", provider, fallbacks)
+		}
 	})
 
 	// Every credential is refused before execution. Walk each once on

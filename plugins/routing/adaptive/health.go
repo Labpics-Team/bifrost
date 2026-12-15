@@ -143,5 +143,5 @@ func (c *Controller) recoveryDueLocked(r *route, now time.Time) bool {
 	// Activity and caller cancellations do not refresh health evidence. An old
 	// checkpoint without an observation time has unknown age and may be checked.
 	return (r.LastObserved.IsZero() || now.Sub(r.LastObserved) >= recoveryInterval) &&
-		(r.recovering() || r.ErrorRate > 0.05 || r.latencyRatio(0) >= degradedLatencyRatio)
+		(r.recovering() || r.degradation() != "")
 }

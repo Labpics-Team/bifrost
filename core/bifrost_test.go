@@ -7502,9 +7502,8 @@ func TestScenarioDirectKeyGoesOnlyToTheFirstProvider(t *testing.T) {
 	})
 }
 
-// A portable session turn gives its key one rate-limit retry, then tries an eligible sibling
-// before changing providers. The session follows the key that serves. An independent request
-// has no affinity to preserve and moves to a sibling after the first refusal.
+// The warm key gets the first attempt. Its own rate limit yields to a sibling
+// before changing providers, with the same retry budget as a cold request.
 func TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -7524,14 +7523,14 @@ func TestScenarioBoundKeyRateLimitSpillsBeforeProviderFallback(t *testing.T) {
 	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
 		t.Fatalf("a sibling should serve before the provider fallback: %+v", info)
 	}
-	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1, "sk-b1": 0})
+	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-" + info.Key: 1, "sk-b1": 0})
 	if u.count("sk-a2")+u.count("sk-a3") != 1 {
 		t.Fatal("the portable turn should be served by one sibling")
 	}
 	requireSessionState(t, kv, "s", SessionStateKindRoute, "", "m", "prov-a/m")
 	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", info.Key)
 
-	// Without a session the same rate limit needs no same-key retry on A.
+	// Without a session the same rate limit takes the same number of calls.
 	u.clearHits()
 	served, err = scenarioChat(client, sessionCtx(""), "", "m")
 	requireServed(t, served, err, provA)
@@ -7558,7 +7557,7 @@ func TestScenarioBoundKeyRateLimitSpillsWithoutProviderFallback(t *testing.T) {
 	if info.IsFallback || (info.Key != "a2" && info.Key != "a3") {
 		t.Fatalf("an eligible sibling should rescue the turn: %+v", info)
 	}
-	requireHits(t, u, map[string]int{"sk-a1": 2, "sk-" + info.Key: 1})
+	requireHits(t, u, map[string]int{"sk-a1": 1, "sk-" + info.Key: 1})
 	if u.count("sk-a2")+u.count("sk-a3") != 1 {
 		t.Fatal("the portable turn should be served by one sibling")
 	}

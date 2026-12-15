@@ -8,76 +8,95 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// RequiresSessionPlacement lets a routing hook preserve a named destination
-// when changing it could sever a continuation before affinity can run.
+// An inline signature can travel with the original history on a configured
+// fallback. An external reference needs its owner even after signed items.
+type replayScope uint8
+
+const (
+	portableInput replayScope = iota
+	signedInput
+	placedInput
+)
+
+// RequiresSessionPlacement keeps automatic routing from moving stateful input.
+// Explicit fallbacks are resolved by core after the session has its first choice.
 func RequiresSessionPlacement(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	return sessionReplayScope(ctx, req) != portableInput
+}
+
+func sessionReplayScope(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) replayScope {
 	if req == nil {
-		return false
+		return portableInput
 	}
 	r := req.ResponsesRequest
 	if r == nil {
 		r = req.CountTokensRequest
 	}
 	if req.CompactionRequest != nil && nonempty(req.CompactionRequest.PreviousResponseID) {
-		return true
+		return placedInput
 	}
 	if r.HasConversationReference() {
-		return true
+		return placedInput
 	}
 	// Item references require a provider lookup even when the client
 	// opts out of affinity. Inline checkpoints have their own wire guard.
 	input, _ := encryptedReasoningCarriers(req)
 	active := schemas.IsSessionAffinityActive(ctx)
+	scope := portableInput
 	if input != nil {
 		for i := range *input {
 			m := &(*input)[i]
 			if m.Type != nil && (*m.Type == schemas.ResponsesMessageTypeItemReference || active && m.Type.IsCompaction()) {
-				return true
+				return placedInput
 			}
 			if !active {
 				continue
 			}
 			switch responsesItemType(m) {
 			case "code_interpreter_call", "file_search_call":
-				return true
+				return placedInput
 			}
 			if isReasoningReference(m) || len(m.ProviderNativeParts) != 0 {
-				return true
+				return placedInput
 			}
 			if m.ResponsesReasoning != nil && nonempty(m.EncryptedContent) {
-				return true
+				scope = signedInput
 			}
-			if m.Content != nil && hasPlacedBlocks(m.Content.ContentBlocks) || hasPlacedToolState(m.ResponsesToolMessage) {
-				return true
+			if m.Content != nil {
+				scope = max(scope, blockScope(m.Content.ContentBlocks))
+			}
+			scope = max(scope, toolScope(m.ResponsesToolMessage))
+			if scope == placedInput {
+				return scope
 			}
 		}
 	}
 	if !active {
-		return false
+		return portableInput
 	}
 	if r != nil && r.Params != nil {
 		if hasStateReference(r.Params.ExtraParams) {
-			return true
+			return placedInput
 		}
 		for _, tool := range r.Params.Tools {
 			if tool.ResponsesToolFileSearch != nil && len(tool.VectorStoreIDs) != 0 ||
 				tool.ResponsesToolImageGeneration != nil && tool.InputImageMask != nil && nonempty(tool.InputImageMask.FileID) {
-				return true
+				return placedInput
 			}
 			if t := tool.ResponsesToolShell; t != nil && t.Environment != nil && (nonempty(t.Environment.ContainerID) || len(t.Environment.FileIDs) != 0) {
-				return true
+				return placedInput
 			}
 			if t := tool.ResponsesToolCodeInterpreter; t != nil {
 				switch v := t.Container.(type) {
 				case string:
 					if v != "" && v != "auto" {
-						return true
+						return placedInput
 					}
 				case map[string]any:
 					files, _ := v["file_ids"].([]any)
 					ids, _ := v["file_ids"].([]string)
 					if id, _ := v["id"].(string); id != "" || len(files)+len(ids) > 0 {
-						return true
+						return placedInput
 					}
 				}
 			}
@@ -86,75 +105,86 @@ func RequiresSessionPlacement(ctx *schemas.BifrostContext, req *schemas.BifrostR
 	if req.ChatRequest != nil {
 		if p := req.ChatRequest.Params; p != nil {
 			if hasStateReference(p.ExtraParams) {
-				return true
+				return placedInput
 			}
 			if c := p.Container; c != nil && (nonempty(c.ContainerStr) || c.ContainerObject != nil && nonempty(c.ContainerObject.ID)) {
-				return true
+				return placedInput
 			}
 		}
 		for _, m := range req.ChatRequest.Input {
 			if m.Content != nil {
 				for _, block := range m.Content.ContentBlocks {
 					if block.File != nil && nonempty(block.File.FileID) || block.ImageURLStruct != nil && nonempty(block.ImageURLStruct.FileID) {
-						return true
+						return placedInput
 					}
 				}
 			}
 			if m.ChatToolMessage != nil && signatureID(m.ToolCallID) {
-				return true
+				scope = signedInput
 			}
 			if m.ChatAssistantMessage == nil {
 				continue
 			}
 			if m.Audio != nil && m.Audio.ID != "" {
-				return true
+				return placedInput
 			}
 			for _, detail := range m.ReasoningDetails {
 				if nonempty(detail.Signature) || nonempty(detail.Data) {
-					return true
+					scope = signedInput
 				}
 			}
 			for _, call := range m.ToolCalls {
 				extra := bytes.TrimSpace(call.ExtraContent)
 				if signatureID(call.ID) || nonempty(call.ThoughtSignature) ||
 					len(extra) != 0 && !bytes.Equal(extra, []byte("{}")) && !bytes.Equal(extra, []byte("null")) {
-					return true
+					scope = signedInput
 				}
 			}
 		}
 	}
-	return false
+	return scope
 }
 
-func hasPlacedBlocks(blocks []schemas.ResponsesMessageContentBlock) bool {
+func blockScope(blocks []schemas.ResponsesMessageContentBlock) replayScope {
+	scope := portableInput
 	for i := range blocks {
 		b := &blocks[i]
-		if nonempty(b.Signature) || nonempty(b.EncryptedContent) || nonempty(b.FileID) || b.ResponsesOutputMessageContentCompaction != nil {
-			return true
+		if nonempty(b.FileID) || b.ResponsesOutputMessageContentCompaction != nil {
+			return placedInput
+		}
+		if nonempty(b.Signature) || nonempty(b.EncryptedContent) {
+			scope = signedInput
 		}
 	}
-	return false
+	return scope
 }
 
-func hasPlacedToolState(t *schemas.ResponsesToolMessage) bool {
+func toolScope(t *schemas.ResponsesToolMessage) replayScope {
 	if t == nil {
-		return false
+		return portableInput
 	}
-	if signatureID(t.CallID) || t.EncryptedFunctionArgs != nil && len(*t.EncryptedFunctionArgs) != 0 ||
-		t.Output != nil && (hasPlacedBlocks(t.Output.ResponsesFunctionToolCallOutputBlocks) ||
-			t.Output.ResponsesComputerToolCallOutput != nil && nonempty(t.Output.ResponsesComputerToolCallOutput.FileID)) ||
-		t.ResponsesAdvisorCall != nil && nonempty(t.ResponsesAdvisorCall.EncryptedContent) ||
+	if t.EncryptedFunctionArgs != nil && len(*t.EncryptedFunctionArgs) != 0 ||
 		t.ResponsesShellCall != nil && t.Environment != nil && nonempty(t.Environment.ContainerID) {
-		return true
+		return placedInput
+	}
+	scope := portableInput
+	if signatureID(t.CallID) || t.ResponsesAdvisorCall != nil && nonempty(t.ResponsesAdvisorCall.EncryptedContent) {
+		scope = signedInput
 	}
 	if t.Action != nil && t.Action.ResponsesWebSearchToolCallAction != nil {
 		for _, source := range t.Action.ResponsesWebSearchToolCallAction.Sources {
 			if nonempty(source.EncryptedContent) {
-				return true
+				scope = signedInput
 			}
 		}
 	}
-	return false
+	if t.Output != nil {
+		if t.Output.ResponsesComputerToolCallOutput != nil && nonempty(t.Output.ResponsesComputerToolCallOutput.FileID) {
+			return placedInput
+		}
+		scope = max(scope, blockScope(t.Output.ResponsesFunctionToolCallOutputBlocks))
+	}
+	return scope
 }
 
 func hasStateReference(extra map[string]any) bool {
