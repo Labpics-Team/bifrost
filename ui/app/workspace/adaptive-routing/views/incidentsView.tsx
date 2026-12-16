@@ -240,12 +240,8 @@ export default function IncidentsView() {
 					</Button>
 					<Button
 						size="sm"
-						variant="outline"
+						variant={filters.live ? "default" : "outline"}
 						aria-pressed={filters.live}
-						className={cn(
-							filters.live &&
-								"border-transparent bg-emerald-700 text-white hover:bg-emerald-800 hover:text-white dark:bg-emerald-700 dark:hover:bg-emerald-800",
-						)}
 						onClick={() => void setFilters({ live: !filters.live })}
 					>
 						<Radio className="size-4" />
