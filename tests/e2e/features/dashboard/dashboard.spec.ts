@@ -3,7 +3,6 @@ import type { Page } from '@playwright/test'
 import { featureFlagsApi } from '../../core/actions/api'
 import { expect, test } from '../../core/fixtures/base.fixture'
 import { waitForNetworkIdle } from '../../core/utils/test-helpers'
-import { DashboardPage } from './pages/dashboard.page'
 
 test.describe('Dashboard', () => {
   test.beforeEach(async ({ dashboardPage }) => {
@@ -33,65 +32,6 @@ test.describe('Dashboard', () => {
   })
 
   test.describe('Time Period Selection', () => {
-    test('should filter by time period (full flow)', async ({ dashboardPage }) => {
-      // Time period control must exist and be visible (no skip)
-      const trigger = dashboardPage.getDatePickerTrigger()
-      await expect(trigger).toBeVisible({ timeout: 10000 })
-
-      // Let initial chart load finish so the refetch we wait for is the one from the period change
-      await dashboardPage.waitForChartsToLoad()
-
-      // Wait for the chart data request that fires when we change the period (proves filter is applied)
-      const responsePromise = dashboardPage.page.waitForResponse(
-        (res) => res.url().includes('/logs/histogram') && res.status() === 200,
-        { timeout: 15000 }
-      )
-
-      // The dashboard opens on the last hour, so pick a different period to force a refetch.
-      await dashboardPage.selectTimePeriod('6h')
-
-      // UI: trigger shows the selected period
-      const label = await dashboardPage.getSelectedPeriodLabel()
-      expect(label).toContain('Last 6 hours')
-
-      // URL: selection is reflected in query state
-      const url = dashboardPage.page.url()
-      expect(url).toMatch(/period=6h|start_time=\d+&end_time=\d+/)
-
-      // Data: dashboard refetched with the new range
-      await responsePromise
-    })
-
-    test('should change time period to last hour', async ({ dashboardPage }) => {
-      await dashboardPage.selectTimePeriod('1h')
-
-      const label = await dashboardPage.getSelectedPeriodLabel()
-      expect(label).toContain('Last hour')
-
-      const url = dashboardPage.page.url()
-      expect(url).toMatch(/period=1h|start_time=\d+&end_time=\d+/)
-    })
-
-    test('should change time period to last 7 days', async ({ dashboardPage }) => {
-      await dashboardPage.selectTimePeriod('7d')
-
-      const label = await dashboardPage.getSelectedPeriodLabel()
-      expect(label).toContain('Last 7 days')
-
-      const url = dashboardPage.page.url()
-      expect(url).toMatch(/period=7d|start_time=\d+&end_time=\d+/)
-    })
-
-    test('should change time period to last 30 days', async ({ dashboardPage }) => {
-      await dashboardPage.selectTimePeriod('30d')
-
-      const label = await dashboardPage.getSelectedPeriodLabel()
-      expect(label).toContain('Last 30 days')
-
-      const url = dashboardPage.page.url()
-      expect(url).toMatch(/period=30d|start_time=\d+&end_time=\d+/)
-    })
-
     for (const [period, label] of [
       ['today', 'Today'],
       ['this_week', 'This week'],
@@ -313,22 +253,6 @@ test.describe('Dashboard', () => {
       expect(newState).not.toBe(initialState)
     })
 
-    test('should update chart when time period changes', async ({ dashboardPage }) => {
-      await dashboardPage.waitForChartsToLoad()
-
-      const initialUrl = dashboardPage.page.url()
-
-      await dashboardPage.selectTimePeriod('1h')
-
-      // Trigger should show new period (filter was applied)
-      const label = await dashboardPage.getSelectedPeriodLabel()
-      expect(label).toContain('Last hour')
-
-      const newUrl = dashboardPage.page.url()
-      expect(newUrl).toMatch(/period=1h|start_time=\d+&end_time=\d+/)
-      expect(newUrl).not.toBe(initialUrl)
-    })
-
     test('should sync model filter between cost and usage charts', async ({ dashboardPage }) => {
       await dashboardPage.waitForChartsToLoad()
 
@@ -346,17 +270,6 @@ test.describe('Dashboard', () => {
       }
     })
 
-    test('should display correct time period labels', async ({ dashboardPage }) => {
-      const periods: Array<'1h' | '6h' | '24h' | '7d' | '30d'> = ['1h', '6h', '24h', '7d', '30d']
-
-      for (const period of periods) {
-        await dashboardPage.selectTimePeriod(period)
-        // Assert the date picker trigger shows the selected period (actual selected value)
-        const label = await dashboardPage.getSelectedPeriodLabel()
-        const expected = DashboardPage.PERIOD_LABELS[period]
-        expect(label).toContain(expected)
-      }
-    })
   })
 
   test.describe('Error States', () => {
@@ -522,6 +435,54 @@ test.describe('Dashboard', () => {
     })
   })
 
+})
+
+test('Dashboard shows the request count for the selected period', async ({ dashboardPage }) => {
+  const page = dashboardPage.page
+  const windows = [
+    ['1h', 'Last hour', 17],
+    ['6h', 'Last 6 hours', 43],
+    ['24h', 'Last 24 hours', 66],
+    ['7d', 'Last 7 days', 82],
+    ['30d', 'Last 30 days', 119],
+  ] as const
+  await page.clock.setFixedTime(new Date('2026-01-15T12:00:00Z'))
+  // Each response is tied to the requested range; a stale range cannot give the next total.
+  await page.route((url) => url.pathname.endsWith('/api/logs/histogram'), (route) => {
+    const params = new URL(route.request().url()).searchParams
+    const count = params.has('start_time') || params.has('end_time')
+      ? undefined
+      : windows.find(([period]) => params.get('period') === period)?.[2]
+    return route.fulfill({ json: {
+      bucket_size_seconds: 3600,
+      buckets: count === undefined ? [] : [{
+        timestamp: '2026-01-15T11:30:00Z', count, success: count, error: 0, cancelled: 0,
+      }],
+    } })
+  })
+
+  await page.goto('/workspace/dashboard')
+  const picker = dashboardPage.getDatePickerTrigger()
+  const expectTotal = async (count: number) => {
+    await page.getByTestId('chart-log-volume-total-trigger').focus()
+    const tooltip = page.getByTestId('chart-log-volume-total-tooltip')
+    await expect(tooltip).toBeVisible()
+    await expect(tooltip.getByRole('tooltip')).toHaveText(String(count))
+    await page.keyboard.press('Escape')
+    await expect(tooltip).toBeHidden()
+  }
+  await expect(picker).toContainText('Last hour')
+  await expectTotal(17)
+
+  for (const [period, label, count] of [...windows.slice(1), windows[0]]) {
+    await picker.click()
+    await page.getByTestId(`datepicker-preset-btn-${period}`).click()
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('datepicker-popover-content')).toBeHidden()
+    await expect(picker).toContainText(label)
+    await expect(page).toHaveURL((url) => url.searchParams.get('period') === period)
+    await expectTotal(count)
+  }
 })
 
 test.describe('Model rankings grouping', () => {
