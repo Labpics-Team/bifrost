@@ -16,7 +16,7 @@ import {
 } from "@/lib/store";
 import { getOverviewCharts } from "@/lib/registries/dashboard";
 import type { LogFilters } from "@/lib/types/logs";
-import { forwardRef, useCallback, useImperativeHandle, useMemo } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
 import type { DashboardData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
@@ -88,13 +88,47 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	const fetchArg = useMemo(() => ({ filters }), [filters]);
 	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
 
-	const { data: histogramData, isLoading: loadingHistogram } = useGetLogsHistogramQuery(fetchArg, skipOpts);
-	const { data: tokenData, isLoading: loadingTokens } = useGetLogsTokenHistogramQuery(fetchArg, skipOpts);
-	const { data: costData, isLoading: loadingCost } = useGetLogsCostHistogramQuery(fetchArg, skipOpts);
-	const { data: modelData, isLoading: loadingModels } = useGetLogsModelHistogramQuery(fetchArg, skipOpts);
-	const { data: latencyData, isLoading: loadingLatency } = useGetLogsLatencyHistogramQuery(fetchArg, skipOpts);
-	const { data: throughputData, isLoading: loadingThroughput } = useGetLogsThroughputHistogramQuery(fetchArg, skipOpts);
-	const { data: logsStats, isLoading: loadingStats } = useGetLogsStatsQuery(fetchArg, skipOpts);
+	const volume = useGetLogsHistogramQuery(fetchArg, skipOpts);
+	const cost = useGetLogsCostHistogramQuery(fetchArg, skipOpts);
+	const { data: histogramData, isLoading: loadingHistogram } = volume;
+	const { data: costData, isLoading: loadingCost } = cost;
+
+	const detailsStartRef = useRef<HTMLDivElement>(null);
+	const [detailsRequested, setDetailsRequested] = useState(false);
+	const primarySettled = volume.currentData !== undefined || volume.isError || cost.currentData !== undefined || cost.isError;
+	const deferDetails = active && !detailsRequested && !primarySettled;
+	const detailsOpts = useMemo(() => ({ skip: !active || deferDetails }), [active, deferDetails]);
+
+	useEffect(() => {
+		if (!active || detailsRequested) return;
+		const firstDetail = detailsStartRef.current;
+		if (primarySettled || !firstDetail || typeof IntersectionObserver === "undefined") {
+			setDetailsRequested(true);
+			return;
+		}
+
+		// Give spend and volume a head start, but never make visible details wait for them.
+		const root = firstDetail.closest('[data-slot="scroll-area-viewport"]');
+		const requestDetails = () => setDetailsRequested(true);
+		const observer = new IntersectionObserver(([entry]) => {
+			if (entry?.isIntersecting || (entry?.rootBounds && entry.boundingClientRect.bottom <= entry.rootBounds.top)) {
+				requestDetails();
+			}
+		}, { root });
+		observer.observe(firstDetail);
+		// A restored position or a large jump can pass the observed card between frames.
+		root?.addEventListener("scroll", requestDetails, { once: true, passive: true });
+		return () => {
+			observer.disconnect();
+			root?.removeEventListener("scroll", requestDetails);
+		};
+	}, [active, detailsRequested, primarySettled]);
+
+	const { data: tokenData, isLoading: loadingTokens } = useGetLogsTokenHistogramQuery(fetchArg, detailsOpts);
+	const { data: modelData, isLoading: loadingModels } = useGetLogsModelHistogramQuery(fetchArg, detailsOpts);
+	const { data: latencyData, isLoading: loadingLatency } = useGetLogsLatencyHistogramQuery(fetchArg, detailsOpts);
+	const { data: throughputData, isLoading: loadingThroughput } = useGetLogsThroughputHistogramQuery(fetchArg, detailsOpts);
+	const { data: logsStats, isLoading: loadingStats } = useGetLogsStatsQuery(fetchArg, detailsOpts);
 
 	const [triggerHistogram] = useLazyGetLogsHistogramQuery();
 	const [triggerTokens] = useLazyGetLogsTokenHistogramQuery();
@@ -105,6 +139,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	const [triggerStats] = useLazyGetLogsStatsQuery();
 
 	const loadData = useCallback(async () => {
+		setDetailsRequested(true);
 		await Promise.all([
 			triggerHistogram(fetchArg, true),
 			triggerTokens(fetchArg, true),
@@ -160,13 +195,14 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 			latencyData={latencyData ?? null}
 			throughputData={throughputData ?? null}
 			logsStats={logsStats ?? null}
+			detailsStartRef={detailsStartRef}
 			loadingHistogram={loadingHistogram}
-			loadingTokens={loadingTokens}
+			loadingTokens={deferDetails || loadingTokens}
 			loadingCost={loadingCost}
-			loadingModels={loadingModels}
-			loadingLatency={loadingLatency}
-			loadingThroughput={loadingThroughput}
-			loadingStats={loadingStats}
+			loadingModels={deferDetails || loadingModels}
+			loadingLatency={deferDetails || loadingLatency}
+			loadingThroughput={deferDetails || loadingThroughput}
+			loadingStats={deferDetails || loadingStats}
 			startTime={startTime}
 			endTime={endTime}
 			volumeChartType={volumeChartType}

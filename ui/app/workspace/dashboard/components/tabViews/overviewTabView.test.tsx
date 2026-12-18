@@ -1,0 +1,220 @@
+// @vitest-environment jsdom
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { logsApi } from "@/lib/store/apis/logsApi";
+import { configureStore } from "@reduxjs/toolkit";
+import { act, createRef } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { Provider } from "react-redux";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OverviewTabView, type OverviewTabViewHandle } from "./overviewTabView";
+
+vi.mock("@/lib/store", () => import("@/lib/store/apis/logsApi"));
+vi.mock("@/lib/utils/port", () => ({ getApiBaseUrl: () => "http://bifrost.fixture/api" }));
+
+const volume = "/api/logs/histogram";
+const cost = "/api/logs/histogram/cost";
+const tokens = "/api/logs/histogram/tokens";
+const model = "/api/logs/histogram/models";
+const latency = "/api/logs/histogram/latency";
+const throughput = "/api/logs/histogram/throughput";
+const stats = "/api/logs/stats";
+const requestPaths = [volume, cost, tokens, model, latency, throughput, stats];
+const ts = "2026-01-15T11:30:00Z";
+const body: Record<string, unknown> = {
+	[volume]: { bucket_size_seconds: 60, buckets: [{ timestamp: ts, count: 41, success: 36, error: 3, cancelled: 2 }] },
+	[cost]: { bucket_size_seconds: 60, models: ["fixture"], buckets: [{ timestamp: ts, total_cost: 1.53, by_model: { fixture: 1.53 } }] },
+	[tokens]: {
+		bucket_size_seconds: 60,
+		buckets: [{ timestamp: ts, total_tokens: 300, prompt_tokens: 200, completion_tokens: 100, cached_read_tokens: 10 }],
+	},
+	[model]: { bucket_size_seconds: 60, models: [], buckets: [] },
+	[latency]: { bucket_size_seconds: 60, buckets: [] },
+	[throughput]: { bucket_size_seconds: 60, buckets: [] },
+	[stats]: { total_requests: 41, cache_hit_rate_total_requests: 41 },
+};
+
+const makeStore = () =>
+	configureStore({
+		reducer: { [logsApi.reducerPath]: logsApi.reducer },
+		middleware: (getDefault) => getDefault().concat(logsApi.middleware),
+	});
+
+let container: HTMLDivElement;
+let root: Root;
+let store: ReturnType<typeof makeStore>;
+let ref: ReturnType<typeof createRef<OverviewTabViewHandle>>;
+let calls: string[];
+let inflight: Map<string, (response: Response) => void>;
+const observed = new Map<Element, IntersectionObserverCallback>();
+
+function resolve(path: string, value: unknown = body[path], status = 200) {
+	const pending = inflight.get(path);
+	if (!pending) throw new Error("No request to " + path);
+	inflight.delete(path);
+	pending(Response.json(value, { status }));
+}
+
+function expectAllRequested() {
+	expect([...calls].sort()).toEqual([...requestPaths].sort());
+}
+
+function render() {
+	const noop = () => {};
+	root.render(
+		<Provider store={store}>
+			<TooltipProvider>
+				<OverviewTabView
+					ref={ref}
+					active
+					filters={{ period: "1h", providers: ["fixture"] }}
+					startTime={Date.parse(ts)}
+					endTime={Date.parse(ts) + 60_000}
+					volumeChartType="bar"
+					tokenChartType="bar"
+					costChartType="bar"
+					modelChartType="bar"
+					latencyChartType="bar"
+					overheadChartType="bar"
+					throughputChartType="bar"
+					costModel="all"
+					usageModel="all"
+					onVolumeChartToggle={noop}
+					onTokenChartToggle={noop}
+					onCostChartToggle={noop}
+					onModelChartToggle={noop}
+					onLatencyChartToggle={noop}
+					onOverheadChartToggle={noop}
+					onThroughputChartToggle={noop}
+					onCostModelChange={noop}
+					onUsageModelChange={noop}
+				/>
+			</TooltipProvider>
+		</Provider>,
+	);
+}
+
+async function start() {
+	await act(async () => render());
+	expect(calls).toEqual([volume, cost]);
+	expect(ref.current?.getData().histogramData).toBeNull();
+	expect(container.querySelector('[data-testid="chart-token-usage-chart-skeleton"]')).not.toBeNull();
+}
+
+async function finish(path: string, value: unknown = body[path], status = 200) {
+	await act(async () => {
+		resolve(path, value, status);
+		await vi.waitFor(() => {
+			const isWaiting = Object.values(store.getState()[logsApi.reducerPath].queries).some(
+				(q) => q?.status === "pending" && q.endpointName === (path === volume ? "getLogsHistogram" : "getLogsCostHistogram"),
+			);
+			expect(isWaiting).toBe(false);
+		});
+	});
+}
+
+describe("Overview prioritizes its first two cards", () => {
+	beforeEach(() => {
+		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
+		vi.stubGlobal(
+			"IntersectionObserver",
+			class {
+				private readonly cb: IntersectionObserverCallback;
+				constructor(callback: IntersectionObserverCallback) {
+					this.cb = callback;
+				}
+				observe(el: Element) {
+					observed.set(el, this.cb);
+				}
+				disconnect() {
+					for (const [el, callback] of observed) if (callback === this.cb) observed.delete(el);
+				}
+			},
+		);
+		calls = [];
+		inflight = new Map();
+		vi.stubGlobal("fetch", (request: Request) => {
+			const url = new URL(request.url);
+			expect(request.method).toBe("GET");
+			expect(url.searchParams.get("period")).toBe("1h");
+			expect(url.searchParams.get("providers")).toBe("fixture");
+			calls.push(url.pathname);
+			return new Promise<Response>((resolve) => inflight.set(url.pathname, resolve));
+		});
+		container = document.createElement("div");
+		container.dataset.slot = "scroll-area-viewport";
+		document.body.append(container);
+		root = createRoot(container);
+		store = makeStore();
+		ref = createRef<OverviewTabViewHandle>();
+	});
+
+	afterEach(async () => {
+		await act(async () => {
+			root.unmount();
+			for (const path of inflight.keys()) resolve(path);
+			store.dispatch(logsApi.util.resetApiState());
+		});
+		container.remove();
+		observed.clear();
+		vi.unstubAllGlobals();
+	});
+
+	it("shows the volume and starts the rest without waiting for a stalled cost", async () => {
+		await start();
+		await finish(volume);
+		expectAllRequested();
+		expect(inflight.has(cost)).toBe(true);
+		expect(ref.current?.getData().histogramData).toEqual(body[volume]);
+		expect(ref.current?.getData().costData).toBeNull();
+	});
+
+	it("does not suppress the other reads after a cost failure", async () => {
+		await start();
+		await finish(cost, { error: { message: "Costs temporarily unavailable" } }, 503);
+		expectAllRequested();
+		await finish(volume);
+		expect(ref.current?.getData().histogramData).toEqual(body[volume]);
+		expect(ref.current?.getData().costData).toBeNull();
+	});
+
+	it("loads visible detail cards even while both first requests are pending", async () => {
+		await start();
+		const firstDetail = container.querySelector('[data-testid="chart-token-usage"]');
+		const report = firstDetail && observed.get(firstDetail);
+		expect(report).toBeDefined();
+		await act(async () => report!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
+		expectAllRequested();
+		expect(inflight.has(volume) && inflight.has(cost)).toBe(true);
+	});
+
+	it("exports every dataset without requiring a first render of the detail charts", async () => {
+		await start();
+		let exporting: Promise<void> | undefined;
+		await act(async () => {
+			exporting = ref.current?.loadData();
+		});
+		expectAllRequested();
+		await act(async () => {
+			for (const path of requestPaths) resolve(path);
+			await exporting;
+		});
+		// The export caller waits two animation frames for the query subscriptions to commit.
+		await act(async () => new Promise<void>((ready) => requestAnimationFrame(() => requestAnimationFrame(() => ready()))));
+		expectAllRequested();
+		expect(ref.current?.getData()).toEqual({
+			histogramData: body[volume],
+			costData: body[cost],
+			tokenData: body[tokens],
+			modelData: body[model],
+			latencyData: body[latency],
+		});
+	});
+});

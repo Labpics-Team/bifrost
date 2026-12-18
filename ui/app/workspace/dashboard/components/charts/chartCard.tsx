@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import type { ReactNode } from "react";
 
 interface ChartCardProps {
+	ref?: import("react").Ref<HTMLDivElement>;
 	title: string;
 	children: ReactNode;
 	controls?: ReactNode;
@@ -139,6 +140,7 @@ export function ChartCard({
 	secondaryTotalLabel,
 	secondaryTotalTooltip,
 	autoHeight,
+	ref,
 }: ChartCardProps) {
 	const heightClass = autoHeight ? "h-auto" : "h-[260px] sm:h-[330px]";
 	// An auto-height card has no height for the skeleton's `h-full` to resolve
@@ -147,7 +149,7 @@ export function ChartCard({
 
 	if (loading) {
 		return (
-			<Card className={cn("min-w-0 rounded-sm p-2 shadow-none", loadingHeightClass, className)} data-testid={testId}>
+			<Card ref={ref} className={cn("min-w-0 rounded-sm p-2 shadow-none", loadingHeightClass, className)} data-testid={testId}>
 				<Header
 					title={title}
 					controls={controls}
@@ -168,7 +170,7 @@ export function ChartCard({
 	}
 
 	return (
-		<Card className={cn("min-w-0 rounded-sm p-2 shadow-none", heightClass, className)} data-testid={testId}>
+		<Card ref={ref} className={cn("min-w-0 rounded-sm p-2 shadow-none", heightClass, className)} data-testid={testId}>
 			<Header
 				title={title}
 				controls={controls}
