@@ -2305,38 +2305,32 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 			// Scope to root rows only so denominator and numerator are drawn from the same population.
 			// A chain is successful if the root itself succeeded or any of its fallbacks succeeded.
 			userFacingQuery = userFacingQuery.Where("fallback_index = ?", 0).Where("status IN ?", terminalLogStatuses)
-			// Use a LEFT JOIN instead of a correlated EXISTS subquery: the inner set is computed
-			// once and hash-joined, reducing complexity from O(N×M) to O(N+M).
-			// The inner subquery is bounded by the same time window as the outer query for
-			// performance — an unbounded scan of the full logs table is too expensive.
-			// Known tradeoff: fallbacks that complete outside the time window boundary will be
-			// missed, slightly under-counting success at the edges.
-			innerJoin := `LEFT JOIN (
-				SELECT DISTINCT parent_request_id
-				FROM logs
-				WHERE status = 'success' AND parent_request_id IS NOT NULL`
-			var innerArgs []interface{}
+			// A fallback can change model or provider. Match the user's filters on the
+			// root. For its retries preserve the existing time window and hidden types.
+			parents := s.db.WithContext(ctx).Model(&Log{}).Select("parent_request_id").
+				Where("status = ? AND parent_request_id IS NOT NULL", "success")
 			if hidden := HiddenRequestTypesFromContext(ctx); len(hidden) > 0 {
-				innerJoin += " AND object_type NOT IN ?"
-				innerArgs = append(innerArgs, hidden)
+				parents = parents.Where("object_type NOT IN ?", hidden)
 			}
 			if filters.StartTime != nil {
-				innerJoin += " AND timestamp >= ?"
-				innerArgs = append(innerArgs, *filters.StartTime)
+				parents = parents.Where("timestamp >= ?", *filters.StartTime)
 			}
 			if filters.EndTime != nil {
-				innerJoin += " AND timestamp <= ?"
-				innerArgs = append(innerArgs, *filters.EndTime)
+				parents = parents.Where("timestamp <= ?", *filters.EndTime)
 			}
-			innerJoin += `) fallback_success ON fallback_success.parent_request_id = logs.id`
-			userFacingQuery = userFacingQuery.Joins(innerJoin, innerArgs...)
+			recovered := gorm.Expr("fallback_success.parent_request_id IS NOT NULL")
+			if s.db.Dialector.Name() == "sqlite" {
+				// SQLite can scan a joined DISTINCT subquery once per root. IN builds
+				// a set once and tests membership only for roots that didn't succeed.
+				recovered = gorm.Expr("logs.id IN (?)", parents)
+			} else {
+				userFacingQuery = userFacingQuery.Joins("LEFT JOIN (?) fallback_success ON fallback_success.parent_request_id = logs.id",
+					parents.Distinct("parent_request_id"))
+			}
 			if err := userFacingQuery.Select(`
 				COUNT(DISTINCT logs.id) as total_user_requests,
-				COUNT(DISTINCT CASE
-					WHEN logs.status = 'success' OR fallback_success.parent_request_id IS NOT NULL THEN logs.id
-					ELSE NULL
-				END) as successful_user_requests
-			`).Scan(&userFacingResult).Error; err != nil {
+				COUNT(DISTINCT CASE WHEN logs.status = 'success' OR ? THEN logs.id END) as successful_user_requests
+			`, recovered).Scan(&userFacingResult).Error; err != nil {
 				return nil, err
 			}
 			stats.UserFacingTotalRequests = userFacingResult.TotalUserRequests.Int64
@@ -3241,43 +3235,49 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 // getLatencyHistogramSQLite uses Go-based percentile computation for SQLite
 // which lacks percentile_cont.
 func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *gorm.DB, filters SearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error) {
-	var results []struct {
-		BucketTimestamp int64           `gorm:"column:bucket_timestamp"`
-		Latency         float64         `gorm:"column:latency"`
-		Overhead        sql.NullFloat64 `gorm:"column:overhead_latency"`
-	}
-
 	selectClause := fmt.Sprintf(
 		`(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d as bucket_timestamp, latency, overhead_latency`,
 		bucketSizeSeconds, bucketSizeSeconds,
 	)
-
-	if err := baseQuery.
-		Select(selectClause).
-		Order("bucket_timestamp ASC, latency ASC").
-		Find(&results).Error; err != nil {
+	rows, err := baseQuery.Select(selectClause).Order("bucket_timestamp ASC, latency ASC").Rows()
+	if err != nil {
 		return nil, fmt.Errorf("failed to get latency histogram: %w", err)
 	}
+	defer rows.Close()
 
-	bucketMap := make(map[int64]*latencyHistogramBucketData)
+	// Input is already ordered by bucket and latency. Finalize each bucket
+	// before reading the next; only one bucket's exact samples stay in Go.
+	var data latencyHistogramBucketData
+	var current int64
 	var orderedKeys []int64
-
-	for _, r := range results {
-		bd, exists := bucketMap[r.BucketTimestamp]
-		if !exists {
-			bd = &latencyHistogramBucketData{}
-			bucketMap[r.BucketTimestamp] = bd
-			orderedKeys = append(orderedKeys, r.BucketTimestamp)
+	computedBuckets := make(map[int64]LatencyHistogramBucket)
+	finish := func() {
+		computedBuckets[current] = data.toBucket(current)
+		orderedKeys = append(orderedKeys, current)
+		data.latencies = data.latencies[:0]
+		data.overheads = data.overheads[:0]
+	}
+	var timestamp int64
+	var latency float64
+	var overhead sql.NullFloat64
+	for rows.Next() {
+		if err := rows.Scan(&timestamp, &latency, &overhead); err != nil {
+			return nil, fmt.Errorf("failed to read latency histogram: %w", err)
 		}
-		bd.latencies = append(bd.latencies, r.Latency)
-		if r.Overhead.Valid {
-			bd.overheads = append(bd.overheads, r.Overhead.Float64)
+		if len(data.latencies) > 0 && timestamp != current {
+			finish()
+		}
+		current = timestamp
+		data.latencies = append(data.latencies, latency)
+		if overhead.Valid {
+			data.overheads = append(data.overheads, overhead.Float64)
 		}
 	}
-
-	computedBuckets := make(map[int64]LatencyHistogramBucket, len(bucketMap))
-	for ts, bd := range bucketMap {
-		computedBuckets[ts] = bd.toBucket(ts)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read latency histogram: %w", err)
+	}
+	if len(data.latencies) > 0 {
+		finish()
 	}
 
 	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
