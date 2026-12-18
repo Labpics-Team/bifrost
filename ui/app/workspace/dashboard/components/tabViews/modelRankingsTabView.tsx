@@ -51,16 +51,12 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 	}, [rankingsExportArg]);
 
 	const loadData = useCallback(async () => {
-		const [rankings] = await Promise.all([
-			// Fall back to the capped view rather than failing the whole export.
-			triggerRankings(rankingsExportArg, true)
-				.unwrap()
-				.catch(() => null),
-			triggerModels(fetchArg, true),
-		]);
-		// A request that finished after the filters or grouping changed belongs to the old view.
-		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings);
-	}, [fetchArg, rankingsExportArg, triggerRankings, triggerModels]);
+		const [rankings, models] = await Promise.all([triggerRankings(rankingsExportArg, true), triggerModels(fetchArg, true)]);
+		if ((rankings.data === undefined && rankingsData === undefined) || models.data === undefined) {
+			throw new Error("Dashboard model rankings are unavailable");
+		}
+		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings.data ?? null);
+	}, [fetchArg, rankingsData, rankingsExportArg, triggerRankings, triggerModels]);
 
 	useImperativeHandle(
 		ref,

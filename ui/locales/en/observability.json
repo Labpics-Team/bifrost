@@ -293,6 +293,7 @@
 			"thisTab": "This tab ({{label}})",
 			"allTabs": "All tabs",
 			"currentTab": "Current Tab",
+			"failed": "Couldn’t export the selected dashboard data.",
 			"poweredBy": "Powered by",
 			"mcpUsage": "MCP Usage"
 		},

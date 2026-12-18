@@ -15,6 +15,7 @@ import { Download, FileSpreadsheet, FileText, Loader2 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { type DashboardData, type DashboardTab, type ExportTab, getCSVSections, getExportTabLabel } from "../utils/exportUtils";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { withBasePath } from "@/lib/utils/basePath";
 
 interface ExportPopoverProps {
@@ -22,8 +23,8 @@ interface ExportPopoverProps {
 	/** The tab currently open, offered as the "this tab only" export scope. */
 	activeTab: DashboardTab;
 	/** Enters export mode, loads the scoped tabs' uncapped data and waits for it to render. */
-	onPreloadData: (scope: ExportTab) => Promise<void>;
-	onPdfExport: (scope: ExportTab) => Promise<{ element: HTMLElement; label: string }[]>;
+	onPreloadData: (scope: ExportTab) => Promise<() => void>;
+	onPdfExport: (scope: ExportTab) => Promise<{ sections: { element: HTMLElement; label: string }[]; verifySelection: () => void }>;
 	/** Leaves export mode; both flows must call this, since both enter it via onPreloadData. */
 	onExportDone: () => void;
 }
@@ -39,7 +40,8 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 		async (scope: ExportTab) => {
 			setExporting(true);
 			try {
-				await onPreloadData(scope);
+				const verifySelection = await onPreloadData(scope);
+				verifySelection();
 				const sections = getCSVSections(getData(), scope);
 				const parts: string[] = [];
 				for (const section of sections) {
@@ -51,32 +53,36 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 				if (parts.length > 0) {
 					downloadCSV(parts.join("\n"), fileName(scope));
 				}
+			} catch {
+				toast.error(t("dashboard.export.failed", { defaultValue: "Couldn’t export the selected dashboard data." }));
 			} finally {
 				onExportDone();
 				setExporting(false);
 			}
 		},
-		[getData, onPreloadData, onExportDone, fileName],
+		[getData, onPreloadData, onExportDone, fileName, t],
 	);
 
 	const handlePdfExport = useCallback(
 		async (scope: ExportTab) => {
 			setExporting(true);
 
-			// Yield a frame so the spinner renders before heavy work starts
-			await new Promise((r) => requestAnimationFrame(r));
-
 			try {
-				const { generatePdf } = await import("@/lib/utils/pdf");
-
-				const sections = await onPdfExport(scope);
-
+				// Resolve the selected range from the click, not after loading the PDF module.
+				const [{ sections, verifySelection }, { generatePdf }] = await Promise.all([
+					onPdfExport(scope),
+					import("@/lib/utils/pdf"),
+				]);
+				verifySelection();
 				await generatePdf(sections, fileName(scope), {
+					beforeSave: verifySelection,
 					branding: {
 						logoSrc: withBasePath("/bifrost-logo.webp"),
 						text: t("dashboard.export.poweredBy"),
 					},
 				});
+			} catch {
+				toast.error(t("dashboard.export.failed", { defaultValue: "Couldn’t export the selected dashboard data." }));
 			} finally {
 				onExportDone();
 				setExporting(false);
