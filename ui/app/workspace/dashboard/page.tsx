@@ -1,4 +1,5 @@
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
+import { MCPFilterSidebar } from "@/components/filters/mcpFilterSidebar";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -199,39 +200,18 @@ export default function DashboardPage() {
 		],
 	);
 
-	const mcpFilters: MCPToolLogFilters = useMemo(
-		() => ({
-			...(urlState.period
-				? { period: urlState.period }
-				: {
-						start_time: dateUtils.toISOString(urlState.start_time),
-						end_time: dateUtils.toISOString(urlState.end_time),
-					}),
-			...(selectedMcpToolNames.length > 0 && {
-				tool_names: selectedMcpToolNames,
-			}),
-			...(selectedMcpServerLabels.length > 0 && {
-				server_labels: selectedMcpServerLabels,
-			}),
-			...(urlState.agent_names.length > 0 && { agent_names: urlState.agent_names }),
-			...(urlState.agent_correlation_id && { agent_correlation_id: urlState.agent_correlation_id }),
-			...(urlState.status.length > 0 && { status: urlState.status }),
-			...(urlState.virtual_key_ids.length > 0 && {
-				virtual_key_ids: urlState.virtual_key_ids,
-			}),
-		}),
-		[
-			urlState.period,
-			urlState.start_time,
-			urlState.end_time,
-			selectedMcpToolNames,
-			selectedMcpServerLabels,
-			urlState.agent_names,
-			urlState.agent_correlation_id,
-			urlState.status,
-			urlState.virtual_key_ids,
-		],
-	);
+	const mcpFilters = useMemo<MCPToolLogFilters>(() => {
+		const {
+			period, start_time, end_time, status, virtual_key_ids, agent_names, session_id,
+			agent_correlation_id, user_ids, team_ids, customer_ids, business_unit_ids, project_ids, apps,
+		} = filters;
+		return {
+			period, start_time, end_time, status, virtual_key_ids, agent_names, session_id,
+			agent_correlation_id, user_ids, team_ids, customer_ids, business_unit_ids, project_ids, apps,
+			tool_names: selectedMcpToolNames.length ? selectedMcpToolNames : undefined,
+			server_labels: selectedMcpServerLabels.length ? selectedMcpServerLabels : undefined,
+		};
+	}, [filters, selectedMcpServerLabels, selectedMcpToolNames]);
 
 	// RTK Query retains the last result of a hook across arguments. Only the data
 	// views remount on a new filter; the filter controls, focus and RTK cache stay.
@@ -530,6 +510,25 @@ export default function DashboardPage() {
 		setExportScope(null);
 	}, []);
 
+	// The MCP sidebar writes its own scope; LLM-only selections remain when returning to an LLM tab.
+	const setMcpFilters = useCallback((next: MCPToolLogFilters) => {
+		setUrlState({
+			status: next.status ?? [],
+			virtual_key_ids: next.virtual_key_ids ?? [],
+			agent_names: next.agent_names ?? [],
+			session_id: next.session_id ?? "",
+			agent_correlation_id: next.agent_correlation_id ?? "",
+			user_ids: next.user_ids ?? [],
+			team_ids: next.team_ids ?? [],
+			customer_ids: next.customer_ids ?? [],
+			business_unit_ids: next.business_unit_ids ?? [],
+			project_ids: next.project_ids ?? [],
+			apps: next.apps ?? [],
+			mcp_tool_names: next.tool_names?.[0] ?? "",
+			mcp_server_labels: next.server_labels?.[0] ?? "",
+		});
+	}, [setUrlState]);
+
 	const activeTab = (urlState.tab || "overview") as DashboardTab;
 	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery(
 		{ dimensions: ["tool_names", "server_labels"] },
@@ -542,7 +541,11 @@ export default function DashboardPage() {
 			className="no-padding-parent no-border-parent bg-background flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full gap-3"
 		>
 			{/* Sidebar Filters */}
-			<LogsFilterSidebar filters={filters} onFiltersChange={setFilters} />
+			{activeTab === "mcp" ? (
+				<MCPFilterSidebar filters={mcpFilters} onFiltersChange={setMcpFilters} mode="dashboard" />
+			) : (
+				<LogsFilterSidebar filters={filters} onFiltersChange={setFilters} />
+			)}
 
 			{/* Main Content */}
 			<ScrollArea className="bg-card flex min-w-0 flex-1 flex-col gap-4 rounded-md border" viewportClassName="no-table">

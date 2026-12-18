@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { MCPStatuses, UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
+import { MCPStatuses, Statuses, UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
 import { useGetAgentsQuery, useGetMCPLogsFilterDataQuery } from "@/lib/store";
 import type { MCPToolLogFilters } from "@/lib/types/logs";
 import { PanelLeftClose, RotateCcw, Search } from "lucide-react";
@@ -26,9 +26,10 @@ const COLLAPSE_STORAGE_KEY = "mcp-filter-sidebar-collapsed";
 interface MCPFilterSidebarProps {
 	filters: MCPToolLogFilters;
 	onFiltersChange: (filters: MCPToolLogFilters) => void;
+	mode?: "dashboard" | "logs";
 }
 
-export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarProps) {
+export function MCPFilterSidebar({ filters, onFiltersChange, mode = "logs" }: MCPFilterSidebarProps) {
 	const { t } = useTranslation("governance");
 	const { t: tObs } = useTranslation("observability");
 	const isMobile = useIsMobile();
@@ -106,10 +107,10 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 			<ScrollArea className="flex flex-1 overflow-y-auto p-2 pb-0" viewportClassName="no-table">
 				<div className="flex grow flex-col gap-1">
 					{/* First 2 open by default */}
-					<StatusFilter filters={filters} onFiltersChange={onFiltersChange} defaultOpen />
-					<ToolNamesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					{/* Rest closed unless they have active filters */}
-					<ServersFilter filters={filters} onFiltersChange={onFiltersChange} />
+					<StatusFilter filters={filters} onFiltersChange={onFiltersChange} defaultOpen statuses={mode === "dashboard" ? Statuses : [...MCPStatuses, "unknown"]} />
+					{/* On the dashboard, tools and servers are in the toolbar. */}
+					{mode === "logs" && <ToolNamesFilter filters={filters} onFiltersChange={onFiltersChange} />}
+					{mode === "logs" && <ServersFilter filters={filters} onFiltersChange={onFiltersChange} />}
 					<AgentsFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<ExactIDFilter
 						filters={filters}
@@ -127,14 +128,16 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						placeholder={tObs("filters.exactAgentCorrelationID")}
 						testId="mcp-agent-correlation-id-filter"
 					/>
-					<ExactIDFilter
-						filters={filters}
-						onFiltersChange={onFiltersChange}
-						filterKey="round_trip_id"
-						title={tObs("filters.roundTripID")}
-						placeholder={tObs("filters.exactRoundTripID")}
-						testId="mcp-round-trip-id-filter"
-					/>
+					{mode === "logs" && (
+						<ExactIDFilter
+							filters={filters}
+							onFiltersChange={onFiltersChange}
+							filterKey="round_trip_id"
+							title={tObs("filters.roundTripID")}
+							placeholder={tObs("filters.exactRoundTripID")}
+							testId="mcp-round-trip-id-filter"
+						/>
+					)}
 					<AppFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<VirtualKeysFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<EntityFilter
@@ -289,14 +292,14 @@ function ExactIDFilter({ filters, onFiltersChange, filterKey, title, placeholder
 // StatusFilter
 // ---------------------------------------------------------------------------
 
-function StatusFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
+function StatusFilter({ filters, onFiltersChange, defaultOpen, statuses }: FilterComponentProps & { statuses: readonly string[] }) {
 	const { t } = useTranslation("governance");
 	const { t: tObs } = useTranslation("observability");
 	const hasActive = (filters.status || []).length > 0;
 
 	return (
 		<FilterSection title={t("filters.status")} defaultOpen={defaultOpen || hasActive}>
-			{[...MCPStatuses, "unknown"].map((status) => (
+			{statuses.map((status) => (
 				<CheckboxFilterItem
 					key={status}
 					labelClassName="capitalize"
