@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { StartTruncatedLabel } from "@/components/ui/truncatedLabel";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
@@ -43,6 +44,7 @@ export interface OverviewTabProps {
 	histogramData: LogsHistogramResponse | null;
 	tokenData: TokenHistogramResponse | null;
 	costData: CostHistogramResponse | null;
+	costRetry?: { run: () => void; pending: boolean };
 	modelData: ModelHistogramResponse | null;
 	latencyData: LatencyHistogramResponse | null;
 	throughputData: ThroughputHistogramResponse | null;
@@ -102,6 +104,7 @@ function OverviewTabImpl({
 	histogramData,
 	tokenData,
 	costData,
+	costRetry,
 	modelData,
 	latencyData,
 	throughputData,
@@ -139,7 +142,7 @@ function OverviewTabImpl({
 	onUsageModelChange,
 	extraCharts,
 }: OverviewTabProps) {
-	const { t } = useTranslation("observability");
+	const { t } = useTranslation(["observability", "common"]);
 	const volumeTotal = useMemo(() => {
 		if (!histogramData?.buckets) return null;
 		return histogramData.buckets.reduce((sum, b) => sum + (b.count ?? 0), 0);
@@ -213,6 +216,24 @@ function OverviewTabImpl({
 		return count > 0 ? weighted / count : null;
 	}, [throughputData]);
 
+	const costNotice = costRetry && (
+		<div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+			<span role="status">{t(costData ? "dashboard.charts.costRefreshFailed" : "dashboard.charts.costLoadFailed")}</span>
+			<Button
+				type="button"
+				variant="link"
+				size="sm"
+				className="h-auto p-0"
+				aria-busy={costRetry.pending}
+				disabled={costRetry.pending}
+				onClick={costRetry.run}
+				data-testid="dashboard-cost-retry"
+			>
+				{t("common:retry")}
+			</Button>
+		</div>
+	);
+
 	return (
 		<>
 			{/* Charts Grid */}
@@ -284,6 +305,7 @@ function OverviewTabImpl({
 									<TooltipContent>{costModel}</TooltipContent>
 								</Tooltip>
 							)}
+							{costData && costNotice}
 						</div>
 					}
 					controls={
@@ -298,7 +320,11 @@ function OverviewTabImpl({
 						</>
 					}
 				>
-					<CostChart data={costData} chartType={costChartType} startTime={startTime} endTime={endTime} selectedModel={costModel} />
+					{!costData && costNotice ? (
+						<div className="flex h-full items-center justify-center px-2">{costNotice}</div>
+					) : (
+						<CostChart data={costData} chartType={costChartType} startTime={startTime} endTime={endTime} selectedModel={costModel} />
+					)}
 				</ChartCard>
 
 				{/* Log Volume Chart */}

@@ -176,13 +176,46 @@ describe("Overview prioritizes its first two cards", () => {
 		expect(ref.current?.getData().costData).toBeNull();
 	});
 
-	it("does not suppress the other reads after a cost failure", async () => {
+	it("retries unavailable costs without reloading available charts", async () => {
 		await start();
 		await finish(cost, { error: { message: "Costs temporarily unavailable" } }, 503);
 		expectAllRequested();
 		await finish(volume);
 		expect(ref.current?.getData().histogramData).toEqual(body[volume]);
 		expect(ref.current?.getData().costData).toBeNull();
+
+		const card = container.querySelector('[data-testid="chart-cost-total"]')!;
+		const retry = card.querySelector<HTMLButtonElement>('[data-testid="dashboard-cost-retry"]')!;
+		expect(card.querySelector('[role="status"]')).not.toBeNull();
+		expect(retry.disabled).toBe(false);
+		const requested = calls.length;
+		await act(async () => {
+			retry.click();
+			await new Promise<void>((ready) => requestAnimationFrame(() => requestAnimationFrame(() => ready())));
+		});
+		expect(calls.slice(requested)).toEqual([cost]);
+		expect(card.querySelector<HTMLButtonElement>('[data-testid="dashboard-cost-retry"]')?.disabled).toBe(true);
+
+		const zeroCosts = { bucket_size_seconds: 60, models: [], buckets: [{ timestamp: ts, total_cost: 0, by_model: {} }] };
+		await finish(cost, zeroCosts);
+		expect(ref.current?.getData().costData).toEqual(zeroCosts);
+		expect(card.querySelector('[data-testid="chart-cost-total-total"]')).not.toBeNull();
+		expect(card.querySelector('[data-testid="dashboard-cost-retry"]')).toBeNull();
+	});
+
+	it("keeps the selected period's costs visible when refreshing them fails", async () => {
+		await start();
+		await finish(cost);
+		await act(async () => {
+			void store.dispatch(
+				logsApi.endpoints.getLogsCostHistogram.initiate({ filters: { period: "1h", providers: ["fixture"] } }, { forceRefetch: true, subscribe: false }),
+			);
+		});
+		await finish(cost, { error: { message: "Costs temporarily unavailable" } }, 503);
+		const card = container.querySelector('[data-testid="chart-cost-total"]')!;
+		expect(ref.current?.getData().costData).toEqual(body[cost]);
+		expect(card.querySelector('[data-testid="chart-cost-total-total"]')).not.toBeNull();
+		expect(card.querySelector('[role="status"]')).not.toBeNull();
 	});
 
 	it("loads visible detail cards even while both first requests are pending", async () => {

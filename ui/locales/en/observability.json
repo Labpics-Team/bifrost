@@ -303,6 +303,8 @@
 			"externalCacheHitRate": "External Cache Hit Rate",
 			"localCacheHitRate": "Local Cache Hit Rate",
 			"cost": "Cost",
+			"costLoadFailed": "Couldn't load costs",
+			"costRefreshFailed": "Couldn't refresh costs",
 			"modelUsage": "Model Usage",
 			"latency": "Latency",
 			"bifrostOverhead": "Bifrost Overhead",
