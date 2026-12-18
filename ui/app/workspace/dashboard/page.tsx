@@ -13,6 +13,7 @@ import { useLocation } from "@tanstack/react-router";
 import { parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { DeferDashboardPlots } from "./components/charts/chartCard";
 import { type ChartType } from "./components/charts/chartTypeToggle";
 import { ModelFilterSelect } from "./components/charts/modelFilterSelect";
 import { ExportPopover } from "./components/exportPopover";
@@ -632,31 +633,33 @@ export default function DashboardPage() {
 						{/* Overview Tab */}
 						<TabsContent value="overview" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-overview">
-								<OverviewTabView
-									ref={overviewRef}
-									filters={filters}
-									active={activeTab === "overview" || exportingAll}
-									startTime={urlState.start_time}
-									endTime={urlState.end_time}
-									volumeChartType={toChartType(urlState.volume_chart)}
-									tokenChartType={toChartType(urlState.token_chart)}
-									costChartType={toChartType(urlState.cost_chart)}
-									modelChartType={toChartType(urlState.model_chart)}
-									latencyChartType={toChartType(urlState.latency_chart)}
-									overheadChartType={toChartType(urlState.overhead_chart)}
-									throughputChartType={toChartType(urlState.throughput_chart)}
-									costModel={urlState.cost_model}
-									usageModel={urlState.usage_model}
-									onVolumeChartToggle={handleVolumeChartToggle}
-									onTokenChartToggle={handleTokenChartToggle}
-									onCostChartToggle={handleCostChartToggle}
-									onModelChartToggle={handleModelChartToggle}
-									onLatencyChartToggle={handleLatencyChartToggle}
-									onOverheadChartToggle={handleOverheadChartToggle}
-									onThroughputChartToggle={handleThroughputChartToggle}
-									onCostModelChange={handleCostModelChange}
-									onUsageModelChange={handleUsageModelChange}
-								/>
+								<DeferDashboardPlots.Provider value={!isExportingTab("overview")}>
+									<OverviewTabView
+										ref={overviewRef}
+										filters={filters}
+										active={activeTab === "overview" || exportingAll}
+										startTime={urlState.start_time}
+										endTime={urlState.end_time}
+										volumeChartType={toChartType(urlState.volume_chart)}
+										tokenChartType={toChartType(urlState.token_chart)}
+										costChartType={toChartType(urlState.cost_chart)}
+										modelChartType={toChartType(urlState.model_chart)}
+										latencyChartType={toChartType(urlState.latency_chart)}
+										overheadChartType={toChartType(urlState.overhead_chart)}
+										throughputChartType={toChartType(urlState.throughput_chart)}
+										costModel={urlState.cost_model}
+										usageModel={urlState.usage_model}
+										onVolumeChartToggle={handleVolumeChartToggle}
+										onTokenChartToggle={handleTokenChartToggle}
+										onCostChartToggle={handleCostChartToggle}
+										onModelChartToggle={handleModelChartToggle}
+										onLatencyChartToggle={handleLatencyChartToggle}
+										onOverheadChartToggle={handleOverheadChartToggle}
+										onThroughputChartToggle={handleThroughputChartToggle}
+										onCostModelChange={handleCostModelChange}
+										onUsageModelChange={handleUsageModelChange}
+									/>
+								</DeferDashboardPlots.Provider>
 							</div>
 						</TabsContent>
 

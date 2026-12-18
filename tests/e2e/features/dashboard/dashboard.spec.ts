@@ -485,6 +485,26 @@ test('Dashboard shows the request count for the selected period', async ({ dashb
   }
 })
 
+test('An offscreen plot shows its updated summary before it is drawn on scroll', async ({ dashboardPage }) => {
+  const page = dashboardPage.page
+  await page.setViewportSize({ width: 1100, height: 600 })
+  await page.route(
+    (url) => url.pathname.endsWith('/api/logs/histogram/throughput'),
+    (route) => route.fulfill({ json: {
+      bucket_size_seconds: 60,
+      buckets: [{ timestamp: '2026-01-15T11:30:00Z', tokens_per_second: 42, total_completion_tokens: 42, total_requests: 1 }],
+    } }),
+  )
+  await page.goto('/workspace/dashboard')
+  const card = page.getByTestId('chart-throughput')
+  const plot = card.locator('.recharts-surface').first()
+  await expect(page.getByTestId('chart-throughput-total')).toContainText('42')
+  await expect(card).not.toBeInViewport()
+  await expect(plot).toHaveCount(0)
+  await card.scrollIntoViewIfNeeded()
+  await expect(plot).toBeVisible()
+})
+
 test.describe('Model rankings grouping', () => {
   const trend = { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null, latency_trend: 0, throughput_trend: 0 }
   const row = (fields: Record<string, unknown>) => ({
