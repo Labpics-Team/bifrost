@@ -88,6 +88,57 @@ func TestSQLiteFilterIndexesPreserveResultsAndCoverQueries(t *testing.T) {
 	}
 }
 
+func TestSQLiteTeamMembershipIndexPreservesHistograms(t *testing.T) {
+	s := newScopedDBTestLogStore(t)
+	ctx := context.Background()
+	require.NoError(t, s.db.AutoMigrate(&Log{}))
+	t.Cleanup(func() { require.NoError(t, s.Close(ctx)) })
+
+	start := time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC)
+	end := start.Add(30 * time.Minute)
+	inside := start.Add(15 * time.Minute)
+	for i, row := range []struct {
+		team, members         any
+		model, object, status string
+		cost                  float64
+		at                    time.Time
+	}{
+		{"team-a", nil, "model-a", "responses", "success", 1.25, inside},
+		{"team-b", `["team-b","team-a","team-a"]`, "model-a", "responses", "error", 2, inside},
+		{"team-a", "broken", "model-a", "responses", "cancelled", 4, inside},
+		{"team-a", `"old"`, "model-a", "responses", "success", 8, inside},
+		{"team-a", "", "model-a", "responses", "success", 16, inside},
+		{"team-a", "[]", "model-a", "responses", "success", 32, inside},
+		{"team-a", `["team-b"]`, "model-a", "responses", "success", 64, inside},
+		{"team-a", nil, "model-b", "responses", "success", 128, inside},
+		{"team-a", nil, "model-a", "embedding", "success", 256, inside},
+		{"team-a", nil, "model-a", "responses", "processing", 512, inside},
+		{"team-a", nil, "model-a", "responses", "success", 1024, end.Add(time.Second)},
+	} {
+		require.NoError(t, s.db.Exec(`INSERT INTO logs
+			(id, timestamp, created_at, provider, model, object_type, status, cost, team_id, team_ids)
+			VALUES (?, ?, ?, 'openai', ?, ?, ?, ?, ?, ?)`,
+			fmt.Sprint(i), row.at, row.at, row.model, row.object, row.status, row.cost, row.team, row.members).Error)
+	}
+	visible := context.WithValue(ctx, HiddenRequestTypesContextKey, []string{"embedding"})
+	scoped := queryscope.WithQueryScope(visible, func(db *gorm.DB) *gorm.DB { return db.Where("model = ?", "model-a") })
+	filters := SearchFilters{StartTime: &start, EndTime: &end, TeamIDs: []string{"team-a"}}
+	check := func() {
+		cost, err := s.GetCostHistogram(scoped, filters, 3600)
+		require.NoError(t, err)
+		require.Equal(t, []CostHistogramBucket{{Timestamp: start, TotalCost: 31.25, ByModel: map[string]float64{"model-a": 31.25}}}, cost.Buckets)
+		volume, err := s.GetHistogram(scoped, filters, 3600)
+		require.NoError(t, err)
+		require.Equal(t, []HistogramBucket{{Timestamp: start, Count: 5, Success: 3, Error: 1, Cancelled: 1}}, volume.Buckets)
+	}
+
+	require.False(t, s.db.Migrator().HasIndex(&Log{}, "idx_logs_team_array_ts"))
+	check()
+	require.NoError(t, migrationAddSQLiteTeamMembershipIndex(ctx, s.db, testLogger{}))
+	require.True(t, s.db.Migrator().HasIndex(&Log{}, "idx_logs_team_array_ts"))
+	check()
+}
+
 // BenchmarkSQLiteFilterData measures the store calls the dashboard's lazy
 // model/key dropdowns make. Payloads deliberately exceed a SQLite page: these
 // queries need only scalar metadata, even when older logs retained content.

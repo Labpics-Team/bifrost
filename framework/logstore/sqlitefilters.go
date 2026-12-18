@@ -50,3 +50,18 @@ func migrationAddSQLiteFilterIndexes(ctx context.Context, db *gorm.DB, _ schemas
 		},
 	}}).Migrate()
 }
+
+const sqliteTeamMembershipIndexMigrationID = "logs_add_sqlite_team_membership_index"
+
+func migrationAddSQLiteTeamMembershipIndex(ctx context.Context, db *gorm.DB, _ schemas.Logger) error {
+	return migrator.New(db.WithContext(ctx), migrator.DefaultOptions, []*migrator.Migration{{
+		ID: sqliteTeamMembershipIndexMigrationID,
+		Migrate: func(tx *gorm.DB) error {
+			return tx.Exec(`CREATE INDEX IF NOT EXISTS idx_logs_team_array_ts
+				ON logs(status, timestamp, team_ids) WHERE team_ids IS NOT NULL`).Error
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return tx.Exec("DROP INDEX IF EXISTS idx_logs_team_array_ts").Error
+		},
+	}}).Migrate()
+}
