@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import type { MCPSessionRow } from "@/lib/types/mcpSessions";
 import SessionsTable from "./sessionsTable";
@@ -36,6 +36,8 @@ function renderTable({
 		/>,
 	);
 }
+
+beforeAll(() => i18n.loadNamespaces("mcp"));
 
 afterEach(async () => {
 	await i18n.changeLanguage("en");
