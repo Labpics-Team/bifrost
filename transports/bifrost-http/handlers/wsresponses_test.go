@@ -1171,6 +1171,7 @@ func TestResponsesWSPrewarmReleasesAdmission(t *testing.T) {
 func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 	for _, tc := range []struct{ name, reply, want string }{
 		{"disconnect", "", "upstream_connection_error"},
+		{"explicit rate limit", `{"type":"error","status":429,"error":{"code":"provider_busy","message":"Try later"}}`, "provider_busy"},
 		{"socket reference", `{"type":"error","status":400,"error":{"code":"invalid_encrypted_content","message":"Could not read the previous turn"}}`, "export the saved conversation"},
 		{"top-level receipt", `{"type":"error","error":{"code":"invalid_encrypted_content"},"id":"job","output":[{"type":"mcp_call","status":"completed","output":"receipt-18"}]}`, "receipt-18"},
 		{"receipt", `{"type":"response.failed","error":{"code":"invalid_encrypted_content"},"response":{"status":"failed","output":[{"type":"mcp_call","status":"completed","output":"receipt-17"}]}}`, "receipt-17"},
@@ -1181,6 +1182,9 @@ func TestResponsesWSDoesNotRepeatAcceptedTurn(t *testing.T) {
 			h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/test","store":false,"previous_response_id":"resp_previous","input":"submit"}`))
 			msg := awaitTerminalWSMessage(t, relayed)
 			require.Contains(t, msg, tc.want)
+			if tc.name == "explicit rate limit" {
+				require.JSONEq(t, tc.reply, msg)
+			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 			require.Len(t, fake.wsBodies, 1)

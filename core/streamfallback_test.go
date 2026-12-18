@@ -1722,6 +1722,98 @@ func ttftContext(timeout time.Duration) *schemas.BifrostContext {
 	return ctx
 }
 
+// A progress event and an SSE comment do not commit a Responses request.
+// The same explicit refusal must reach callers as 429 whether it arrives in
+// the HTTP response or in a terminal frame inside an HTTP 200 stream.
+func TestResponsesStreamExplicitStatusAfterProgress(t *testing.T) {
+	// A compatible relay can open SSE before it knows the upstream HTTP
+	// outcome. When the error body has no specific code, status_code is
+	// the only indication that this is a rate limit.
+	const errorBody = `"code":null,"message":"Try later","param":null,"error":{"type":"stream_error","code":"stream_error","message":"Try later","param":null}`
+	const relayHint = `"status_code":429,"error_type":"stream_error","retry_after_seconds":12,`
+	for _, tc := range []struct {
+		name, terminal   string
+		httpStatus       int
+		sentOutput       bool
+		wantStatus       int
+		wantClass        schemas.FailureClass
+		wantRetryAfterMS int64
+	}{
+		{"HTTP refusal", "", 429, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status", `"status":429,`, 200, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status_code", `"status_code":429,`, 200, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status after output", `"status":429,`, 200, true, 429, schemas.FailureClassRateLimit, 0},
+		{"relay refusal with retry hint", relayHint, 200, false, 429, schemas.FailureClassRateLimit, 12000},
+		{"relay refusal after useful output", relayHint, 200, true, 429, schemas.FailureClassRateLimit, 12000},
+		{"SSE unknown", "", 200, false, 502, schemas.FailureClassTransient, 0},
+		{"SSE invalid status", `"status":429.5,`, 200, false, 502, schemas.FailureClassTransient, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				if tc.httpStatus != 200 {
+					writeJSON(w, tc.httpStatus, "{"+errorBody+"}")
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_still_waiting\",\"status\":\"in_progress\"}}\n\n: heartbeat\n\n")
+				w.(http.Flusher).Flush()
+				sequence := 1
+				if tc.sentOutput {
+					_, _ = io.WriteString(w, `data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial"}`+"\n\n")
+					w.(http.Flusher).Flush()
+					sequence++
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"error\",\"sequence_number\":%d,%s%s}\n\n", sequence, tc.terminal, errorBody)
+			}))
+			t.Cleanup(up.Close)
+
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, up.URL)
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1)})
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			if tc.sentOutput {
+				account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
+				account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 2
+			}
+			client := newStreamTestClient(t, account)
+			ctx := ttftContext(0)
+			defer ctx.Cancel()
+			req := scenarioRequest(schemas.OpenAI, "m", nil).ToResponsesRequest()
+			stream, refusal := client.ResponsesStreamRequest(ctx, req)
+			if tc.sentOutput {
+				if stream == nil || refusal != nil {
+					t.Fatalf("expected partial output followed by a stream error, got stream=%v refusal=%v", stream, refusal)
+				}
+				var output string
+				for chunk := range stream {
+					if event := chunk.BifrostResponsesStreamResponse; event != nil && event.Delta != nil {
+						output += *event.Delta
+					}
+					if chunk.BifrostError != nil {
+						refusal = chunk.BifrostError
+					}
+				}
+				if output != "partial" || refusal == nil {
+					t.Fatalf("lost partial output or terminal error: %q, %v", output, refusal)
+				}
+			} else if stream != nil || refusal == nil {
+				t.Fatalf("expected a refusal before stream commitment, got stream=%v refusal=%v", stream, refusal)
+			}
+			if got, class := refusal.EffectiveHTTPStatus(), ClassifyFailure(refusal); got != tc.wantStatus || class != tc.wantClass {
+				t.Fatalf("status/class = %d/%s, want %d/%s", got, class, tc.wantStatus, tc.wantClass)
+			}
+			if got := refusal.ExtraFields.RetryAfter; got != tc.wantRetryAfterMS {
+				t.Fatalf("retry hint = %dms, want %dms", got, tc.wantRetryAfterMS)
+			}
+			if count := posts.Load(); count != 1 {
+				t.Fatalf("sent %d upstream requests, want one", count)
+			}
+		})
+	}
+}
+
 var anthropicFallback = schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-3-5-haiku-20241022"}
 
 // A primary that opens the stream but sends only startup events is cut off at

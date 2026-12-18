@@ -18,7 +18,7 @@ import (
 )
 
 func TestResponsesFailedTurnAccounting(t *testing.T) {
-	raw := []byte(`{"type":"response.failed","response":{"object":"response","id":"resp_1","status":"failed","stop_reason":"content_filter","output":[]}}`)
+	raw := []byte(`{"type":"response.failed","status":429,"response":{"object":"response","id":"resp_1","status":"failed","stop_reason":"content_filter","output":[]}}`)
 	var event schemas.BifrostResponsesStreamResponse
 	require.NoError(t, json.Unmarshal(raw, &event))
 	_, failure := responsesStreamOutcome(&event, raw)
@@ -96,7 +96,7 @@ func TestHTTPFailurePreservesCommittedWork(t *testing.T) {
 
 func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
 	for _, kind := range []string{"error", "response.failed"} {
-		raw := []byte(fmt.Sprintf(`{"type":%q,"error":{"code":"server_error","message":"interrupted"},"headers":{"x-id":"private-header"},"item":{"type":"message","content":"before-hook"},"output":[{"type":"mcp_call","output":"receipt"}],"new_receipt":{"id":"ext-1"}}`, kind))
+		raw := []byte(fmt.Sprintf(`{"type":%q,"status":429,"error":{"code":"server_error","message":"interrupted"},"headers":{"x-id":"private-header"},"item":{"type":"message","content":"before-hook"},"output":[{"type":"mcp_call","output":"receipt"}],"new_receipt":{"id":"ext-1"}}`, kind))
 		var event schemas.BifrostResponsesStreamResponse
 		require.NoError(t, json.Unmarshal(raw, &event))
 		terminal, failure := responsesStreamOutcome(&event, raw)
@@ -111,6 +111,7 @@ func TestResponsesStreamFailurePreservesReceipts(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "done", gjson.GetBytes(wire, "delta.stdout").String())
 			require.Equal(t, "receipt", gjson.GetBytes(wire, "output.0.output").String())
+			require.EqualValues(t, 429, gjson.GetBytes(wire, "status").Int())
 			require.Equal(t, "ext-1", gjson.GetBytes(wire, "new_receipt.id").String())
 			require.Equal(t, "after-hook", gjson.GetBytes(wire, "error.message").String())
 			require.NotContains(t, string(wire), "before-hook")
