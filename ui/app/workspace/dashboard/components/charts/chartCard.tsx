@@ -2,7 +2,42 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { ReactNode } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+
+// The export path captures every plot, including cards below the viewport.
+export const DeferDashboardPlots = createContext(false);
+
+function Plot({ children }: { children: ReactNode }) {
+	const defer = useContext(DeferDashboardPlots);
+	const ref = useRef<HTMLDivElement>(null);
+	const [seen, setSeen] = useState(false);
+	useEffect(() => {
+		const el = ref.current;
+		if (!el || seen || !defer) return;
+		if (typeof IntersectionObserver === "undefined") {
+			setSeen(true);
+			return;
+		}
+		const observer = new IntersectionObserver(([entry]) => {
+			if (!entry.isIntersecting) return;
+			observer.disconnect();
+			setSeen(true);
+		});
+		observer.observe(el);
+		const print = () => flushSync(() => setSeen(true));
+		window.addEventListener("beforeprint", print);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener("beforeprint", print);
+		};
+	}, [defer, seen]);
+	return (
+		<div ref={ref} className="grow">
+			{!defer || seen ? children : null}
+		</div>
+	);
+}
 
 interface ChartCardProps {
 	ref?: import("react").Ref<HTMLDivElement>;
@@ -183,7 +218,7 @@ export function ChartCard({
 				secondaryTotalTooltip={secondaryTotalTooltip}
 				testId={testId}
 			/>
-			<div className="grow">{children}</div>
+			<Plot>{children}</Plot>
 		</Card>
 	);
 }
