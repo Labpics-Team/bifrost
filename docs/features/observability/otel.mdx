@@ -908,17 +908,22 @@ Nothing is built unless a connector asks for it. With no profile setting `export
 - Latency and timing (start/end timestamps)
 - Error details with status codes
 
-For streaming requests, two time-to-first-token values are exported, and they answer
-different questions:
+Streaming traces distinguish the first decoded event from the first observed output:
 
 | Attribute | Unit | Measures |
 | --- | --- | --- |
-| `bifrost.response.time_to_first_token_ms` | milliseconds | Request received to first chunk — the full wait a client experiences, including queueing, plugin hooks, key selection and the provider's own time to first byte |
-| `gen_ai.response.time_to_first_chunk` | seconds | First chunk measured from provider stream setup, so it reflects only the provider's streaming behaviour |
+| `bifrost.response.time_to_first_token_ms` | milliseconds | Request receipt to the first decoded event, including gateway setup. Historical name: the event can contain only startup metadata. Available on the root span and attempt span. |
+| `gen_ai.response.time_to_first_chunk` | seconds | Historical first decoded event from stream setup, also used by the existing first-token histogram. |
+| `bifrost.response.time_to_first_output_ms` | milliseconds | Stream setup to the first decoded output on this attempt, before post-hooks. Inspect the `llm.call` or retry span. |
 
-Use `bifrost.response.time_to_first_token_ms` for latency dashboards and alerting that
-should track what callers actually see. It is set on both the `llm.call` span and the
-root span, so a trace-level dashboard can read it without drilling in.
+The output measurement covers normalized Chat Completions, Responses and Text
+Completions streams. Text, refusals, reasoning, and generated tool payloads can
+provide evidence of output. Headers, keep-alives, empty starts, usage, and an
+empty terminal event cannot. The attribute is absent if no supported output was
+observed. Reasoning can arrive without a final answer; tool arguments do not
+prove execution. It does not measure provider queue time or client delivery.
+Raw passthrough and native WebSockets without a deferred attempt span do not
+report it. The attribute appears in exported traces, not as a live counter.
 
 ### Failed Requests
 
