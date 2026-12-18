@@ -16,6 +16,7 @@ import {
 } from "@/lib/store";
 import { getOverviewCharts } from "@/lib/registries/dashboard";
 import type { LogFilters } from "@/lib/types/logs";
+import { isCalendarPeriod } from "@/lib/utils/timeRange";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
 import { type DashboardData, requireExportData } from "../../utils/exportUtils";
@@ -26,6 +27,8 @@ export interface OverviewTabViewHandle {
 	getData: () => Partial<DashboardData>;
 	loadData: () => Promise<void>;
 }
+
+const ROLLING_SNAPSHOT_FRESHNESS_SECONDS = 30;
 
 const sanitizeSeriesLabels = (values?: string[]): string[] => {
 	if (!values) return [];
@@ -86,10 +89,13 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	ref,
 ) {
 	const fetchArg = useMemo(() => ({ filters }), [filters]);
-	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
+	// Visiting a rolling window can reuse its matching snapshot immediately.
+	// RTK Query revalidates it on subscription if it is no longer recent.
+	const rollingFreshness = filters.period && !isCalendarPeriod(filters.period) ? ROLLING_SNAPSHOT_FRESHNESS_SECONDS : false;
+	const queryOpts = useMemo(() => ({ skip: !active, refetchOnMountOrArgChange: rollingFreshness }), [active, rollingFreshness]);
 
-	const volume = useGetLogsHistogramQuery(fetchArg, skipOpts);
-	const cost = useGetLogsCostHistogramQuery(fetchArg, skipOpts);
+	const volume = useGetLogsHistogramQuery(fetchArg, queryOpts);
+	const cost = useGetLogsCostHistogramQuery(fetchArg, queryOpts);
 	const { data: histogramData, isLoading: loadingHistogram } = volume;
 	const costData = cost.currentData ?? null;
 	const costRetry = cost.error === undefined ? undefined : { run: cost.refetch, pending: cost.isFetching };
@@ -98,7 +104,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	const [detailsRequested, setDetailsRequested] = useState(false);
 	const primarySettled = volume.currentData !== undefined || volume.isError || cost.currentData !== undefined || cost.isError;
 	const deferDetails = active && !detailsRequested && !primarySettled;
-	const detailsOpts = useMemo(() => ({ skip: !active || deferDetails }), [active, deferDetails]);
+	const detailsOpts = useMemo(() => ({ ...queryOpts, skip: queryOpts.skip || deferDetails }), [queryOpts, deferDetails]);
 
 	useEffect(() => {
 		if (!active || detailsRequested) return;

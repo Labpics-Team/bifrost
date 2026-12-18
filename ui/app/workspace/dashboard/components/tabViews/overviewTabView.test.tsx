@@ -9,6 +9,8 @@ import { Provider } from "react-redux";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverviewTabView, type OverviewTabViewHandle } from "./overviewTabView";
 
+// These views run in jsdom; the animated custom element is checked in a browser.
+vi.mock("@number-flow/react", () => ({ default: ({ value }: { value: number }) => String(value) }));
 vi.mock("@/lib/store", () => import("@/lib/store/apis/logsApi"));
 vi.mock("@/lib/utils/port", () => ({ getApiBaseUrl: () => "http://bifrost.fixture/api" }));
 
@@ -269,5 +271,47 @@ describe("Overview prioritizes its first two cards", () => {
 			modelData: body[model],
 			latencyData: body[latency],
 		});
+	});
+	it("keeps a rolling snapshot immediate and refreshes it once when returning after it ages", async () => {
+		let now = Date.parse(ts) + 60_000;
+		vi.setSystemTime(now);
+		const updatedVolume = { bucket_size_seconds: 60, buckets: [{ timestamp: ts, count: 44, success: 39, error: 3, cancelled: 2 }] };
+		const updatedCost = {
+			bucket_size_seconds: 60,
+			models: ["fixture"],
+			buckets: [{ timestamp: ts, total_cost: 2.56, by_model: { fixture: 2.56 } }],
+		};
+		try {
+			await start();
+			await finish(volume);
+			await finish(cost);
+			await act(async () => {
+				for (const path of inflight.keys()) resolve(path);
+			});
+			const initialReads = calls.length;
+			await act(async () => root.render(null));
+			now += 15_000;
+			vi.setSystemTime(now);
+			await act(async () => render());
+			expect(ref.current?.getData().costData).toEqual(body[cost]);
+			expect(calls).toHaveLength(initialReads);
+
+			await act(async () => root.render(null));
+			now += 20_000;
+			vi.setSystemTime(now);
+			await act(async () => render());
+			expect(ref.current?.getData().histogramData).toEqual(body[volume]);
+			expect(ref.current?.getData().costData).toEqual(body[cost]);
+			const refresh = calls.slice(initialReads);
+			expect(refresh.filter((path) => path === volume || path === cost)).toEqual([volume, cost]);
+			expect(new Set(refresh).size).toBe(refresh.length);
+
+			await finish(volume, updatedVolume);
+			await finish(cost, updatedCost);
+			expect(ref.current?.getData().histogramData).toEqual(updatedVolume);
+			expect(ref.current?.getData().costData).toEqual(updatedCost);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
