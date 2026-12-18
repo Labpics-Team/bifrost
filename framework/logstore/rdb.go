@@ -2221,7 +2221,8 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 	// the raw table even if matview-eligible, so /api/logs/stats stays
 	// consistent with the real-time /api/logs row list. See
 	// canUseMatViewForFreshAggregate.
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	dialect := s.db.Dialector.Name()
+	if dialect == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
 		if stats, err := s.getStatsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return stats, err
 		}
@@ -2240,22 +2241,25 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 	}
 
 	if totalCount > 0 {
-		// Single query for all terminal-request stats: counts, latency, tokens, cost
+		// The SQLite terminal scan also counts distinct roots, unless this is an attempt drill-down.
+		combineUserFacing := dialect == "sqlite" && filters.ParentRequestID == ""
 		var result struct {
-			CompletedCount   sql.NullInt64   `gorm:"column:completed_count"`
-			SuccessCount     sql.NullInt64   `gorm:"column:success_count"`
-			AvgLatency       sql.NullFloat64 `gorm:"column:avg_latency"`
-			TotalTokens      sql.NullInt64   `gorm:"column:total_tokens"`
-			PromptTokens     sql.NullInt64   `gorm:"column:prompt_tokens"`
-			CompletionTokens sql.NullInt64   `gorm:"column:completion_tokens"`
-			TotalCost        sql.NullFloat64 `gorm:"column:total_cost"`
+			CompletedCount         sql.NullInt64   `gorm:"column:completed_count"`
+			SuccessCount           sql.NullInt64   `gorm:"column:success_count"`
+			AvgLatency             sql.NullFloat64 `gorm:"column:avg_latency"`
+			TotalTokens            sql.NullInt64   `gorm:"column:total_tokens"`
+			PromptTokens           sql.NullInt64   `gorm:"column:prompt_tokens"`
+			CompletionTokens       sql.NullInt64   `gorm:"column:completion_tokens"`
+			TotalCost              sql.NullFloat64 `gorm:"column:total_cost"`
+			TotalUserRequests      sql.NullInt64   `gorm:"column:total_user_requests"`
+			SuccessfulUserRequests sql.NullInt64   `gorm:"column:successful_user_requests"`
 		}
 
 		statsQuery := s.scopedLogsDB(ctx).Model(&Log{})
 		statsQuery = s.applyFilters(statsQuery, filters)
 		statsQuery = statsQuery.Where("status IN ?", terminalLogStatuses)
 
-		if err := statsQuery.Select(`
+		terminalSelect := `
 			COUNT(*) as completed_count,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success_count,
 			AVG(latency) as avg_latency,
@@ -2263,7 +2267,17 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 			SUM(prompt_tokens) as prompt_tokens,
 			SUM(completion_tokens) as completion_tokens,
 			SUM(cost) as total_cost
-		`).Scan(&result).Error; err != nil {
+		`
+		var terminalArgs []any
+		if combineUserFacing {
+			terminalSelect += `,
+				COUNT(DISTINCT CASE WHEN logs.fallback_index = 0 THEN logs.id END) as total_user_requests,
+				COUNT(DISTINCT CASE WHEN logs.fallback_index = 0 AND
+					(logs.status = 'success' OR logs.id IN (?)) THEN logs.id END) as successful_user_requests
+			`
+			terminalArgs = append(terminalArgs, s.successfulFallbackParents(ctx, filters))
+		}
+		if err := statsQuery.Select(terminalSelect, terminalArgs...).Scan(&result).Error; err != nil {
 			return nil, err
 		}
 
@@ -2296,46 +2310,23 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 		if filters.ParentRequestID != "" {
 			stats.UserFacingSuccessRate = stats.SuccessRate
 		} else {
-			var userFacingResult struct {
-				TotalUserRequests      sql.NullInt64 `gorm:"column:total_user_requests"`
-				SuccessfulUserRequests sql.NullInt64 `gorm:"column:successful_user_requests"`
+			if !combineUserFacing {
+				userFacingQuery := s.scopedLogsDB(ctx).Model(&Log{})
+				userFacingQuery = s.applyFilters(userFacingQuery, filters)
+				userFacingQuery = userFacingQuery.Where("fallback_index = ?", 0).Where("status IN ?", terminalLogStatuses).
+					Joins("LEFT JOIN (?) fallback_success ON fallback_success.parent_request_id = logs.id",
+						s.successfulFallbackParents(ctx, filters).Distinct("parent_request_id"))
+				if err := userFacingQuery.Select(`
+					COUNT(DISTINCT logs.id) as total_user_requests,
+					COUNT(DISTINCT CASE WHEN logs.status = 'success' OR fallback_success.parent_request_id IS NOT NULL
+						THEN logs.id END) as successful_user_requests
+				`).Scan(&result).Error; err != nil {
+					return nil, err
+				}
 			}
-			userFacingQuery := s.scopedLogsDB(ctx).Model(&Log{})
-			userFacingQuery = s.applyFilters(userFacingQuery, filters)
-			// Scope to root rows only so denominator and numerator are drawn from the same population.
-			// A chain is successful if the root itself succeeded or any of its fallbacks succeeded.
-			userFacingQuery = userFacingQuery.Where("fallback_index = ?", 0).Where("status IN ?", terminalLogStatuses)
-			// A fallback can change model or provider. Match the user's filters on the
-			// root. For its retries preserve the existing time window and hidden types.
-			parents := s.db.WithContext(ctx).Model(&Log{}).Select("parent_request_id").
-				Where("status = ? AND parent_request_id IS NOT NULL", "success")
-			if hidden := HiddenRequestTypesFromContext(ctx); len(hidden) > 0 {
-				parents = parents.Where("object_type NOT IN ?", hidden)
-			}
-			if filters.StartTime != nil {
-				parents = parents.Where("timestamp >= ?", *filters.StartTime)
-			}
-			if filters.EndTime != nil {
-				parents = parents.Where("timestamp <= ?", *filters.EndTime)
-			}
-			recovered := gorm.Expr("fallback_success.parent_request_id IS NOT NULL")
-			if s.db.Dialector.Name() == "sqlite" {
-				// SQLite can scan a joined DISTINCT subquery once per root. IN builds
-				// a set once and tests membership only for roots that didn't succeed.
-				recovered = gorm.Expr("logs.id IN (?)", parents)
-			} else {
-				userFacingQuery = userFacingQuery.Joins("LEFT JOIN (?) fallback_success ON fallback_success.parent_request_id = logs.id",
-					parents.Distinct("parent_request_id"))
-			}
-			if err := userFacingQuery.Select(`
-				COUNT(DISTINCT logs.id) as total_user_requests,
-				COUNT(DISTINCT CASE WHEN logs.status = 'success' OR ? THEN logs.id END) as successful_user_requests
-			`, recovered).Scan(&userFacingResult).Error; err != nil {
-				return nil, err
-			}
-			stats.UserFacingTotalRequests = userFacingResult.TotalUserRequests.Int64
-			if userFacingResult.TotalUserRequests.Int64 > 0 {
-				stats.UserFacingSuccessRate = float64(userFacingResult.SuccessfulUserRequests.Int64) / float64(userFacingResult.TotalUserRequests.Int64) * 100
+			stats.UserFacingTotalRequests = result.TotalUserRequests.Int64
+			if result.TotalUserRequests.Int64 > 0 {
+				stats.UserFacingSuccessRate = float64(result.SuccessfulUserRequests.Int64) / float64(result.TotalUserRequests.Int64) * 100
 			}
 		}
 	}
@@ -2351,6 +2342,23 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 	}
 
 	return stats, nil
+}
+
+// Match the user's filters on the root. A fallback can change model or provider,
+// but its time window and hidden request types still apply.
+func (s *RDBLogStore) successfulFallbackParents(ctx context.Context, filters SearchFilters) *gorm.DB {
+	parents := s.db.WithContext(ctx).Model(&Log{}).Select("parent_request_id").
+		Where("status = ? AND parent_request_id IS NOT NULL", "success")
+	if hidden := HiddenRequestTypesFromContext(ctx); len(hidden) > 0 {
+		parents = parents.Where("object_type NOT IN ?", hidden)
+	}
+	if filters.StartTime != nil {
+		parents = parents.Where("timestamp >= ?", *filters.StartTime)
+	}
+	if filters.EndTime != nil {
+		parents = parents.Where("timestamp <= ?", *filters.EndTime)
+	}
+	return parents
 }
 
 // aggregateCacheHits counts direct and semantic cache hits from the cache_debug JSON column.
