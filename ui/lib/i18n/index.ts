@@ -41,13 +41,37 @@ export async function changeLocale(locale: SupportedLocale): Promise<SupportedLo
 	return getLocale();
 }
 
+const CATALOG_WAIT_MS = 3000;
+let changingLocale = false;
+
 const lazyCatalogBackend: BackendModule = {
 	type: "backend",
 	init: () => {},
 	read: (language, namespace, callback) => {
+		let expired = false;
+		const deadline = setTimeout(() => {
+			expired = true;
+			callback(new Error("Translation catalog timed out"), false);
+		}, CATALOG_WAIT_MS);
 		loadCatalog(language, namespace).then(
-			(catalog) => callback(null, catalog),
-			(error: Error) => callback(error, false),
+			(catalog) => {
+				clearTimeout(deadline);
+				if (expired) {
+					// The import can still return after the fallback is visible.
+					i18n.addResourceBundle(language, namespace, catalog);
+				} else {
+					callback(null, catalog);
+				}
+				// Recover a locale that initially had only fallback resources without
+				// undoing a different choice made while this catalog was in flight.
+				if (!changingLocale && i18n.language === language && i18n.resolvedLanguage !== language) {
+					void i18n.changeLanguage(language);
+				}
+			},
+			(error: Error) => {
+				clearTimeout(deadline);
+				if (!expired) callback(error, false);
+			},
 		);
 	},
 };
@@ -60,7 +84,13 @@ function syncDocumentLanguage() {
 let ready: Promise<unknown> = Promise.resolve();
 
 if (!i18n.isInitialized) {
-	i18n.on("languageChanged", syncDocumentLanguage);
+	i18n.on("languageChanging", () => {
+		changingLocale = true;
+	});
+	i18n.on("languageChanged", () => {
+		changingLocale = false;
+		syncDocumentLanguage();
+	});
 	ready = i18n
 		.use(lazyCatalogBackend)
 		.use(LanguageDetector)
@@ -69,7 +99,7 @@ if (!i18n.isInitialized) {
 			resources,
 			// English is bundled; other languages come from lazyCatalogBackend.
 			partialBundledLanguages: true,
-			ns: [...NAMESPACES],
+			ns: ["common"], // Views request their own catalogs through useTranslation.
 			defaultNS: "common",
 			// Namespaces are chosen via useTranslation(ns) or { ns }, never a "ns:key" prefix.
 			// Keep in sync with CustomTypeOptions in i18next.d.ts.
@@ -87,12 +117,11 @@ if (!i18n.isInitialized) {
 				caches: ["localStorage"],
 			},
 			react: {
-				useSuspense: false,
+				bindI18nStore: "added",
 			},
 		});
 }
 
-// Resolves once the detected language's catalogs are loaded, so the first render is not English.
 export const i18nReady = ready.catch(() => undefined);
 
 export { NAMESPACES };
