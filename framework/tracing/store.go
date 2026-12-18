@@ -17,6 +17,7 @@ type DeferredSpanInfo struct {
 	Tracer              schemas.Tracer           // Reference to tracer for completing the span
 	RequestID           string                   // Request ID for accumulator lookup
 	FirstChunkTime      time.Time                // Timestamp of first chunk (for TTFT calculation)
+	firstOutputObserved bool                     // Set once per attempt, separately from first chunk.
 	ChunkCount          int                      // Count of received streaming chunks (for AttrTotalChunks)
 	AccumulatedResponse *schemas.BifrostResponse // Full accumulated response from streaming chunks
 	mu                  sync.Mutex               // Mutex for thread-safe chunk accumulation
@@ -202,27 +203,34 @@ func (s *TraceStore) AppendStreamingChunk(traceID string, chunk *schemas.Bifrost
 	s.appendStreamingChunk(traceID, chunk)
 }
 
-// Reports the first-chunk timestamp on the first chunk only, zero after, so the
-// caller derives end-to-end TTFT from the same instant time_to_first_chunk uses.
-func (s *TraceStore) appendStreamingChunk(traceID string, chunk *schemas.BifrostResponse) time.Time {
+// Reports each timestamp once. A decoded preamble still counts as a chunk for
+// legacy dashboards, but cannot supply the first-output sample.
+func (s *TraceStore) appendStreamingChunk(traceID string, chunk *schemas.BifrostResponse) (firstChunk time.Time, firstOutput time.Duration, attemptSpanID string) {
 	if chunk == nil {
-		return time.Time{}
+		return
 	}
 	info := s.GetDeferredSpan(traceID)
 	if info == nil {
-		return time.Time{}
+		return
 	}
 	info.mu.Lock()
 	defer info.mu.Unlock()
 
 	info.ChunkCount++
-
-	// Track first chunk time for TTFT calculation
 	if info.FirstChunkTime.IsZero() {
-		info.FirstChunkTime = time.Now()
-		return info.FirstChunkTime
+		firstChunk = time.Now()
+		info.FirstChunkTime = firstChunk
 	}
-	return time.Time{}
+	if !info.firstOutputObserved && hasObservedModelOutput(chunk) {
+		observed := firstChunk
+		if observed.IsZero() {
+			observed = time.Now()
+		}
+		info.firstOutputObserved = true
+		firstOutput = observed.Sub(info.StartTime)
+		attemptSpanID = info.SpanID
+	}
+	return
 }
 
 // GetAccumulatedData returns TTFT and chunk count for a deferred span.

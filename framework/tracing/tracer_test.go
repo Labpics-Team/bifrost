@@ -1597,12 +1597,25 @@ func TestTracer_StampsTimeToFirstTokenFromRequestReceipt(t *testing.T) {
 		t.Errorf("llm.call span is missing %s", schemas.AttrBifrostTimeToFirstTokenMs)
 	}
 
-	// Later chunks must not restamp it: TTFT is the first chunk, not the last.
+	attempt := tracer.SpanFromHandle(llmHandle)
+	if _, ok := attempt.GetAttribute(firstOutputAttribute); ok {
+		t.Fatal("empty preamble is not model output")
+	}
+	// Observed output must not overwrite the historical first-event sample.
 	before, _ := root.GetAttribute(schemas.AttrBifrostTimeToFirstTokenMs)
 	time.Sleep(10 * time.Millisecond)
-	tracer.AddStreamingChunk(traceID, &schemas.BifrostResponse{})
+	tracer.AddStreamingChunk(traceID, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("reply"),
+	}})
 	if after, _ := root.GetAttribute(schemas.AttrBifrostTimeToFirstTokenMs); after != before {
 		t.Errorf("%s moved from %v to %v on a later chunk", schemas.AttrBifrostTimeToFirstTokenMs, before, after)
+	}
+	firstOutput, _ := attempt.GetAttribute(firstOutputAttribute)
+	if ms, ok := firstOutput.(float64); !ok || ms < 10 {
+		t.Errorf("attempt has no independent output sample after the preamble: %v", firstOutput)
+	}
+	if _, ok := root.GetAttribute(firstOutputAttribute); ok {
+		t.Fatal("attempt-scoped output timing leaked to the request span")
 	}
 }
 
