@@ -233,3 +233,45 @@ func TestApplyStreamErrorStatus_PreservesExistingStatus(t *testing.T) {
 		t.Fatalf("StatusCode = %d, want 429 preserved", *bifrostErr.StatusCode)
 	}
 }
+
+func TestResponsesSSERefusalKeepsRelayHintsScoped(t *testing.T) {
+	const prefix = `{"type":"error","status_code":429,`
+	const generic = `"error":{"type":"stream_error","code":"stream_error","message":"Try later"}}`
+	const hints = `"error_type":"stream_error","retry_after_seconds":12,`
+	for _, tc := range []struct {
+		name, frame      string
+		wantStatus       int
+		wantRetryAfterMS int64
+		wantOpaqueField  string
+	}{
+		{"relay error type alone", prefix + `"error_type":"stream_error",` + generic, 429, 0, ""},
+		{"relay backoff with error type", prefix + hints + generic, 429, 12000, ""},
+		{"an unknown diagnostic may hold data", prefix + hints + `"diagnostics":{"reference":"keep-me"},` + generic, 0, 0, "diagnostics"},
+		{"an object is not a retry hint", prefix + `"retry_after_seconds":{"reference":"keep-me"},` + generic, 0, 0, "retry_after_seconds"},
+		{"a typed invalid-input refusal remains 400", prefix + hints + `"error":{"code":"context_length_exceeded","message":"input is too large"}}`, 400, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := []byte(tc.frame)
+			var event schemas.BifrostResponsesStreamResponse
+			if err := schemas.Unmarshal(frame, &event); err != nil {
+				t.Fatal(err)
+			}
+			if IsResponsesRefusal(&event, frame) {
+				t.Fatal("HTTP relay hints must not change native WebSocket refusal recognition")
+			}
+			terminal, failure := responsesStreamOutcome(&event, frame)
+			if !terminal {
+				t.Fatal("expected a terminal event")
+			}
+			if tc.wantOpaqueField != "" {
+				if failure != nil || string(event.ErrorPayload[tc.wantOpaqueField]) != `{"reference":"keep-me"}` {
+					t.Fatalf("lost an unknown terminal payload: failure=%v payload=%s", failure, event.ErrorPayload[tc.wantOpaqueField])
+				}
+				return
+			}
+			if failure == nil || failure.EffectiveHTTPStatus() != tc.wantStatus || failure.ExtraFields.RetryAfter != tc.wantRetryAfterMS {
+				t.Fatalf("want status %d and wait hint %dms, got %#v", tc.wantStatus, tc.wantRetryAfterMS, failure)
+			}
+		})
+	}
+}

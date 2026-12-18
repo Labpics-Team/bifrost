@@ -126,11 +126,19 @@ func ResponsesStreamFailure(event *schemas.BifrostResponsesStreamResponse) *sche
 // A receipt can accompany the error on the event itself, even under a
 // field the typed decoder doesn't know. Inspect only the two error events.
 func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []byte) bool {
+	refused, _ := responsesRefusal(event, data, false)
+	return refused
+}
+
+// responsesRefusal recognizes the scalar hints carried by a relay's HTTP SSE
+// 429 envelope. Native WebSockets keep their own refusal boundary.
+func responsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []byte, relayRateLimit bool) (bool, int64) {
 	if (event.Type != schemas.ResponsesStreamResponseTypeFailed && event.Type != schemas.ResponsesStreamResponseTypeError) || event.Response.HasCommittedOutput() {
-		return false
+		return false, 0
 	}
 	frame := gjson.ParseBytes(data)
 	bare := frame.IsObject()
+	var retryAfterMS int64
 	frame.ForEach(func(name, value gjson.Result) bool {
 		switch name.Str {
 		case "type", "error", "response", "code", "message", "param", "status", "status_code", "headers", "metadata", "sequence_number", "event_id", "request_id":
@@ -139,10 +147,22 @@ func IsResponsesRefusal(event *schemas.BifrostResponsesStreamResponse, data []by
 			bare = json.Unmarshal([]byte(value.Raw), &usage) == nil && !(&schemas.BifrostResponsesResponse{Usage: &usage}).HasCommittedOutput()
 		default:
 			bare = value.Type == gjson.Null || value.IsArray() && value.Get("#").Int() == 0
+			if !bare && relayRateLimit {
+				switch name.Str {
+				case "error_type":
+					bare = value.Type == gjson.String && value.Str != ""
+				case "retry_after_seconds":
+					seconds, err := strconv.ParseInt(value.Raw, 10, 64)
+					bare = value.Type == gjson.Number && err == nil && seconds >= 0 && seconds <= 3600
+					if bare {
+						retryAfterMS = seconds * 1000
+					}
+				}
+			}
 		}
 		return bare
 	})
-	return bare
+	return bare, retryAfterMS
 }
 
 // Keep only extensions. Reapplying the original frame after post-hooks
@@ -158,8 +178,14 @@ var responsesErrorKnownFields = func() map[string]bool {
 func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data []byte) (terminal bool, err *schemas.BifrostError) {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
-		if IsResponsesRefusal(event, data) {
-			return true, responsesStreamError(event, responsesRefusalStatus(data))
+		status := responsesRefusalStatus(data)
+		relayRateLimit := event.Type == schemas.ResponsesStreamResponseTypeError && status == fasthttp.StatusTooManyRequests
+		if bare, retryAfterMS := responsesRefusal(event, data, relayRateLimit); bare {
+			failure := responsesStreamError(event, status)
+			if failure.EffectiveHTTPStatus() == fasthttp.StatusTooManyRequests {
+				failure.ExtraFields.RetryAfter = retryAfterMS
+			}
+			return true, failure
 		}
 		var payload map[string]json.RawMessage
 		if json.Unmarshal(data, &payload) == nil {

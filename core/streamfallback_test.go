@@ -1730,19 +1730,23 @@ func TestResponsesStreamExplicitStatusAfterProgress(t *testing.T) {
 	// outcome. When the error body has no specific code, status_code is
 	// the only indication that this is a rate limit.
 	const errorBody = `"code":null,"message":"Try later","param":null,"error":{"type":"stream_error","code":"stream_error","message":"Try later","param":null}`
+	const relayHint = `"status_code":429,"error_type":"stream_error","retry_after_seconds":12,`
 	for _, tc := range []struct {
-		name, terminal string
-		httpStatus     int
-		sentOutput     bool
-		wantStatus     int
-		wantClass      schemas.FailureClass
+		name, terminal   string
+		httpStatus       int
+		sentOutput       bool
+		wantStatus       int
+		wantClass        schemas.FailureClass
+		wantRetryAfterMS int64
 	}{
-		{"HTTP refusal", "", 429, false, 429, schemas.FailureClassRateLimit},
-		{"SSE status", `"status":429,`, 200, false, 429, schemas.FailureClassRateLimit},
-		{"SSE status_code", `"status_code":429,`, 200, false, 429, schemas.FailureClassRateLimit},
-		{"SSE status after output", `"status":429,`, 200, true, 429, schemas.FailureClassRateLimit},
-		{"SSE unknown", "", 200, false, 502, schemas.FailureClassTransient},
-		{"SSE invalid status", `"status":429.5,`, 200, false, 502, schemas.FailureClassTransient},
+		{"HTTP refusal", "", 429, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status", `"status":429,`, 200, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status_code", `"status_code":429,`, 200, false, 429, schemas.FailureClassRateLimit, 0},
+		{"SSE status after output", `"status":429,`, 200, true, 429, schemas.FailureClassRateLimit, 0},
+		{"relay refusal with retry hint", relayHint, 200, false, 429, schemas.FailureClassRateLimit, 12000},
+		{"relay refusal after useful output", relayHint, 200, true, 429, schemas.FailureClassRateLimit, 12000},
+		{"SSE unknown", "", 200, false, 502, schemas.FailureClassTransient, 0},
+		{"SSE invalid status", `"status":429.5,`, 200, false, 502, schemas.FailureClassTransient, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -1770,6 +1774,7 @@ func TestResponsesStreamExplicitStatusAfterProgress(t *testing.T) {
 			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1)})
 			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
 			if tc.sentOutput {
+				account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("a", 1), scenarioKey("b", 1)})
 				account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 2
 			}
 			client := newStreamTestClient(t, account)
@@ -1798,6 +1803,9 @@ func TestResponsesStreamExplicitStatusAfterProgress(t *testing.T) {
 			}
 			if got, class := refusal.EffectiveHTTPStatus(), ClassifyFailure(refusal); got != tc.wantStatus || class != tc.wantClass {
 				t.Fatalf("status/class = %d/%s, want %d/%s", got, class, tc.wantStatus, tc.wantClass)
+			}
+			if got := refusal.ExtraFields.RetryAfter; got != tc.wantRetryAfterMS {
+				t.Fatalf("retry hint = %dms, want %dms", got, tc.wantRetryAfterMS)
 			}
 			if count := posts.Load(); count != 1 {
 				t.Fatalf("sent %d upstream requests, want one", count)
