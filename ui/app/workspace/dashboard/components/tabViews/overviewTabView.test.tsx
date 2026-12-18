@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { logsApi } from "@/lib/store/apis/logsApi";
+import common from "@/locales/en/common.json";
 import { configureStore } from "@reduxjs/toolkit";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -187,6 +188,7 @@ describe("Overview prioritizes its first two cards", () => {
 		const card = container.querySelector('[data-testid="chart-cost-total"]')!;
 		const retry = card.querySelector<HTMLButtonElement>('[data-testid="dashboard-cost-retry"]')!;
 		expect(card.querySelector('[role="status"]')).not.toBeNull();
+		expect(retry.textContent?.trim()).toBe(common.retry);
 		expect(retry.disabled).toBe(false);
 		const requested = calls.length;
 		await act(async () => {

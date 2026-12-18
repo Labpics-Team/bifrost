@@ -229,7 +229,7 @@ function OverviewTabImpl({
 				onClick={costRetry.run}
 				data-testid="dashboard-cost-retry"
 			>
-				{t("common:retry")}
+				{t("retry", { ns: "common" })}
 			</Button>
 		</div>
 	);
