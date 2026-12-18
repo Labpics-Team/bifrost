@@ -3257,17 +3257,21 @@ func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *
 		data.latencies = data.latencies[:0]
 		data.overheads = data.overheads[:0]
 	}
-	var timestamp int64
+	var timestamp sql.NullInt64
 	var latency float64
 	var overhead sql.NullFloat64
 	for rows.Next() {
 		if err := rows.Scan(&timestamp, &latency, &overhead); err != nil {
 			return nil, fmt.Errorf("failed to read latency histogram: %w", err)
 		}
-		if len(data.latencies) > 0 && timestamp != current {
+		if !timestamp.Valid {
+			// An invalid stored timestamp has no bucket, not the Unix epoch.
+			continue
+		}
+		if len(data.latencies) > 0 && timestamp.Int64 != current {
 			finish()
 		}
-		current = timestamp
+		current = timestamp.Int64
 		data.latencies = append(data.latencies, latency)
 		if overhead.Valid {
 			data.overheads = append(data.overheads, overhead.Float64)

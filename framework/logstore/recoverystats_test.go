@@ -89,3 +89,43 @@ func TestSQLiteLatencyWindowKeepsEachBucketsOwnSamples(t *testing.T) {
 	require.Equal(t, LatencyHistogramBucket{Timestamp: start.Add(time.Minute)}, h.Buckets[1])
 	require.Equal(t, LatencyHistogramBucket{Timestamp: end, TotalRequests: 1, AvgLatency: 7, P90Latency: 7, P95Latency: 7, P99Latency: 7}, h.Buckets[2])
 }
+
+func TestSQLiteLatencyHistogramSkipsInvalidTimeButKeepsUnixEpoch(t *testing.T) {
+	ctx := context.Background()
+	store := newTestSQLiteStore(t)
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	start := time.Date(2026, 1, 2, 23, 58, 0, 0, time.UTC)
+	end := start.Add(3 * time.Minute)
+	epoch := time.Unix(0, 0).UTC()
+	for _, row := range []struct {
+		id      string
+		at      time.Time
+		latency float64
+	}{
+		{"valid", start.Add(90 * time.Second), 40},
+		{"historical", start.Add(100 * time.Second), 987},
+		{"epoch", epoch.Add(10 * time.Second), 6},
+	} {
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: row.id, Timestamp: row.at, Object: "responses", Provider: "p", Model: "m",
+			Status: "success", Latency: f64PtrP(row.latency),
+		}))
+	}
+	// SQLite accepts this as text, and the historical timestamp migration
+	// skips already ISO-shaped values ending in Z.
+	require.NoError(t, store.db.Exec("UPDATE logs SET timestamp = ? WHERE id = ?", "2026-01-02T23:60:00.000Z", "historical").Error)
+
+	valid := LatencyHistogramBucket{Timestamp: start.Add(time.Minute), AvgLatency: 40, P90Latency: 40, P95Latency: 40, P99Latency: 40, TotalRequests: 1}
+	bounded, err := store.GetLatencyHistogram(ctx, SearchFilters{StartTime: &start, EndTime: &end}, 60)
+	require.NoError(t, err)
+	require.Equal(t, []LatencyHistogramBucket{
+		{Timestamp: start}, valid, {Timestamp: start.Add(2 * time.Minute)}, {Timestamp: end},
+	}, bounded.Buckets)
+
+	unbounded, err := store.GetLatencyHistogram(ctx, SearchFilters{}, 60)
+	require.NoError(t, err)
+	require.Equal(t, []LatencyHistogramBucket{
+		{Timestamp: epoch, AvgLatency: 6, P90Latency: 6, P95Latency: 6, P99Latency: 6, TotalRequests: 1},
+		valid,
+	}, unbounded.Buckets)
+}
