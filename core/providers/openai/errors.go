@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -107,7 +108,7 @@ func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostE
 		*reply.Status != schemas.ResponsesResponseStatusFailed && *reply.Status != schemas.ResponsesResponseStatusCancelled) {
 		return nil
 	}
-	return responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply})
+	return responsesStreamError(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFailed, Response: reply}, 0)
 }
 
 // ResponsesStreamFailure reports the terminal error even when the response
@@ -115,7 +116,7 @@ func ResponsesFailure(reply *schemas.BifrostResponsesResponse) *schemas.BifrostE
 func ResponsesStreamFailure(event *schemas.BifrostResponsesStreamResponse) *schemas.BifrostError {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
-		return responsesStreamError(event)
+		return responsesStreamError(event, 0)
 	default:
 		return ResponsesFailure(event.Response)
 	}
@@ -158,7 +159,7 @@ func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data 
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
 		if IsResponsesRefusal(event, data) {
-			return true, responsesStreamError(event)
+			return true, responsesStreamError(event, responsesRefusalStatus(data))
 		}
 		var payload map[string]json.RawMessage
 		if json.Unmarshal(data, &payload) == nil {
@@ -182,6 +183,20 @@ func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data 
 	}
 }
 
+// Compatible relays can carry an HTTP status in a bare terminal SSE
+// refusal after the HTTP 200 has already been sent. This is optional.
+func responsesRefusalStatus(data []byte) int {
+	for _, field := range [...]string{"status", "status_code"} {
+		value := gjson.GetBytes(data, field)
+		if value.Type == gjson.Number {
+			if status, err := strconv.Atoi(value.Raw); err == nil && status >= 400 && status < 600 {
+				return status
+			}
+		}
+	}
+	return 0
+}
+
 // responsesStreamError converts either Responses API error event shape into
 // Bifrost's provider-error envelope. Responses-compatible services can report
 // an error after the HTTP headers have been committed, so the transport status
@@ -193,7 +208,7 @@ func responsesStreamOutcome(event *schemas.BifrostResponsesStreamResponse, data 
 //
 // Keep the normalization here so Azure, OpenAI, and other compatible providers
 // share one behavior instead of growing provider-specific stream parsers.
-func responsesStreamError(response *schemas.BifrostResponsesStreamResponse) *schemas.BifrostError {
+func responsesStreamError(response *schemas.BifrostResponsesStreamResponse, explicitStatus int) *schemas.BifrostError {
 	eventType := string(response.Type)
 	bifrostErr := &schemas.BifrostError{
 		Type:           schemas.Ptr(eventType),
@@ -241,8 +256,9 @@ func responsesStreamError(response *schemas.BifrostResponsesStreamResponse) *sch
 	// A filtered prompt says nothing about the health of the serving key.
 	if reply := response.Response; reply != nil && reply.StopReason != nil && *reply.StopReason == schemas.ResponsesResponseIncompleteReasonContentFilter {
 		bifrostErr.StatusCode = schemas.Ptr(fasthttp.StatusBadRequest)
+	} else {
+		bifrostErr.StatusCode = schemas.Ptr(streamErrorStatus(bifrostErr.Error, explicitStatus))
 	}
-	applyStreamErrorStatus(bifrostErr)
 
 	if bifrostErr.Error.Message == "" {
 		details := eventType
@@ -266,14 +282,13 @@ func applyStreamErrorStatus(bifrostErr *schemas.BifrostError) {
 	if bifrostErr == nil || bifrostErr.StatusCode != nil {
 		return
 	}
-	bifrostErr.StatusCode = schemas.Ptr(streamErrorStatus(bifrostErr.Error))
+	bifrostErr.StatusCode = schemas.Ptr(streamErrorStatus(bifrostErr.Error, 0))
 }
 
-// streamErrorStatus infers the status a stream error would have carried over HTTP from
-// the provider's own code or type. A blanket 502 would make every stream failure look
-// transient: a rate limit would be retried on the same key instead of rotating, and a
-// context-length rejection would be retried though it can never succeed.
-func streamErrorStatus(field *schemas.ErrorField) int {
+// streamErrorStatus preserves known provider semantics. A compatible relay's
+// optional status can disambiguate a generic error, but cannot turn a known
+// non-retryable refusal into a rate limit or an exhausted quota into a 5xx.
+func streamErrorStatus(field *schemas.ErrorField, explicitStatus int) int {
 	var code, errType string
 	if field != nil {
 		if field.Code != nil {
@@ -288,6 +303,9 @@ func streamErrorStatus(field *schemas.ErrorField) int {
 		return fasthttp.StatusTooManyRequests
 	case matchesStreamErrorSignal(code, errType, "context_length_exceeded", "invalid_prompt", "invalid_request_error", "invalid_encrypted_content", "previous_response_not_found", "conversation_not_found"):
 		return fasthttp.StatusBadRequest
+	}
+	if explicitStatus != 0 {
+		return explicitStatus
 	}
 	// Unknown: the upstream failed and gave nothing to go on, which is what Bifrost
 	// already reports as 502. Keeps first-chunk failures retryable as transient.

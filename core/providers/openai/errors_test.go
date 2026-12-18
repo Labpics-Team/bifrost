@@ -20,7 +20,7 @@ func TestResponsesStreamError_NormalizesAzureShapeAndEmptyDetails(t *testing.T) 
 		if err := schemas.Unmarshal([]byte(tc.wire), &response); err != nil {
 			t.Fatalf("unmarshal stream error: %v", err)
 		}
-		got := responsesStreamError(&response)
+		got := responsesStreamError(&response, 0)
 		if got == nil || got.Error == nil || got.Error.Message != tc.wantMessage {
 			t.Fatalf("normalized error = %v, want message %q", got, tc.wantMessage)
 		}
@@ -102,9 +102,8 @@ func TestParseOpenAIError_DefaultStatusCodeFallsBackWithStatusNumber(t *testing.
 	}
 }
 
-// An SSE error rides a committed HTTP 200, so the error carries no status of its
-// own. Left nil it reaches metrics as a caller 400 and ClassifyFailure has nothing
-// to act on.
+// An SSE error rides an HTTP 200. Its outcome must come from the
+// terminal event, not the HTTP status that opened the stream.
 func TestResponsesStreamError_CarriesGatewayStatus(t *testing.T) {
 	cases := []struct {
 		name, wire string
@@ -142,6 +141,26 @@ func TestResponsesStreamError_CarriesGatewayStatus(t *testing.T) {
 			`{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"input is too large"}}}`,
 			fasthttp.StatusBadRequest,
 		},
+		{
+			"explicit status disambiguates a generic refusal",
+			`{"type":"error","status_code":429,"error":{"code":"stream_error","message":"Try later"}}`,
+			fasthttp.StatusTooManyRequests,
+		},
+		{
+			"a relay status cannot override a context length refusal",
+			`{"type":"error","status":429,"error":{"code":"context_length_exceeded","message":"input is too large"}}`,
+			fasthttp.StatusBadRequest,
+		},
+		{
+			"a relay status cannot turn exhausted quota into a transient retry",
+			`{"type":"error","status":503,"error":{"code":"insufficient_quota","message":"quota"}}`,
+			fasthttp.StatusTooManyRequests,
+		},
+		{
+			"a string is not an explicit HTTP status",
+			`{"type":"error","status_code":"429","error":{"code":"stream_error","message":"Try later"}}`,
+			fasthttp.StatusBadGateway,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,9 +168,9 @@ func TestResponsesStreamError_CarriesGatewayStatus(t *testing.T) {
 			if err := schemas.Unmarshal([]byte(tc.wire), &response); err != nil {
 				t.Fatalf("unmarshal stream error: %v", err)
 			}
-			got := responsesStreamError(&response)
-			if got.StatusCode == nil {
-				t.Fatalf("StatusCode is nil, want %d", tc.want)
+			terminal, got := responsesStreamOutcome(&response, []byte(tc.wire))
+			if !terminal || got == nil || got.StatusCode == nil {
+				t.Fatalf("expected a terminal refusal with status %d, got %v", tc.want, got)
 			}
 			if *got.StatusCode != tc.want {
 				t.Fatalf("StatusCode = %d, want %d", *got.StatusCode, tc.want)

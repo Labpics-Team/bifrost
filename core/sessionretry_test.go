@@ -464,7 +464,7 @@ func TestSessionRetryStopsAtCommittedWork(t *testing.T) {
 	const fault = `{"code":"server_error","message":"interrupted"}`
 	for _, frame := range []string{
 		`{"type":"response.failed","response":{"id":"resp_started","status":"failed","error":` + fault + `,"output":[` + item + `]}}`,
-		`{"type":"error","error":` + fault + `,"item":` + item + `}`,
+		`{"type":"error","status_code":429,"error":` + fault + `,"item":` + item + `}`,
 		`{"type":"response.failed","response":{"status":"failed","error":` + fault + `},"delta":"receipt-17"}`,
 	} {
 		t.Run("first event contains completed work", func(t *testing.T) {
