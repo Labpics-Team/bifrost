@@ -24,7 +24,7 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { TFunction } from "i18next";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { useForm, type Resolver, useWatch } from "react-hook-form";
+import { useForm, type DeepPartial, type Resolver, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { buildProviderUpdatePayload } from "../views/utils";
@@ -75,7 +75,7 @@ const secondsToHumanReadable = (seconds: number, t: TFunction<"models">) => {
 
 type NetworkFields = Partial<NonNullable<NetworkOnlyFormSchema["network_config"]>>;
 
-function changedNetworkFields(draft?: NetworkFields, baseline?: NetworkFields): (keyof NetworkFields)[] {
+function changedNetworkFields(draft?: DeepPartial<NetworkFields>, baseline?: DeepPartial<NetworkFields>): (keyof NetworkFields)[] {
 	const keys = new Set([...Object.keys(draft ?? {}), ...Object.keys(baseline ?? {})] as (keyof NetworkFields)[]);
 	return [...keys].filter((key) => {
 		if (key === "extra_headers") return !headerSecretVarsEqual(draft?.extra_headers, baseline?.extra_headers);
