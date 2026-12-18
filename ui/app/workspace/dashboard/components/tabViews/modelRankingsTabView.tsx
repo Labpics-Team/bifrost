@@ -52,22 +52,22 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 
 	const loadData = useCallback(async () => {
 		const [rankings, models] = await Promise.all([triggerRankings(rankingsExportArg, true), triggerModels(fetchArg, true)]);
-		if ((rankings.data === undefined && rankingsData === undefined) || models.data === undefined) {
+		if (rankings.data === undefined || models.data === undefined) {
 			throw new Error("Dashboard model rankings are unavailable");
 		}
-		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings.data ?? null);
-	}, [fetchArg, rankingsData, rankingsExportArg, triggerRankings, triggerModels]);
+		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings.data);
+	}, [fetchArg, rankingsExportArg, triggerRankings, triggerModels]);
 
 	useImperativeHandle(
 		ref,
 		() => ({
 			// modelData stays with Overview: this tab's histogram follows groupBy and would overwrite it in an all-tabs export.
 			getData: () => ({
-				rankingsData: rankingsExportData ?? rankingsData ?? null,
+				rankingsData: rankingsExportData,
 			}),
 			loadData,
 		}),
-		[rankingsData, rankingsExportData, loadData],
+		[rankingsExportData, loadData],
 	);
 
 	return (
