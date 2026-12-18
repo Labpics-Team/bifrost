@@ -68,11 +68,13 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 			setExporting(true);
 
 			try {
-				// Resolve the selected range from the click, not after loading the PDF module.
-				const [{ sections, verifySelection }, { generatePdf }] = await Promise.all([
-					onPdfExport(scope),
-					import("@/lib/utils/pdf"),
-				]);
+				// Capture at the click; a failed import must not release an in-flight DOM preparation.
+				const [prepared, pdfModule] = await Promise.allSettled([onPdfExport(scope), import("@/lib/utils/pdf")]);
+				if (prepared.status === "rejected") throw prepared.reason;
+				if (pdfModule.status === "rejected") throw pdfModule.reason;
+
+				const { sections, verifySelection } = prepared.value;
+				const { generatePdf } = pdfModule.value;
 				verifySelection();
 				await generatePdf(sections, fileName(scope), {
 					beforeSave: verifySelection,
