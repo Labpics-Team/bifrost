@@ -168,9 +168,9 @@ def test_command(package, required):
 
 
 def short_command():
-    # Go schedules independent test binaries using its existing -p budget.
-    # -timeout applies to each test binary, not to the entire package list.
-    return ["go", "test", "-json", "-short", "-race", "-count=1", "-timeout=15m"]
+    # A failed test binary stops Go from starting pending test binaries, not
+    # from finishing peers that already started or running the full green roster.
+    return ["go", "test", "-json", "-short", "-race", "-count=1", "-failfast", "-timeout=15m"]
 
 
 def decode_test_event(line):
@@ -262,10 +262,16 @@ def run_test_packages(root, env, packages, command):
     errors = list(invalid)
     if returncode:
         errors.append(f"go test exited {returncode}")
+    pending = 0
     for package, report in reports.items():
+        if returncode and "-failfast" in command and not (report.tests_seen or report.package_passed or report.failed):
+            pending += 1
+            continue
         failures = report.errors()
         if failures:
             errors.append(f"{package}: " + "; ".join(failures))
+    if pending:
+        errors.append(f"No test result from {pending} additional package(s) after failure")
     if errors:
         raise VerificationError("\n".join(errors))
 
