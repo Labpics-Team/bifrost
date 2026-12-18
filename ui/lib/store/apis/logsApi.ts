@@ -307,6 +307,8 @@ export const logsApi = baseApi.injectEndpoints({
 				url: "/logs/histogram/models",
 				params: { ...buildFilterParams(filters), ...buildModelGroupByParams(groupBy) },
 			}),
+			// Overview and Model Rankings share the default model histogram.
+			serializeQueryArgs: ({ queryArgs: { filters, groupBy } }) => ({ filters, ...buildModelGroupByParams(groupBy) }),
 			providesTags: ["Logs"],
 		}),
 
