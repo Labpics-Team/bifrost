@@ -11,7 +11,7 @@ import type {
 } from "@/lib/types/logs";
 import { COMPACT_NUMBER_FORMAT } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
-import { type ReactNode, memo, useMemo } from "react";
+import { memo, type ReactNode, type Ref, useMemo } from "react";
 import {
 	CHART_COLORS,
 	CHART_HEADER_LEGEND_CLASS,
@@ -47,6 +47,8 @@ export interface OverviewTabProps {
 	latencyData: LatencyHistogramResponse | null;
 	throughputData: ThroughputHistogramResponse | null;
 	logsStats: LogStats | null;
+
+	detailsStartRef?: Ref<HTMLDivElement>;
 
 	// Loading states
 	loadingHistogram: boolean;
@@ -104,6 +106,7 @@ function OverviewTabImpl({
 	latencyData,
 	throughputData,
 	logsStats,
+	detailsStartRef,
 	loadingHistogram,
 	loadingTokens,
 	loadingCost,
@@ -333,6 +336,7 @@ function OverviewTabImpl({
 				<ChartCard
 					title={t("dashboard.charts.tokenUsage")}
 					loading={loadingTokens}
+					ref={detailsStartRef}
 					testId="chart-token-usage"
 					totalLabel={t("labels.total")}
 					total={tokenTotal !== null ? <NumberFlow value={tokenTotal} format={COMPACT_NUMBER_FORMAT} /> : undefined}
