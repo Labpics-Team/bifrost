@@ -188,6 +188,14 @@ export function mcpTopToolsToCSV(data: MCPTopToolsResponse | null): CSVData {
 	return { headers, rows };
 }
 
+// RTK Query settles these promises even after an HTTP error. Only data for the
+// requested cache key is exportable; a previous successful read of that key is enough.
+export async function requireExportData(reads: readonly PromiseLike<{ data?: unknown }>[]): Promise<void> {
+	if ((await Promise.all(reads)).some(({ data }) => data === undefined)) {
+		throw new Error("Dashboard export data is unavailable");
+	}
+}
+
 export interface DashboardData {
 	// Overview
 	histogramData: LogsHistogramResponse | null;

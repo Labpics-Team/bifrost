@@ -18,7 +18,7 @@ import { getOverviewCharts } from "@/lib/registries/dashboard";
 import type { LogFilters } from "@/lib/types/logs";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
-import type { DashboardData } from "../../utils/exportUtils";
+import { type DashboardData, requireExportData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
 import { OverviewTab } from "../overviewTab";
 
@@ -140,7 +140,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 
 	const loadData = useCallback(async () => {
 		setDetailsRequested(true);
-		await Promise.all([
+		await requireExportData([
 			triggerHistogram(fetchArg, true),
 			triggerTokens(fetchArg, true),
 			triggerCost(fetchArg, true),

@@ -8,7 +8,7 @@ import {
 } from "@/lib/store";
 import type { MCPToolLogFilters } from "@/lib/types/logs";
 import { forwardRef, useCallback, useImperativeHandle, useMemo } from "react";
-import type { DashboardData } from "../../utils/exportUtils";
+import { type DashboardData, requireExportData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
 import { MCPTab } from "../mcpTab";
 
@@ -44,7 +44,7 @@ export const MCPTabView = forwardRef<MCPTabViewHandle, MCPTabViewProps>(function
 	const [triggerMcpTopTools] = useLazyGetMCPTopToolsQuery();
 
 	const loadData = useCallback(async () => {
-		await Promise.all([triggerMcpHistogram(fetchArg, true), triggerMcpCost(fetchArg, true), triggerMcpTopTools(fetchArg, true)]);
+		await requireExportData([triggerMcpHistogram(fetchArg, true), triggerMcpCost(fetchArg, true), triggerMcpTopTools(fetchArg, true)]);
 	}, [fetchArg, triggerMcpHistogram, triggerMcpCost, triggerMcpTopTools]);
 
 	useImperativeHandle(

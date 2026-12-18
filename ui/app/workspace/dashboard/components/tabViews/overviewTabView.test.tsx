@@ -195,6 +195,24 @@ describe("Overview prioritizes its first two cards", () => {
 		expect(inflight.has(volume) && inflight.has(cost)).toBe(true);
 	});
 
+	it("does not export an incomplete report when the selected cost dataset fails", async () => {
+		await start();
+		let result!: Promise<boolean>;
+		await act(async () => {
+			result = ref.current!.loadData().then(() => true, () => false);
+		});
+		await act(async () => {
+			for (const path of requestPaths) {
+				if (path === cost) resolve(path, { error: { message: "Costs temporarily unavailable" } }, 503);
+				else resolve(path);
+			}
+		});
+		expect(await result).toBe(false);
+		await act(async () => new Promise<void>((ready) => requestAnimationFrame(() => requestAnimationFrame(() => ready()))));
+		expect(ref.current?.getData().histogramData).toEqual(body[volume]);
+		expect(ref.current?.getData().costData).toBeNull();
+	});
+
 	it("exports every dataset without requiring a first render of the detail charts", async () => {
 		await start();
 		let exporting: Promise<void> | undefined;

@@ -37,6 +37,8 @@ export interface PdfOptions {
 	orientation?: "portrait" | "landscape";
 	/** Branding shown at the bottom-right of every page */
 	branding?: PdfBranding;
+	/** Final check before the browser saves this report. */
+	beforeSave?: () => void;
 }
 
 /** Load an image and return its data URL + natural dimensions. */
@@ -175,5 +177,6 @@ export async function generatePdf(sections: PdfSection[], filename: string, opti
 
 	const now = new Date();
 	const dateStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+	options.beforeSave?.();
 	pdf.save(`${filename}-${dateStamp}.pdf`);
 }

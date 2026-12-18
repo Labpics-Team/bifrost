@@ -11,7 +11,7 @@ import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { useLocation } from "@tanstack/react-router";
 import { parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DeferDashboardPlots } from "./components/charts/chartCard";
 import { type ChartType } from "./components/charts/chartTypeToggle";
@@ -233,6 +233,17 @@ export default function DashboardPage() {
 		],
 	);
 
+	// RTK Query retains the last result of a hook across arguments. Only the data
+	// views remount on a new filter; the filter controls, focus and RTK cache stay.
+	const dataKey = JSON.stringify(filters);
+	const mcpKey = JSON.stringify(mcpFilters);
+	const rankingKey = JSON.stringify([dataKey, urlState.model_group_by]);
+	const exportSelection = useMemo(() => ({ dataKey, mcpKey, rankingKey, tab: urlState.tab }), [dataKey, mcpKey, rankingKey, urlState.tab]);
+	const committedSelection = useRef(exportSelection);
+	useLayoutEffect(() => {
+		committedSelection.current = exportSelection;
+	}, [exportSelection]);
+
 	// Tab view refs for export data aggregation
 	const overviewRef = useRef<OverviewTabViewHandle>(null);
 	const providerRef = useRef<ProviderUsageTabViewHandle>(null);
@@ -297,6 +308,10 @@ export default function DashboardPage() {
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
 
 	const handlePreloadData = useCallback(async (scope: ExportTab) => {
+		const requested = committedSelection.current;
+		const verifySelection = () => {
+			if (committedSelection.current !== requested) throw new Error("Dashboard selection changed during export");
+		};
 		// For an all-tabs export, force-mount every tab before loading: Radix
 		// unmounts inactive TabsContent, so an inactive tab view has no ref yet
 		// and would never load its export snapshot - the report would only cover
@@ -304,6 +319,7 @@ export default function DashboardPage() {
 		// skips this, so only the open tab's data reaches the export.
 		setExportScope(scope);
 		await nextFrames();
+		verifySelection();
 
 		const refsByTab: Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>> = {
 			overview: overviewRef,
@@ -325,6 +341,8 @@ export default function DashboardPage() {
 		// Let the loaded snapshots commit before the caller reads getData() or
 		// captures the DOM.
 		await nextFrames();
+		verifySelection();
+		return verifySelection;
 	}, []);
 
 	// Tab change handler
@@ -462,10 +480,10 @@ export default function DashboardPage() {
 	const hiddenTabsRef = useRef<HTMLElement[]>([]);
 
 	const handlePdfExport = useCallback(
-		async (scope: ExportTab): Promise<{ element: HTMLElement; label: string }[]> => {
+		async (scope: ExportTab) => {
 			// Enters export mode, force-mounts the scoped tabs and waits for the
 			// loaded snapshots to render.
-			await handlePreloadData(scope);
+			const verifySelection = await handlePreloadData(scope);
 
 			// Only an all-tabs export has hidden sections to reveal; a single-tab
 			// export captures the section already on screen.
@@ -487,10 +505,12 @@ export default function DashboardPage() {
 			window.dispatchEvent(new Event("resize"));
 			await nextFrames();
 
+			verifySelection();
 			const tabs = scope === "all" ? DASHBOARD_EXPORT_TABS : DASHBOARD_EXPORT_TABS.filter((t) => t.value === scope);
-			return tabs
+			const sections = tabs
 				.map(({ sectionId, label }) => ({ element: document.getElementById(sectionId), label }))
 				.filter((s): s is { element: HTMLElement; label: string } => s.element !== null);
+			return { sections, verifySelection };
 		},
 		[handlePreloadData],
 	);
@@ -631,7 +651,7 @@ export default function DashboardPage() {
 							</div>
 						</div>
 						{/* Overview Tab */}
-						<TabsContent value="overview" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="overview" key={"overview:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-overview">
 								<DeferDashboardPlots.Provider value={!isExportingTab("overview")}>
 									<OverviewTabView
@@ -664,7 +684,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Provider Usage Tab */}
-						<TabsContent value="provider-usage" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="provider-usage" key={"provider-usage:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-provider-usage">
 								<ProviderUsageTabView
 									ref={providerRef}
@@ -693,7 +713,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Model Rankings Tab */}
-						<TabsContent value="rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="rankings" key={"rankings:" + rankingKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-rankings">
 								<ModelRankingsTabView
 									ref={modelRankingsRef}
@@ -709,7 +729,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* MCP Tab */}
-						<TabsContent value="mcp" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="mcp" key={"mcp:" + mcpKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-mcp">
 								<MCPTabView
 									ref={mcpRef}
@@ -726,7 +746,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Team Rankings Tab */}
-						<TabsContent value="team-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="team-rankings" key={"team-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-team-rankings">
 								<DimensionRankingsTabView
 									ref={teamRankingsRef}
@@ -742,7 +762,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Customer Rankings Tab */}
-						<TabsContent value="customer-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="customer-rankings" key={"customer-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-customer-rankings">
 								<DimensionRankingsTabView
 									ref={customerRankingsRef}
@@ -758,7 +778,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Business Unit Rankings Tab */}
-						<TabsContent value="bu-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="bu-rankings" key={"bu-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-bu-rankings">
 								<DimensionRankingsTabView
 									ref={buRankingsRef}
@@ -774,7 +794,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Project Rankings Tab */}
-						<TabsContent value="project-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="project-rankings" key={"project-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-project-rankings">
 								<DimensionRankingsTabView
 									ref={projectRankingsRef}
@@ -790,7 +810,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* User Rankings Tab */}
-						<TabsContent value="user-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="user-rankings" key={"user-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-user-rankings">
 								<DimensionRankingsTabView
 									ref={userRankingsRef}
@@ -806,7 +826,7 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Virtual Key Rankings Tab */}
-						<TabsContent value="virtual-key-rankings" {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="virtual-key-rankings" key={"virtual-key-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-virtual-key-rankings">
 								<DimensionRankingsTabView
 									ref={virtualKeyRankingsRef}
@@ -821,7 +841,7 @@ export default function DashboardPage() {
 							</div>
 						</TabsContent>
 						{/* App Rankings Tab */}
-						<TabsContent value="app-rankings" {...(isExportingTab("app-rankings") && { forceMount: true })}>
+						<TabsContent value="app-rankings" key={"app-rankings:" + dataKey} {...(isExportingTab("app-rankings") && { forceMount: true })}>
 							<div id="dashboard-section-app-rankings">
 								<DimensionRankingsTabView
 									ref={appRankingsRef}

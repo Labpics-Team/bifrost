@@ -11,7 +11,7 @@ import {
 import type { LogFilters } from "@/lib/types/logs";
 import { forwardRef, useCallback, useImperativeHandle, useMemo } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
-import type { DashboardData } from "../../utils/exportUtils";
+import { type DashboardData, requireExportData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
 import { ProviderUsageTab } from "../providerUsageTab";
 
@@ -91,7 +91,7 @@ export const ProviderUsageTabView = forwardRef<ProviderUsageTabViewHandle, Provi
 	const [triggerProviderThroughput] = useLazyGetLogsProviderThroughputHistogramQuery();
 
 	const loadData = useCallback(async () => {
-		await Promise.all([
+		await requireExportData([
 			triggerProviderCost(fetchArg, true),
 			triggerProviderTokens(fetchArg, true),
 			triggerProviderLatency(fetchArg, true),
