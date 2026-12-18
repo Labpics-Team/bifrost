@@ -124,3 +124,10 @@ jobs:
           npm ci --no-fund --no-audit
           npm exec -- vitest run --maxWorkers=2
           NODE_OPTIONS=--max-old-space-size=4096 npm run build-enterprise
+      - name: Dashboard in Chromium
+        if: github.event_name != 'push' && steps.scope.outputs.suite != 'gateway'
+        working-directory: tests/e2e
+        run: |
+          npm ci --no-fund --no-audit
+          npm exec -- playwright install --with-deps --only-shell chromium
+          npm exec -- playwright test --config dashboard-preview/playwright.config.ts
