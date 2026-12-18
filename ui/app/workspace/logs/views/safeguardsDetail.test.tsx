@@ -28,6 +28,7 @@ describe("SafeguardsDetail", () => {
 	});
 	it("translates verdicts", async () => {
 		await i18n.changeLanguage("de");
+		await i18n.loadNamespaces("observability");
 		const html = renderToStaticMarkup(<SafeguardsDetail safeguards={{ outcome: "not_flagged", tool_uses: { call1: "not_flagged" } }} />);
 		expect(html.match(/Genehmigt/g)).toHaveLength(2);
 	});
