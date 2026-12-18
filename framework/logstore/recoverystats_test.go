@@ -50,12 +50,33 @@ func TestStatsCountsRecoveredChainsOnceWithinVisibilityAndWindow(t *testing.T) {
 	require.InDelta(t, 100.0/5, stats.SuccessRate, 1e-10)
 	require.InDelta(t, 200.0/5, stats.UserFacingSuccessRate, 1e-10)
 
+	// A caller scope may join a root more than once. Attempts still count rows;
+	// the user-facing result must count that chain only once.
+	withDuplicateRoot := queryscope.WithQueryScope(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Where("virtual_key_id = ?", key).Joins(`
+			JOIN (SELECT NULL AS only_root UNION ALL SELECT ?) membership
+			ON membership.only_root IS NULL OR membership.only_root = logs.id
+		`, "recovered")
+	})
+	stats, err = store.GetStats(withDuplicateRoot, filters)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, stats.TotalRequests)
+	require.InDelta(t, 100.0/6, stats.SuccessRate, 1e-10)
+	require.EqualValues(t, 5, stats.UserFacingTotalRequests)
+	require.InDelta(t, 200.0/5, stats.UserFacingSuccessRate, 1e-10)
+
 	// A filter matching only retry rows must not expose their unselected roots.
 	filters.Providers = []string{"backup"}
 	stats, err = store.GetStats(ctx, filters)
 	require.NoError(t, err)
 	require.Zero(t, stats.UserFacingTotalRequests)
 	require.Zero(t, stats.UserFacingSuccessRate)
+
+	filters.ParentRequestID = "recovered"
+	stats, err = store.GetStats(ctx, filters)
+	require.NoError(t, err)
+	require.Zero(t, stats.UserFacingTotalRequests)
+	require.Equal(t, 100.0, stats.UserFacingSuccessRate)
 }
 
 // Empty and single-sample buckets cannot inherit samples from a previous
