@@ -303,6 +303,8 @@
 			"externalCacheHitRate": "Доля попаданий внешнего кэша",
 			"localCacheHitRate": "Доля попаданий локального кэша",
 			"cost": "Стоимость",
+			"costLoadFailed": "Не удалось загрузить расходы",
+			"costRefreshFailed": "Не удалось обновить расходы",
 			"modelUsage": "Использование моделей",
 			"latency": "Задержка",
 			"bifrostOverhead": "Накладные расходы Bifrost",

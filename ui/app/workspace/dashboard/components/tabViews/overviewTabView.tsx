@@ -91,7 +91,8 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	const volume = useGetLogsHistogramQuery(fetchArg, skipOpts);
 	const cost = useGetLogsCostHistogramQuery(fetchArg, skipOpts);
 	const { data: histogramData, isLoading: loadingHistogram } = volume;
-	const { data: costData, isLoading: loadingCost } = cost;
+	const costData = cost.currentData ?? null;
+	const costRetry = cost.error === undefined ? undefined : { run: cost.refetch, pending: cost.isFetching };
 
 	const detailsStartRef = useRef<HTMLDivElement>(null);
 	const [detailsRequested, setDetailsRequested] = useState(false);
@@ -157,7 +158,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 			getData: () => ({
 				histogramData: histogramData ?? null,
 				tokenData: tokenData ?? null,
-				costData: costData ?? null,
+				costData,
 				modelData: modelData ?? null,
 				latencyData: latencyData ?? null,
 			}),
@@ -190,7 +191,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 		<OverviewTab
 			histogramData={histogramData ?? null}
 			tokenData={tokenData ?? null}
-			costData={costData ?? null}
+			costData={costData}
 			modelData={modelData ?? null}
 			latencyData={latencyData ?? null}
 			throughputData={throughputData ?? null}
@@ -198,7 +199,8 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 			detailsStartRef={detailsStartRef}
 			loadingHistogram={loadingHistogram}
 			loadingTokens={deferDetails || loadingTokens}
-			loadingCost={loadingCost}
+			loadingCost={cost.isLoading && !costRetry}
+			costRetry={costRetry}
 			loadingModels={deferDetails || loadingModels}
 			loadingLatency={deferDetails || loadingLatency}
 			loadingThroughput={deferDetails || loadingThroughput}
