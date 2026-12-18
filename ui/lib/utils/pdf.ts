@@ -63,6 +63,19 @@ async function loadImage(src: string): Promise<{ dataUrl: string; width: number;
 	});
 }
 
+function fitTablesInCapture(clone: HTMLElement) {
+	const tables = [...clone.querySelectorAll<HTMLElement>('[data-slot="table-container"]')];
+	const extraWidth = Math.max(0, ...tables.map((table) => table.scrollWidth - table.clientWidth));
+	if (extraWidth === 0) return;
+
+	// Give the report room for every column without resizing or scrolling the live dashboard.
+	clone.style.minWidth = `${Math.ceil(clone.getBoundingClientRect().width + extraWidth)}px`;
+	for (const table of tables) {
+		table.scrollLeft = 0;
+		table.style.overflow = "visible";
+	}
+}
+
 export async function generatePdf(sections: PdfSection[], filename: string, options: PdfOptions = {}): Promise<void> {
 	const { scale = 1.5, quality = 0.92, margin = 10, orientation = "portrait", branding } = options;
 
@@ -95,6 +108,7 @@ export async function generatePdf(sections: PdfSection[], filename: string, opti
 			useCORS: true,
 			logging: false,
 			backgroundColor: "#ffffff",
+			onclone: (_, clone) => fitTablesInCapture(clone),
 		});
 
 		const imgHeight = (canvas.height * contentWidth) / canvas.width;
