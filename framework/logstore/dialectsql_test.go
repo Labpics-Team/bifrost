@@ -1,6 +1,8 @@
 package logstore
 
 import (
+	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -40,5 +42,47 @@ func TestTimestampBoundOtherDialectsBindTheTimeAsIs(t *testing.T) {
 		if placeholder != "?" || arg != inside {
 			t.Fatalf("side %d: got (%q, %v), want (\"?\", %v)", side, placeholder, arg, inside)
 		}
+	}
+}
+
+func TestSQLiteHistogramBucketPreservesTimestampSemantics(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	timestamps := []any{nil, "malformed", 2451545.0, "0000-01-01", "9999-12-31 23:59:59.9999"}
+	zones := []*time.Location{time.UTC, time.FixedZone("east", 5*3600+45*60), time.FixedZone("west", -3*3600-30*60)}
+	for _, boundary := range []time.Time{time.Unix(-86400, 0), time.Unix(0, 0), time.Unix(1767225600, 0), time.Unix(2147483647, 0)} {
+		for _, offset := range []time.Duration{-time.Millisecond, -500 * time.Microsecond, -time.Nanosecond, 0, time.Nanosecond, time.Millisecond} {
+			for _, zone := range zones {
+				timestamps = append(timestamps, boundary.Add(offset).In(zone).Format(time.RFC3339Nano))
+			}
+		}
+	}
+
+	// All timestamp formats, including old offsets and a bucket-edge
+	// fraction, should land in exactly the same group as the former SQL.
+	for _, bucketSize := range []int64{1, 17, 60, 900, 3600, 86400} {
+		t.Run(fmt.Sprint(bucketSize), func(t *testing.T) {
+			stmt, err := db.Prepare(fmt.Sprintf(
+				"SELECT %s, (CAST(strftime('%%s', timestamp) AS INTEGER) / ?) * ? FROM (SELECT ? AS timestamp)",
+				unixBucketExpr("sqlite", bucketSize),
+			))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Close()
+			for _, timestamp := range timestamps {
+				var actual, previous sql.NullInt64
+				if err := stmt.QueryRow(bucketSize, bucketSize, timestamp).Scan(&actual, &previous); err != nil {
+					t.Fatalf("bucket for %v: %v", timestamp, err)
+				}
+				if actual != previous {
+					t.Fatalf("bucket for %v: got %v, previously %v", timestamp, actual, previous)
+				}
+			}
+		})
 	}
 }
