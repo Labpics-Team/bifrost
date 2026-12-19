@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 )
 
 const uiDevServerAddr = "localhost:3000"
+const uiAssetCacheControl = "public, max-age=31536000, immutable"
 
 // ShellRewriter may rewrite the pre-hydration HTML shell before it is served.
 //
@@ -130,6 +132,10 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	if h.serveCompressedAsset(ctx, cleanPath) {
+		return
+	}
+
 	// Check if this is a static asset request (has file extension)
 	hasExtension := strings.Contains(filepath.Base(cleanPath), ".")
 
@@ -186,15 +192,11 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 
 	// Set content type based on file extension
 	ext := filepath.Ext(cleanPath)
-	contentType := mime.TypeByExtension(ext)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	ctx.SetContentType(contentType)
+	ctx.SetContentType(uiContentType(ext))
 
 	// Set cache headers for static assets
 	if strings.HasPrefix(cleanPath, "ui/assets/") {
-		ctx.Response.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
+		ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
 	} else if ext == ".html" {
 		ctx.Response.Header.Set("Cache-Control", "no-cache")
 	} else {
@@ -203,6 +205,101 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 
 	// Send the file content
 	ctx.SetBody(data)
+}
+
+func uiContentType(ext string) string {
+	if t := mime.TypeByExtension(ext); t != "" {
+		return t
+	}
+	return "application/octet-stream"
+}
+
+// The production UI build writes gzip beside the final asset bytes in a
+// private subtree. Source and dev builds without that output keep serving identity.
+func (h *UIHandler) serveCompressedAsset(ctx *fasthttp.RequestCtx, name string) bool {
+	if h.uiDevClient != nil || !strings.HasPrefix(name, "ui/assets/") {
+		return false
+	}
+	ext := filepath.Ext(name)
+	if ext != ".js" && ext != ".css" {
+		return false
+	}
+	file, err := h.uiContent.Open("ui/.compressed/" + strings.TrimPrefix(name, "ui/"))
+	if err != nil {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		_ = file.Close()
+		return false
+	}
+
+	ctx.Response.Header.Add("Vary", "Accept-Encoding")
+	switch uiAssetEncoding(ctx.Request.Header.PeekAll("Accept-Encoding")) {
+	case "gzip":
+		ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
+		ctx.Response.Header.SetContentEncoding("gzip")
+		ctx.SetContentType(uiContentType(ext))
+		ctx.Response.SetBodyStream(file, int(info.Size()))
+		return true
+	case "":
+		_ = file.Close()
+		ctx.Response.Header.Set("Cache-Control", "no-store")
+		ctx.SetStatusCode(fasthttp.StatusNotAcceptable)
+		ctx.SetContentType("text/plain; charset=utf-8")
+		ctx.SetBodyString("No acceptable content encoding")
+		return true
+	}
+	_ = file.Close()
+	return false
+}
+
+var uiEncodingQuality = regexp.MustCompile(`^[01](\.[0-9]{0,3})?$`)
+
+// uiAssetEncoding negotiates the two available representations. Explicit
+// entries override the wildcard; identity stays the default without a choice.
+// An empty result means the client explicitly refused both representations.
+func uiAssetEncoding(fields [][]byte) string {
+	gzip, identity, wildcard := -1.0, -1.0, -1.0
+	for _, field := range fields {
+		for item := range strings.SplitSeq(string(field), ",") {
+			coding, params, err := mime.ParseMediaType(strings.TrimSpace(item))
+			if err != nil {
+				continue
+			}
+			var slot *float64
+			switch coding {
+			case "gzip":
+				slot = &gzip
+			case "identity":
+				slot = &identity
+			case "*":
+				slot = &wildcard
+			default:
+				continue
+			}
+			quality := 1.0
+			if raw, ok := params["q"]; ok {
+				quality, _ = strconv.ParseFloat(raw, 64)
+				if !uiEncodingQuality.MatchString(raw) || quality > 1 {
+					quality = 0
+				}
+			}
+			if *slot < 0 || quality < *slot {
+				*slot = quality
+			}
+		}
+	}
+	if gzip < 0 {
+		gzip = wildcard
+	}
+	if gzip > 0 && (identity < 0 || gzip >= identity) {
+		return "gzip"
+	}
+	if identity == 0 || (identity < 0 && wildcard == 0) {
+		return ""
+	}
+	return "identity"
 }
 
 // rootAbsoluteRef matches a src/href attribute pointing at a root-absolute path,

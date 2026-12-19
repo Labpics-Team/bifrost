@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
 import { renderBuiltUrl } from "./lib/utils/builtUrl";
 
@@ -28,6 +29,27 @@ export default defineConfig({
 		}),
 		react(),
 		tailwindcss(),
+		{
+			name: "bifrost-compressed-assets",
+			apply: "build",
+			writeBundle: {
+				order: "post",
+				sequential: true,
+				handler({ dir }) {
+					if (!dir) return;
+					const assets = path.join(dir, "assets");
+					if (!fs.existsSync(assets)) return;
+					// Read final output bytes. Go embeds this directory without making it a public URL.
+					const compressed = path.join(dir, ".compressed", "assets");
+					fs.mkdirSync(compressed, { recursive: true });
+					for (const item of fs.readdirSync(assets, { withFileTypes: true })) {
+						if (!item.isFile() || !/\.(?:js|css)$/.test(item.name)) continue;
+						const input = fs.readFileSync(path.join(assets, item.name));
+						fs.writeFileSync(path.join(compressed, item.name), gzipSync(input, { level: 1 }));
+					}
+				},
+			},
+		},
 	],
 	resolve: {
 		// Enterprise UI source is symlinked into ./app/enterprise; preserving symlinks
@@ -63,6 +85,7 @@ export default defineConfig({
 	build: {
 		outDir: "out",
 		emptyOutDir: true,
+		reportCompressedSize: false, // The build already creates the representations above.
 	},
 	experimental: {
 		// Resolve chunk and asset URLs against the runtime base path; see lib/utils/builtUrl.ts.
