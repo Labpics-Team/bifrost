@@ -16,16 +16,18 @@ import {
 } from "@/lib/store";
 import { getOverviewCharts } from "@/lib/registries/dashboard";
 import type { LogFilters } from "@/lib/types/logs";
+import { isCalendarPeriod } from "@/lib/utils/timeRange";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
-import { type DashboardData, requireExportData } from "../../utils/exportUtils";
+import { type DashboardData, type DashboardDataLoader, type DashboardExportFormat, requireExportData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
 import { OverviewTab } from "../overviewTab";
 
-export interface OverviewTabViewHandle {
+export interface OverviewTabViewHandle extends DashboardDataLoader<LogFilters> {
 	getData: () => Partial<DashboardData>;
-	loadData: () => Promise<void>;
 }
+
+const ROLLING_SNAPSHOT_FRESHNESS_SECONDS = 30;
 
 const sanitizeSeriesLabels = (values?: string[]): string[] => {
 	if (!values) return [];
@@ -35,6 +37,7 @@ const sanitizeSeriesLabels = (values?: string[]): string[] => {
 
 interface OverviewTabViewProps {
 	filters: LogFilters;
+	pdfData?: Partial<DashboardData>;
 	active: boolean;
 	startTime: number;
 	endTime: number;
@@ -61,6 +64,7 @@ interface OverviewTabViewProps {
 export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabViewProps>(function OverviewTabView(
 	{
 		filters,
+		pdfData,
 		active,
 		startTime,
 		endTime,
@@ -86,19 +90,21 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	ref,
 ) {
 	const fetchArg = useMemo(() => ({ filters }), [filters]);
-	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
+	// Visiting a rolling window can reuse its matching snapshot immediately.
+	// RTK Query revalidates it on subscription if it is no longer recent.
+	const rollingFreshness = filters.period && !isCalendarPeriod(filters.period) ? ROLLING_SNAPSHOT_FRESHNESS_SECONDS : false;
+	const queryOpts = useMemo(() => ({ skip: !active, refetchOnMountOrArgChange: rollingFreshness }), [active, rollingFreshness]);
 
-	const volume = useGetLogsHistogramQuery(fetchArg, skipOpts);
-	const cost = useGetLogsCostHistogramQuery(fetchArg, skipOpts);
-	const { data: histogramData, isLoading: loadingHistogram } = volume;
-	const costData = cost.currentData ?? null;
-	const costRetry = cost.error === undefined ? undefined : { run: cost.refetch, pending: cost.isFetching };
+	const volume = useGetLogsHistogramQuery(fetchArg, queryOpts);
+	const cost = useGetLogsCostHistogramQuery(fetchArg, queryOpts);
+	const loadingHistogram = volume.isLoading;
+	const costRetry = pdfData || cost.error === undefined ? undefined : { run: cost.refetch, pending: cost.isFetching };
 
 	const detailsStartRef = useRef<HTMLDivElement>(null);
 	const [detailsRequested, setDetailsRequested] = useState(false);
 	const primarySettled = volume.currentData !== undefined || volume.isError || cost.currentData !== undefined || cost.isError;
 	const deferDetails = active && !detailsRequested && !primarySettled;
-	const detailsOpts = useMemo(() => ({ skip: !active || deferDetails }), [active, deferDetails]);
+	const detailsOpts = useMemo(() => ({ ...queryOpts, skip: queryOpts.skip || deferDetails }), [queryOpts, deferDetails]);
 
 	useEffect(() => {
 		if (!active || detailsRequested) return;
@@ -125,11 +131,15 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 		};
 	}, [active, detailsRequested, primarySettled]);
 
-	const { data: tokenData, isLoading: loadingTokens } = useGetLogsTokenHistogramQuery(fetchArg, detailsOpts);
-	const { data: modelData, isLoading: loadingModels } = useGetLogsModelHistogramQuery(fetchArg, detailsOpts);
-	const { data: latencyData, isLoading: loadingLatency } = useGetLogsLatencyHistogramQuery(fetchArg, detailsOpts);
-	const { data: throughputData, isLoading: loadingThroughput } = useGetLogsThroughputHistogramQuery(fetchArg, detailsOpts);
-	const { data: logsStats, isLoading: loadingStats } = useGetLogsStatsQuery(fetchArg, detailsOpts);
+	const { data: tokens, isLoading: loadingTokens } = useGetLogsTokenHistogramQuery(fetchArg, detailsOpts);
+	const { data: models, isLoading: loadingModels } = useGetLogsModelHistogramQuery(fetchArg, detailsOpts);
+	const { data: latency, isLoading: loadingLatency } = useGetLogsLatencyHistogramQuery(fetchArg, detailsOpts);
+	const { data: throughput, isLoading: loadingThroughput } = useGetLogsThroughputHistogramQuery(fetchArg, detailsOpts);
+	const { data: stats, isLoading: loadingStats } = useGetLogsStatsQuery(fetchArg, detailsOpts);
+	const { histogramData, tokenData, costData, modelData, latencyData, throughputData, logsStats } = pdfData ?? {
+		histogramData: volume.data, tokenData: tokens, costData: cost.currentData, modelData: models,
+		latencyData: latency, throughputData: throughput, logsStats: stats,
+	};
 
 	const [triggerHistogram] = useLazyGetLogsHistogramQuery();
 	const [triggerTokens] = useLazyGetLogsTokenHistogramQuery();
@@ -139,18 +149,19 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 	const [triggerThroughput] = useLazyGetLogsThroughputHistogramQuery();
 	const [triggerStats] = useLazyGetLogsStatsQuery();
 
-	const loadData = useCallback(async () => {
-		setDetailsRequested(true);
-		await requireExportData([
-			triggerHistogram(fetchArg, true),
-			triggerTokens(fetchArg, true),
-			triggerCost(fetchArg, true),
-			triggerModels(fetchArg, true),
-			triggerLatency(fetchArg, true),
-			triggerThroughput(fetchArg, true),
-			triggerStats(fetchArg, true),
+	const loadData = useCallback(async (filters: LogFilters, format: DashboardExportFormat) => {
+		const arg = { filters };
+		const [histogramData, tokenData, costData, modelData, latencyData, throughputData, logsStats] = await Promise.all([
+			requireExportData(triggerHistogram(arg, true)),
+			requireExportData(triggerTokens(arg, true)),
+			requireExportData(triggerCost(arg, true)),
+			requireExportData(triggerModels(arg, true)),
+			requireExportData(triggerLatency(arg, true)),
+			format === "pdf" ? requireExportData(triggerThroughput(arg, true)) : undefined,
+			format === "pdf" ? requireExportData(triggerStats(arg, true)) : undefined,
 		]);
-	}, [fetchArg, triggerHistogram, triggerTokens, triggerCost, triggerModels, triggerLatency, triggerThroughput, triggerStats]);
+		return { histogramData, tokenData, costData, modelData, latencyData, throughputData, logsStats };
+	}, [triggerHistogram, triggerTokens, triggerCost, triggerModels, triggerLatency, triggerThroughput, triggerStats]);
 
 	useImperativeHandle(
 		ref,
@@ -158,7 +169,7 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 			getData: () => ({
 				histogramData: histogramData ?? null,
 				tokenData: tokenData ?? null,
-				costData,
+				costData: costData ?? null,
 				modelData: modelData ?? null,
 				latencyData: latencyData ?? null,
 			}),
@@ -191,20 +202,20 @@ export const OverviewTabView = forwardRef<OverviewTabViewHandle, OverviewTabView
 		<OverviewTab
 			histogramData={histogramData ?? null}
 			tokenData={tokenData ?? null}
-			costData={costData}
+			costData={costData ?? null}
 			modelData={modelData ?? null}
 			latencyData={latencyData ?? null}
 			throughputData={throughputData ?? null}
 			logsStats={logsStats ?? null}
 			detailsStartRef={detailsStartRef}
-			loadingHistogram={loadingHistogram}
-			loadingTokens={deferDetails || loadingTokens}
-			loadingCost={cost.isLoading && !costRetry}
+			loadingHistogram={!pdfData && loadingHistogram}
+			loadingTokens={!pdfData && (deferDetails || loadingTokens)}
+			loadingCost={!pdfData && cost.isLoading && !costRetry}
 			costRetry={costRetry}
-			loadingModels={deferDetails || loadingModels}
-			loadingLatency={deferDetails || loadingLatency}
-			loadingThroughput={deferDetails || loadingThroughput}
-			loadingStats={deferDetails || loadingStats}
+			loadingModels={!pdfData && (deferDetails || loadingModels)}
+			loadingLatency={!pdfData && (deferDetails || loadingLatency)}
+			loadingThroughput={!pdfData && (deferDetails || loadingThroughput)}
+			loadingStats={!pdfData && (deferDetails || loadingStats)}
 			startTime={startTime}
 			endTime={endTime}
 			volumeChartType={volumeChartType}

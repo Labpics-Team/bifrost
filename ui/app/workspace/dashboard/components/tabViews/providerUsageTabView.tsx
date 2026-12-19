@@ -11,14 +11,11 @@ import {
 import type { LogFilters } from "@/lib/types/logs";
 import { forwardRef, useCallback, useImperativeHandle, useMemo } from "react";
 import { computeDisplaySeries } from "../../utils/chartUtils";
-import { type DashboardData, requireExportData } from "../../utils/exportUtils";
+import { type DashboardData, type DashboardDataLoader, type DashboardExportFormat, requireExportData } from "../../utils/exportUtils";
 import type { ChartType } from "../charts/chartTypeToggle";
 import { ProviderUsageTab } from "../providerUsageTab";
 
-export interface ProviderUsageTabViewHandle {
-	getData: () => Partial<DashboardData>;
-	loadData: () => Promise<void>;
-}
+export type ProviderUsageTabViewHandle = DashboardDataLoader<LogFilters>;
 
 const sanitizeSeriesLabels = (values?: string[]): string[] => {
 	if (!values) return [];
@@ -28,6 +25,7 @@ const sanitizeSeriesLabels = (values?: string[]): string[] => {
 
 interface ProviderUsageTabViewProps {
 	filters: LogFilters;
+	pdfData?: Partial<DashboardData>;
 	active: boolean;
 	startTime: number;
 	endTime: number;
@@ -52,6 +50,7 @@ interface ProviderUsageTabViewProps {
 export const ProviderUsageTabView = forwardRef<ProviderUsageTabViewHandle, ProviderUsageTabViewProps>(function ProviderUsageTabView(
 	{
 		filters,
+		pdfData,
 		active,
 		startTime,
 		endTime,
@@ -77,40 +76,31 @@ export const ProviderUsageTabView = forwardRef<ProviderUsageTabViewHandle, Provi
 	const fetchArg = useMemo(() => ({ filters }), [filters]);
 	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
 
-	const { data: providerCostData, isLoading: loadingProviderCost } = useGetLogsProviderCostHistogramQuery(fetchArg, skipOpts);
-	const { data: providerTokenData, isLoading: loadingProviderTokens } = useGetLogsProviderTokenHistogramQuery(fetchArg, skipOpts);
-	const { data: providerLatencyData, isLoading: loadingProviderLatency } = useGetLogsProviderLatencyHistogramQuery(fetchArg, skipOpts);
-	const { data: providerThroughputData, isLoading: loadingProviderThroughput } = useGetLogsProviderThroughputHistogramQuery(
-		fetchArg,
-		skipOpts,
-	);
+	const { data: cost, isLoading: loadingProviderCost } = useGetLogsProviderCostHistogramQuery(fetchArg, skipOpts);
+	const { data: tokens, isLoading: loadingProviderTokens } = useGetLogsProviderTokenHistogramQuery(fetchArg, skipOpts);
+	const { data: latency, isLoading: loadingProviderLatency } = useGetLogsProviderLatencyHistogramQuery(fetchArg, skipOpts);
+	const { data: throughput, isLoading: loadingProviderThroughput } = useGetLogsProviderThroughputHistogramQuery(fetchArg, skipOpts);
+	const { providerCostData, providerTokenData, providerLatencyData, providerThroughputData } = pdfData ?? {
+		providerCostData: cost, providerTokenData: tokens, providerLatencyData: latency, providerThroughputData: throughput,
+	};
 
 	const [triggerProviderCost] = useLazyGetLogsProviderCostHistogramQuery();
 	const [triggerProviderTokens] = useLazyGetLogsProviderTokenHistogramQuery();
 	const [triggerProviderLatency] = useLazyGetLogsProviderLatencyHistogramQuery();
 	const [triggerProviderThroughput] = useLazyGetLogsProviderThroughputHistogramQuery();
 
-	const loadData = useCallback(async () => {
-		await requireExportData([
-			triggerProviderCost(fetchArg, true),
-			triggerProviderTokens(fetchArg, true),
-			triggerProviderLatency(fetchArg, true),
-			triggerProviderThroughput(fetchArg, true),
+	const loadData = useCallback(async (filters: LogFilters, format: DashboardExportFormat) => {
+		const arg = { filters };
+		const [providerCostData, providerTokenData, providerLatencyData, providerThroughputData] = await Promise.all([
+			requireExportData(triggerProviderCost(arg, true)),
+			requireExportData(triggerProviderTokens(arg, true)),
+			requireExportData(triggerProviderLatency(arg, true)),
+			format === "pdf" ? requireExportData(triggerProviderThroughput(arg, true)) : undefined,
 		]);
-	}, [fetchArg, triggerProviderCost, triggerProviderTokens, triggerProviderLatency, triggerProviderThroughput]);
+		return { providerCostData, providerTokenData, providerLatencyData, providerThroughputData };
+	}, [triggerProviderCost, triggerProviderTokens, triggerProviderLatency, triggerProviderThroughput]);
 
-	useImperativeHandle(
-		ref,
-		() => ({
-			getData: () => ({
-				providerCostData: providerCostData ?? null,
-				providerTokenData: providerTokenData ?? null,
-				providerLatencyData: providerLatencyData ?? null,
-			}),
-			loadData,
-		}),
-		[providerCostData, providerTokenData, providerLatencyData, loadData],
-	);
+	useImperativeHandle(ref, () => ({ loadData }), [loadData]);
 
 	const availableProviders = useMemo(
 		() =>
@@ -160,10 +150,10 @@ export const ProviderUsageTabView = forwardRef<ProviderUsageTabViewHandle, Provi
 			providerTokenData={providerTokenData ?? null}
 			providerLatencyData={providerLatencyData ?? null}
 			providerThroughputData={providerThroughputData ?? null}
-			loadingProviderCost={loadingProviderCost}
-			loadingProviderTokens={loadingProviderTokens}
-			loadingProviderLatency={loadingProviderLatency}
-			loadingProviderThroughput={loadingProviderThroughput}
+			loadingProviderCost={!pdfData && loadingProviderCost}
+			loadingProviderTokens={!pdfData && loadingProviderTokens}
+			loadingProviderLatency={!pdfData && loadingProviderLatency}
+			loadingProviderThroughput={!pdfData && loadingProviderThroughput}
 			startTime={startTime}
 			endTime={endTime}
 			providerCostChartType={providerCostChartType}

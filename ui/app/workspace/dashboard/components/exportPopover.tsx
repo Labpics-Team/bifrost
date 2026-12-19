@@ -19,18 +19,17 @@ import { toast } from "sonner";
 import { withBasePath } from "@/lib/utils/basePath";
 
 interface ExportPopoverProps {
-	getData: () => DashboardData;
 	/** The tab currently open, offered as the "this tab only" export scope. */
 	activeTab: DashboardTab;
-	/** Enters export mode, loads the scoped tabs' uncapped data and waits for it to render. */
-	onPreloadData: (scope: ExportTab) => Promise<() => void>;
+	/** Reads the selected report without taking data from the currently rendered charts. */
+	onCsvExport: (scope: ExportTab) => Promise<{ data: Partial<DashboardData>; verifySelection: () => void }>;
 	onPdfExport: (scope: ExportTab) => Promise<{ sections: { element: HTMLElement; label: string }[]; verifySelection: () => void }>;
-	/** Leaves export mode; both flows must call this, since both enter it via onPreloadData. */
+	/** Leaves export mode; both flows must call this, since both may mount inactive tabs. */
 	onExportDone: () => void;
 }
 
 /** Dashboard export menu: CSV or PDF, for the active tab or every tab. */
-export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, onExportDone }: ExportPopoverProps) {
+export function ExportPopover({ activeTab, onCsvExport, onPdfExport, onExportDone }: ExportPopoverProps) {
 	const { t } = useTranslation("observability");
 	const [exporting, setExporting] = useState(false);
 
@@ -40,9 +39,9 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 		async (scope: ExportTab) => {
 			setExporting(true);
 			try {
-				const verifySelection = await onPreloadData(scope);
+				const { data, verifySelection } = await onCsvExport(scope);
 				verifySelection();
-				const sections = getCSVSections(getData(), scope);
+				const sections = getCSVSections(data, scope);
 				const parts: string[] = [];
 				for (const section of sections) {
 					if (section.csv.rows.length === 0) continue;
@@ -60,7 +59,7 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 				setExporting(false);
 			}
 		},
-		[getData, onPreloadData, onExportDone, fileName, t],
+		[onCsvExport, onExportDone, fileName, t],
 	);
 
 	const handlePdfExport = useCallback(

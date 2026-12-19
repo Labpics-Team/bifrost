@@ -7,11 +7,13 @@
 
 import type { ParseKeys } from "i18next";
 import i18n from "@/lib/i18n";
+import { getRangeForPeriod, isCalendarPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import type {
 	CostHistogramResponse,
 	DimensionRankingsResponse,
 	LatencyHistogramResponse,
 	LogsHistogramResponse,
+	LogStatsResponse,
 	MCPCostHistogramResponse,
 	MCPHistogramResponse,
 	MCPTopToolsResponse,
@@ -19,7 +21,9 @@ import type {
 	ModelRankingsResponse,
 	ProviderCostHistogramResponse,
 	ProviderLatencyHistogramResponse,
+	ProviderThroughputHistogramResponse,
 	ProviderTokenHistogramResponse,
+	ThroughputHistogramResponse,
 	TokenHistogramResponse,
 } from "@/lib/types/logs";
 
@@ -188,12 +192,25 @@ export function mcpTopToolsToCSV(data: MCPTopToolsResponse | null): CSVData {
 	return { headers, rows };
 }
 
-// RTK Query settles these promises even after an HTTP error. Only data for the
-// requested cache key is exportable; a previous successful read of that key is enough.
-export async function requireExportData(reads: readonly PromiseLike<{ data?: unknown }>[]): Promise<void> {
-	if ((await Promise.all(reads)).some(({ data }) => data === undefined)) {
-		throw new Error("Dashboard export data is unavailable");
-	}
+// Resolve a rolling window once for the file, before any of its sections load.
+export function getRollingExportBounds(period: string | undefined) {
+	if (!period || isCalendarPeriod(period) || !TIME_PERIODS.some(({ value }) => value === period)) return;
+	const { from, to } = getRangeForPeriod(period, "UTC");
+	return { period: undefined, start_time: from.toISOString(), end_time: to.toISOString() };
+}
+
+// RTK Query can return a cached result for these exact arguments. An empty
+// result is valid, but a failed read without data must not produce a partial file.
+export async function requireExportData<T>(read: PromiseLike<{ data?: T }>): Promise<T> {
+	const { data } = await read;
+	if (data === undefined) throw new Error("Dashboard export data is unavailable");
+	return data;
+}
+
+export type DashboardExportFormat = "csv" | "pdf";
+
+export interface DashboardDataLoader<Filters> {
+	loadData: (filters: Filters, format: DashboardExportFormat) => Promise<Partial<DashboardData>>;
 }
 
 export interface DashboardData {
@@ -203,12 +220,16 @@ export interface DashboardData {
 	costData: CostHistogramResponse | null;
 	modelData: ModelHistogramResponse | null;
 	latencyData: LatencyHistogramResponse | null;
+	throughputData?: ThroughputHistogramResponse;
+	logsStats?: LogStatsResponse;
 	// Provider Usage
 	providerCostData: ProviderCostHistogramResponse | null;
 	providerTokenData: ProviderTokenHistogramResponse | null;
 	providerLatencyData: ProviderLatencyHistogramResponse | null;
+	providerThroughputData?: ProviderThroughputHistogramResponse;
 	// Rankings
 	rankingsData: ModelRankingsResponse | null;
+	rankingHistogramData?: ModelHistogramResponse;
 	teamRankingsData: DimensionRankingsResponse | null;
 	customerRankingsData: DimensionRankingsResponse | null;
 	buRankingsData: DimensionRankingsResponse | null;
@@ -268,63 +289,63 @@ export const getExportTabLabel = (tab: DashboardTab): string =>
 	DASHBOARD_EXPORT_TABS.find((t) => t.value === tab)?.label ?? i18n.t("dashboard.export.currentTab", { ns: "observability" });
 
 /** Return all CSV sections for the selected scope. Each entry becomes its own sheet / file section. */
-export function getCSVSections(data: DashboardData, tab: ExportTab): { name: string; csv: CSVData }[] {
+export function getCSVSections(data: Partial<DashboardData>, tab: ExportTab): { name: string; csv: CSVData }[] {
 	const sections: { name: string; csv: CSVData }[] = [];
 
 	if (tab === "all" || tab === "overview") {
 		sections.push(
-			{ name: "overview-volume", csv: overviewVolumeToCSV(data.histogramData) },
-			{ name: "overview-tokens", csv: overviewTokensToCSV(data.tokenData) },
-			{ name: "overview-cost", csv: overviewCostToCSV(data.costData) },
-			{ name: "overview-model-usage", csv: overviewModelUsageToCSV(data.modelData) },
-			{ name: "overview-latency", csv: overviewLatencyToCSV(data.latencyData) },
+			{ name: "overview-volume", csv: overviewVolumeToCSV(data.histogramData ?? null) },
+			{ name: "overview-tokens", csv: overviewTokensToCSV(data.tokenData ?? null) },
+			{ name: "overview-cost", csv: overviewCostToCSV(data.costData ?? null) },
+			{ name: "overview-model-usage", csv: overviewModelUsageToCSV(data.modelData ?? null) },
+			{ name: "overview-latency", csv: overviewLatencyToCSV(data.latencyData ?? null) },
 		);
 	}
 
 	if (tab === "all" || tab === "provider-usage") {
 		sections.push(
-			{ name: "provider-cost", csv: providerCostToCSV(data.providerCostData) },
-			{ name: "provider-tokens", csv: providerTokensToCSV(data.providerTokenData) },
-			{ name: "provider-latency", csv: providerLatencyToCSV(data.providerLatencyData) },
+			{ name: "provider-cost", csv: providerCostToCSV(data.providerCostData ?? null) },
+			{ name: "provider-tokens", csv: providerTokensToCSV(data.providerTokenData ?? null) },
+			{ name: "provider-latency", csv: providerLatencyToCSV(data.providerLatencyData ?? null) },
 		);
 	}
 
 	if (tab === "all" || tab === "rankings") {
-		sections.push({ name: "model-rankings", csv: modelRankingsToCSV(data.rankingsData) });
+		sections.push({ name: "model-rankings", csv: modelRankingsToCSV(data.rankingsData ?? null) });
 	}
 
 	if (tab === "all" || tab === "team-rankings") {
-		sections.push({ name: "team-rankings", csv: dimensionRankingsToCSV(data.teamRankingsData, "Team") });
+		sections.push({ name: "team-rankings", csv: dimensionRankingsToCSV(data.teamRankingsData ?? null, "Team") });
 	}
 
 	if (tab === "all" || tab === "customer-rankings") {
-		sections.push({ name: "customer-rankings", csv: dimensionRankingsToCSV(data.customerRankingsData, "Customer") });
+		sections.push({ name: "customer-rankings", csv: dimensionRankingsToCSV(data.customerRankingsData ?? null, "Customer") });
 	}
 
 	if (tab === "all" || tab === "bu-rankings") {
-		sections.push({ name: "bu-rankings", csv: dimensionRankingsToCSV(data.buRankingsData, "Business Unit") });
+		sections.push({ name: "bu-rankings", csv: dimensionRankingsToCSV(data.buRankingsData ?? null, "Business Unit") });
 	}
 	if (tab === "all" || tab === "project-rankings") {
-		sections.push({ name: "project-rankings", csv: dimensionRankingsToCSV(data.projectRankingsData, "Project") });
+		sections.push({ name: "project-rankings", csv: dimensionRankingsToCSV(data.projectRankingsData ?? null, "Project") });
 	}
 
 	if (tab === "all" || tab === "user-rankings") {
-		sections.push({ name: "user-rankings", csv: dimensionRankingsToCSV(data.userRankingsData, "User") });
+		sections.push({ name: "user-rankings", csv: dimensionRankingsToCSV(data.userRankingsData ?? null, "User") });
 	}
 
 	if (tab === "all" || tab === "virtual-key-rankings") {
-		sections.push({ name: "virtual-key-rankings", csv: dimensionRankingsToCSV(data.virtualKeyRankingsData, "Virtual Key") });
+		sections.push({ name: "virtual-key-rankings", csv: dimensionRankingsToCSV(data.virtualKeyRankingsData ?? null, "Virtual Key") });
 	}
 
 	if (tab === "all" || tab === "app-rankings") {
-		sections.push({ name: "app-rankings", csv: dimensionRankingsToCSV(data.appRankingsData, "App") });
+		sections.push({ name: "app-rankings", csv: dimensionRankingsToCSV(data.appRankingsData ?? null, "App") });
 	}
 
 	if (tab === "all" || tab === "mcp") {
 		sections.push(
-			{ name: "mcp-volume", csv: mcpVolumeToCSV(data.mcpHistogramData) },
-			{ name: "mcp-cost", csv: mcpCostToCSV(data.mcpCostData) },
-			{ name: "mcp-top-tools", csv: mcpTopToolsToCSV(data.mcpTopToolsData) },
+			{ name: "mcp-volume", csv: mcpVolumeToCSV(data.mcpHistogramData ?? null) },
+			{ name: "mcp-cost", csv: mcpCostToCSV(data.mcpCostData ?? null) },
+			{ name: "mcp-top-tools", csv: mcpTopToolsToCSV(data.mcpTopToolsData ?? null) },
 		);
 	}
 

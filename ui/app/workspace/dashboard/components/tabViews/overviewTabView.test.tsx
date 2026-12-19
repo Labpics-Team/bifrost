@@ -9,6 +9,8 @@ import { Provider } from "react-redux";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverviewTabView, type OverviewTabViewHandle } from "./overviewTabView";
 
+// These views run in jsdom; the animated custom element is checked in a browser.
+vi.mock("@number-flow/react", () => ({ default: ({ value }: { value: number }) => String(value) }));
 vi.mock("@/lib/store", () => import("@/lib/store/apis/logsApi"));
 vi.mock("@/lib/utils/port", () => ({ getApiBaseUrl: () => "http://bifrost.fixture/api" }));
 
@@ -21,6 +23,7 @@ const throughput = "/api/logs/histogram/throughput";
 const stats = "/api/logs/stats";
 const requestPaths = [volume, cost, tokens, model, latency, throughput, stats];
 const ts = "2026-01-15T11:30:00Z";
+const filters = { period: "1h", providers: ["fixture"] };
 const body: Record<string, unknown> = {
 	[volume]: { bucket_size_seconds: 60, buckets: [{ timestamp: ts, count: 41, success: 36, error: 3, cancelled: 2 }] },
 	[cost]: { bucket_size_seconds: 60, models: ["fixture"], buckets: [{ timestamp: ts, total_cost: 1.53, by_model: { fixture: 1.53 } }] },
@@ -67,7 +70,7 @@ function render() {
 				<OverviewTabView
 					ref={ref}
 					active
-					filters={{ period: "1h", providers: ["fixture"] }}
+					filters={filters}
 					startTime={Date.parse(ts)}
 					endTime={Date.parse(ts) + 60_000}
 					volumeChartType="bar"
@@ -260,7 +263,7 @@ describe("Overview prioritizes its first two cards", () => {
 		await start();
 		let result!: Promise<boolean>;
 		await act(async () => {
-			result = ref.current!.loadData().then(() => true, () => false);
+			result = ref.current!.loadData(filters, "pdf").then(() => true, () => false);
 		});
 		await act(async () => {
 			for (const path of requestPaths) {
@@ -276,24 +279,66 @@ describe("Overview prioritizes its first two cards", () => {
 
 	it("exports every dataset without requiring a first render of the detail charts", async () => {
 		await start();
-		let exporting: Promise<void> | undefined;
+		let exporting: ReturnType<OverviewTabViewHandle["loadData"]> | undefined;
 		await act(async () => {
-			exporting = ref.current?.loadData();
+			exporting = ref.current?.loadData(filters, "pdf");
 		});
 		expectAllRequested();
 		await act(async () => {
 			for (const path of requestPaths) resolve(path);
 			await exporting;
 		});
-		// The export caller waits two animation frames for the query subscriptions to commit.
-		await act(async () => new Promise<void>((ready) => requestAnimationFrame(() => requestAnimationFrame(() => ready()))));
 		expectAllRequested();
-		expect(ref.current?.getData()).toEqual({
+		expect(await exporting).toEqual({
 			histogramData: body[volume],
 			costData: body[cost],
 			tokenData: body[tokens],
 			modelData: body[model],
 			latencyData: body[latency],
+			throughputData: body[throughput],
+			logsStats: body[stats],
 		});
+	});
+	it("keeps a rolling snapshot immediate and refreshes it once when returning after it ages", async () => {
+		let now = Date.parse(ts) + 60_000;
+		vi.setSystemTime(now);
+		const updatedVolume = { bucket_size_seconds: 60, buckets: [{ timestamp: ts, count: 44, success: 39, error: 3, cancelled: 2 }] };
+		const updatedCost = {
+			bucket_size_seconds: 60,
+			models: ["fixture"],
+			buckets: [{ timestamp: ts, total_cost: 2.56, by_model: { fixture: 2.56 } }],
+		};
+		try {
+			await start();
+			await finish(volume);
+			await finish(cost);
+			await act(async () => {
+				for (const path of inflight.keys()) resolve(path);
+			});
+			const initialReads = calls.length;
+			await act(async () => root.render(null));
+			now += 15_000;
+			vi.setSystemTime(now);
+			await act(async () => render());
+			expect(ref.current?.getData().costData).toEqual(body[cost]);
+			expect(calls).toHaveLength(initialReads);
+
+			await act(async () => root.render(null));
+			now += 20_000;
+			vi.setSystemTime(now);
+			await act(async () => render());
+			expect(ref.current?.getData().histogramData).toEqual(body[volume]);
+			expect(ref.current?.getData().costData).toEqual(body[cost]);
+			const refresh = calls.slice(initialReads);
+			expect(refresh.filter((path) => path === volume || path === cost)).toEqual([volume, cost]);
+			expect(new Set(refresh).size).toBe(refresh.length);
+
+			await finish(volume, updatedVolume);
+			await finish(cost, updatedCost);
+			expect(ref.current?.getData().histogramData).toEqual(updatedVolume);
+			expect(ref.current?.getData().costData).toEqual(updatedCost);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

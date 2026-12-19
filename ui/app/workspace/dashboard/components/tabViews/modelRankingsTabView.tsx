@@ -4,36 +4,30 @@ import {
 	useLazyGetLogsModelHistogramQuery,
 	useLazyGetModelRankingsQuery,
 } from "@/lib/store";
-import type { LogFilters, ModelGroupBy, ModelRankingsResponse } from "@/lib/types/logs";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import type { DashboardData } from "../../utils/exportUtils";
+import type { LogFilters, ModelGroupBy } from "@/lib/types/logs";
+import { forwardRef, useCallback, useImperativeHandle, useMemo } from "react";
+import { type DashboardData, type DashboardDataLoader, type DashboardExportFormat, requireExportData } from "../../utils/exportUtils";
 import { DASHBOARD_RANKINGS_LIMIT } from "../../utils/rankings";
 import { ModelRankingsTab } from "../modelRankingsTab";
 
-export interface ModelRankingsTabViewHandle {
-	getData: () => Partial<DashboardData>;
-	loadData: () => Promise<void>;
-}
+export type ModelRankingsTabViewHandle = DashboardDataLoader<LogFilters>;
 
 interface ModelRankingsTabViewProps {
 	filters: LogFilters;
 	active: boolean;
 	startTime: number;
 	endTime: number;
-	/** While a PDF export is rendering, show the uncapped export snapshot instead of the capped view. */
-	pdfMode?: boolean;
+	pdfData?: Partial<DashboardData>;
 	groupBy: ModelGroupBy;
 	onGroupByChange: (groupBy: ModelGroupBy) => void;
 }
 
 export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, ModelRankingsTabViewProps>(function ModelRankingsTabView(
-	{ filters, active, startTime, endTime, pdfMode, groupBy, onGroupByChange },
+	{ filters, active, startTime, endTime, pdfData, groupBy, onGroupByChange },
 	ref,
 ) {
 	const fetchArg = useMemo(() => ({ filters, groupBy }), [filters, groupBy]);
 	const rankingsArg = useMemo(() => ({ filters, limit: DASHBOARD_RANKINGS_LIMIT, groupBy }), [filters, groupBy]);
-	// Exports are never truncated: they ask for every ranked model.
-	const rankingsExportArg = useMemo(() => ({ filters, all: true, groupBy }), [filters, groupBy]);
 	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
 
 	const { data: rankingsData, isLoading: loadingRankings } = useGetModelRankingsQuery(rankingsArg, skipOpts);
@@ -41,41 +35,21 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 
 	const [triggerRankings] = useLazyGetModelRankingsQuery();
 	const [triggerModels] = useLazyGetLogsModelHistogramQuery();
-	const [rankingsExportData, setRankingsExportData] = useState<ModelRankingsResponse | null>(null);
-
-	// A snapshot belongs to the filters and grouping it was fetched with - drop it when those change.
-	const latestExportArg = useRef(rankingsExportArg);
-	useEffect(() => {
-		latestExportArg.current = rankingsExportArg;
-		setRankingsExportData(null);
-	}, [rankingsExportArg]);
-
-	const loadData = useCallback(async () => {
-		const [rankings, models] = await Promise.all([triggerRankings(rankingsExportArg, true), triggerModels(fetchArg, true)]);
-		if (rankings.data === undefined || models.data === undefined) {
-			throw new Error("Dashboard model rankings are unavailable");
-		}
-		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings.data);
-	}, [fetchArg, rankingsExportArg, triggerRankings, triggerModels]);
-
-	useImperativeHandle(
-		ref,
-		() => ({
-			// modelData stays with Overview: this tab's histogram follows groupBy and would overwrite it in an all-tabs export.
-			getData: () => ({
-				rankingsData: rankingsExportData,
-			}),
-			loadData,
-		}),
-		[rankingsExportData, loadData],
-	);
+	const loadData = useCallback(async (filters: LogFilters, format: DashboardExportFormat) => {
+		const [rankingsData, rankingHistogramData] = await Promise.all([
+			requireExportData(triggerRankings({ filters, all: true, groupBy }, true)),
+			format === "pdf" ? requireExportData(triggerModels({ filters, groupBy }, true)) : undefined,
+		]);
+		return { rankingsData, rankingHistogramData };
+	}, [groupBy, triggerRankings, triggerModels]);
+	useImperativeHandle(ref, () => ({ loadData }), [loadData]);
 
 	return (
 		<ModelRankingsTab
-			rankingsData={(pdfMode ? (rankingsExportData ?? rankingsData) : rankingsData) ?? null}
-			loading={loadingRankings}
-			modelData={modelData ?? null}
-			loadingModels={loadingModels}
+			rankingsData={(pdfData ? pdfData.rankingsData : rankingsData) ?? null}
+			loading={!pdfData && loadingRankings}
+			modelData={(pdfData ? pdfData.rankingHistogramData : modelData) ?? null}
+			loadingModels={!pdfData && loadingModels}
 			startTime={startTime}
 			endTime={endTime}
 			groupBy={groupBy}
