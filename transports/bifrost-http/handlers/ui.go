@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 )
 
 const uiDevServerAddr = "localhost:3000"
+const uiAssetCacheControl = "public, max-age=31536000, immutable"
 
 // ShellRewriter may rewrite the pre-hydration HTML shell before it is served.
 //
@@ -40,6 +42,8 @@ type UIHandler struct {
 	shellRewriter ShellRewriter
 	// basePathShells maps embedded HTML paths to their base-path-adjusted copy; nil without a base path.
 	basePathShells map[string][]byte
+	// gzipAssets holds alternate representations of this build's immutable JS/CSS.
+	gzipAssets map[string][]byte
 }
 
 // NewUIHandler creates a new UIHandler instance. shellRewriter may be nil, in
@@ -62,6 +66,8 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
 		}
+	} else {
+		h.gzipAssets = buildGzipAssets(uiContent)
 	}
 	return h
 }
@@ -130,6 +136,25 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	// Negotiate here, without rereading the original bytes for a gzip response.
+	if gzip := h.gzipAssets[cleanPath]; gzip != nil {
+		ctx.Response.Header.Add("Vary", "Accept-Encoding")
+		switch uiAssetEncoding(ctx.Request.Header.PeekAll("Accept-Encoding")) {
+		case "gzip":
+			ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
+			ctx.Response.Header.SetContentEncoding("gzip")
+			ctx.SetContentType(uiContentType(filepath.Ext(cleanPath)))
+			ctx.Response.SetBodyRaw(gzip)
+			return
+		case "":
+			ctx.Response.Header.Set("Cache-Control", "no-store")
+			ctx.SetStatusCode(fasthttp.StatusNotAcceptable)
+			ctx.SetContentType("text/plain; charset=utf-8")
+			ctx.SetBodyString("No acceptable content encoding")
+			return
+		}
+	}
+
 	// Check if this is a static asset request (has file extension)
 	hasExtension := strings.Contains(filepath.Base(cleanPath), ".")
 
@@ -186,15 +211,11 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 
 	// Set content type based on file extension
 	ext := filepath.Ext(cleanPath)
-	contentType := mime.TypeByExtension(ext)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	ctx.SetContentType(contentType)
+	ctx.SetContentType(uiContentType(ext))
 
 	// Set cache headers for static assets
 	if strings.HasPrefix(cleanPath, "ui/assets/") {
-		ctx.Response.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
+		ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
 	} else if ext == ".html" {
 		ctx.Response.Header.Set("Cache-Control", "no-cache")
 	} else {
@@ -203,6 +224,77 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 
 	// Send the file content
 	ctx.SetBody(data)
+}
+
+func uiContentType(ext string) string {
+	if t := mime.TypeByExtension(ext); t != "" {
+		return t
+	}
+	return "application/octet-stream"
+}
+
+// Compress the existing bundle once, so a first visit never compresses dozens
+// of chunks on the gateway's request path. The identity bytes stay in the embed.
+func buildGzipAssets(bundle fs.FS) map[string][]byte {
+	assets := make(map[string][]byte)
+	_ = fs.WalkDir(bundle, "ui/assets", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || (!strings.HasSuffix(name, ".js") && !strings.HasSuffix(name, ".css")) {
+			return nil
+		}
+		if raw, err := fs.ReadFile(bundle, name); err == nil {
+			assets[name] = fasthttp.AppendGzipBytesLevel(nil, raw, fasthttp.CompressBestSpeed)
+		}
+		return nil
+	})
+	return assets
+}
+
+var uiEncodingQuality = regexp.MustCompile(`^[01](\.[0-9]{0,3})?$`)
+
+// uiAssetEncoding negotiates the two available representations. Explicit
+// entries override the wildcard; identity stays the default without a choice.
+// An empty result means the client explicitly refused both representations.
+func uiAssetEncoding(fields [][]byte) string {
+	gzip, identity, wildcard := -1.0, -1.0, -1.0
+	for _, field := range fields {
+		for item := range strings.SplitSeq(string(field), ",") {
+			coding, params, err := mime.ParseMediaType(strings.TrimSpace(item))
+			if err != nil {
+				continue
+			}
+			var slot *float64
+			switch coding {
+			case "gzip":
+				slot = &gzip
+			case "identity":
+				slot = &identity
+			case "*":
+				slot = &wildcard
+			default:
+				continue
+			}
+			quality := 1.0
+			if raw, ok := params["q"]; ok {
+				quality, _ = strconv.ParseFloat(raw, 64)
+				if !uiEncodingQuality.MatchString(raw) || quality > 1 {
+					quality = 0
+				}
+			}
+			if *slot < 0 || quality < *slot {
+				*slot = quality
+			}
+		}
+	}
+	if gzip < 0 {
+		gzip = wildcard
+	}
+	if gzip > 0 && (identity < 0 || gzip >= identity) {
+		return "gzip"
+	}
+	if identity == 0 || (identity < 0 && wildcard == 0) {
+		return ""
+	}
+	return "identity"
 }
 
 // rootAbsoluteRef matches a src/href attribute pointing at a root-absolute path,
