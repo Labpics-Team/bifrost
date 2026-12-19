@@ -2,6 +2,7 @@
 
 import { DBKey, VirtualKey } from "./governance";
 import { RoutingRule } from "./routingRules";
+import type { CalendarWindowKey } from "../utils/timeRange";
 
 // Speech and Transcription types
 export interface VoiceConfig {
@@ -955,6 +956,7 @@ export interface LogFilters {
 	start_time?: string; // RFC3339 format
 	end_time?: string; // RFC3339 format
 	period?: string; // "1h","6h","24h","7d","30d","today","this_week","this_month"; resolved server-side, takes precedence over start_time/end_time
+	calendarWindow?: CalendarWindowKey;
 	min_latency?: number;
 	max_latency?: number;
 	min_cost?: number;
@@ -1570,6 +1572,7 @@ export interface MCPToolLogFilters {
 	start_time?: string; // RFC3339 format
 	end_time?: string; // RFC3339 format
 	period?: string; // "1h","6h","24h","7d","30d","today","this_week","this_month"; resolved server-side, takes precedence over start_time/end_time
+	calendarWindow?: CalendarWindowKey;
 	min_latency?: number;
 	max_latency?: number;
 	content_search?: string;

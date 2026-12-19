@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { getLiveToggleState, getPeriodTimezone, getRangeForPeriod, isCalendarPeriod, TIME_PERIODS, withPeriodTimezone } from "./timeRange";
+import {
+	getCalendarPeriodWindow,
+	getLiveToggleState,
+	getPeriodTimezone,
+	getRangeForPeriod,
+	isCalendarPeriod,
+	TIME_PERIODS,
+	withPeriodTimezone,
+} from "./timeRange";
 
 describe("getLiveToggleState", () => {
 	test("turning live on from an absolute range switches to the default period", () => {
@@ -70,6 +78,48 @@ describe("calendar periods", () => {
 	test("on a Sunday, this week still starts on the previous Monday", () => {
 		vi.setSystemTime(new Date("2026-10-18T12:00:00Z"));
 		expect(getRangeForPeriod("this_week", "UTC").from).toEqual(new Date("2026-10-12T00:00:00Z"));
+	});
+
+	test.each([
+		["today", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z"],
+		["this_week", "2026-03-02T05:00:00Z", "2026-03-09T04:00:00Z"],
+		["this_month", "2026-03-01T05:00:00Z", "2026-04-01T04:00:00Z"],
+		["today", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z"],
+	] as const)("%s expires at the next local boundary even when UTC offsets differ", (period, start, end) => {
+		const timezone = "America/New_York";
+		const startsAt = Date.parse(start);
+		const endsAt = Date.parse(end);
+		for (const now of [startsAt, endsAt - 1]) {
+			expect(getCalendarPeriodWindow(period, timezone, new Date(now))).toEqual({ startsAt, endsAt });
+		}
+		expect(getCalendarPeriodWindow(period, timezone, new Date(endsAt)).startsAt).toBe(endsAt);
+	});
+
+	test("a midnight skipped by DST does not delay the next midnight", () => {
+		const timezone = "America/Sao_Paulo";
+		const startsAt = Date.parse("2018-11-04T03:00:00Z");
+		const endsAt = Date.parse("2018-11-05T02:00:00Z");
+		expect(getCalendarPeriodWindow("today", timezone, new Date("2018-11-04T12:00:00Z"))).toEqual({ startsAt, endsAt });
+		expect(getCalendarPeriodWindow("today", timezone, new Date(endsAt)).startsAt).toBe(endsAt);
+	});
+
+	test("a repeated midnight starts a new day at its first occurrence", () => {
+		const timezone = "Asia/Amman";
+		const startsAt = Date.parse("2021-10-28T21:00:00Z");
+		const endsAt = Date.parse("2021-10-29T22:00:00Z");
+		expect(getCalendarPeriodWindow("today", timezone, new Date(startsAt - 1)).endsAt).toBe(startsAt);
+		for (const now of [startsAt, Date.parse("2021-10-28T22:00:00Z"), endsAt - 1]) {
+			expect(getCalendarPeriodWindow("today", timezone, new Date(now))).toEqual({ startsAt, endsAt });
+		}
+	});
+
+	test("pins the selected calendar timezone without serializing its cache identity", () => {
+		const calendarWindow = { startsAt: Date.parse("2026-10-15T04:00:00Z"), timezone: "America/New_York" };
+		expect(withPeriodTimezone({ period: "today", team_ids: ["fixture"], calendarWindow })).toEqual({
+			period: "today",
+			timezone: "America/New_York",
+			team_ids: ["fixture"],
+		});
 	});
 
 	test("sliding periods ignore the timezone", () => {

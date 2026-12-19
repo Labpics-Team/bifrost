@@ -104,7 +104,7 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.period) {
 		params.period = filters.period;
-		const timezone = getPeriodTimezone(filters.period);
+		const timezone = getPeriodTimezone(filters.period, filters.calendarWindow?.timezone);
 		if (timezone) params.timezone = timezone;
 	} else {
 		if (filters.start_time) params.start_time = filters.start_time;

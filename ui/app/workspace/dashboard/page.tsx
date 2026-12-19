@@ -23,6 +23,7 @@ import { type MCPTabViewHandle, MCPTabView } from "./components/tabViews/mcpTabV
 import { type ModelRankingsTabViewHandle, ModelRankingsTabView } from "./components/tabViews/modelRankingsTabView";
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import { type ProviderUsageTabViewHandle, ProviderUsageTabView } from "./components/tabViews/providerUsageTabView";
+import { useCalendarWindow } from "./useCalendarWindow";
 import {
 	type DashboardData,
 	type DashboardDataLoader,
@@ -115,6 +116,8 @@ export default function DashboardPage() {
 			shallow: false,
 		},
 	);
+
+	const calendarWindow = useCalendarWindow(urlState.period, timezone);
 
 	// Parse string-backed MCP filter values from URL state
 	const selectedMcpToolNames = useMemo(() => (urlState.mcp_tool_names ? [urlState.mcp_tool_names] : []), [urlState.mcp_tool_names]);
@@ -221,10 +224,19 @@ export default function DashboardPage() {
 		};
 	}, [filters, selectedMcpServerLabels, selectedMcpToolNames]);
 
+	// Calendar rollover changes the query and export snapshot, not the sidebar filters.
+	const [llmQueryFilters, mcpQueryFilters] = useMemo(
+		() => [
+			calendarWindow ? { ...filters, calendarWindow } : filters,
+			calendarWindow ? { ...mcpFilters, calendarWindow } : mcpFilters,
+		] as const,
+		[calendarWindow, filters, mcpFilters],
+	);
+
 	// RTK Query retains the last result of a hook across arguments. Only the data
 	// views remount on a new filter; the filter controls, focus and RTK cache stay.
-	const dataKey = JSON.stringify(filters);
-	const mcpKey = JSON.stringify(mcpFilters);
+	const dataKey = JSON.stringify(llmQueryFilters);
+	const mcpKey = JSON.stringify(mcpQueryFilters);
 	const rankingKey = JSON.stringify([dataKey, urlState.model_group_by]);
 	const exportSelection = useMemo(() => ({ dataKey, mcpKey, rankingKey, tab: urlState.tab }), [dataKey, mcpKey, rankingKey, urlState.tab]);
 	const committedSelection = useRef(exportSelection);
@@ -258,17 +270,15 @@ export default function DashboardPage() {
 		? exportState.data
 		: undefined;
 	const pdfBounds = exportState?.format === "pdf" && exportState.data ? exportState.bounds : undefined;
-	const chartStartTime = pdfBounds ? Date.parse(pdfBounds.start_time) / 1000 : urlState.start_time;
-	const chartEndTime = pdfBounds ? Date.parse(pdfBounds.end_time) / 1000 : urlState.end_time;
 
 	const handlePreloadData = useCallback(async (scope: ExportTab, format: DashboardExportFormat) => {
 		const requested = committedSelection.current;
 		const verifySelection = () => {
 			if (committedSelection.current !== requested) throw new Error("Dashboard selection changed during export");
 		};
-		const bounds = getRollingExportBounds(filters.period);
-		const reportFilters = { ...filters, ...bounds };
-		const reportMcpFilters = { ...mcpFilters, ...bounds };
+		const bounds = getRollingExportBounds(llmQueryFilters.period);
+		const reportFilters = { ...llmQueryFilters, ...bounds };
+		const reportMcpFilters = { ...mcpQueryFilters, ...bounds };
 		const exportState = { scope, format, selection: requested, bounds };
 
 		// Mount the loaders for hidden tabs without subscribing their live charts.
@@ -308,7 +318,7 @@ export default function DashboardPage() {
 			verifySelection();
 		}
 		return { data, verifySelection };
-	}, [filters, mcpFilters]);
+	}, [llmQueryFilters, mcpQueryFilters]);
 
 	const handleCsvExport = useCallback((scope: ExportTab) => handlePreloadData(scope, "csv"), [handlePreloadData]);
 
@@ -408,26 +418,35 @@ export default function DashboardPage() {
 		[setUrlState, urlState.start_time, urlState.end_time],
 	);
 
-	// Date range for picker
+	// A named calendar range follows its current window, not the dates stored when it was picked.
+	const calendarRange = useMemo(
+		() =>
+			calendarWindow && {
+				startTime: Math.floor(calendarWindow.startsAt / 1000),
+				endTime: Math.floor(Date.now() / 1000),
+			},
+		[calendarWindow],
+	);
+	const startTime = calendarRange?.startTime ?? urlState.start_time;
+	const endTime = calendarRange?.endTime ?? urlState.end_time;
+	const chartStartTime = pdfBounds ? Date.parse(pdfBounds.start_time) / 1000 : startTime;
+	const chartEndTime = pdfBounds ? Date.parse(pdfBounds.end_time) / 1000 : endTime;
 	const dateRange = useMemo(
-		() => ({
-			from: dateUtils.fromUnixTimestamp(urlState.start_time),
-			to: dateUtils.fromUnixTimestamp(urlState.end_time),
-		}),
-		[urlState.start_time, urlState.end_time],
+		() => ({ from: dateUtils.fromUnixTimestamp(startTime), to: dateUtils.fromUnixTimestamp(endTime) }),
+		[startTime, endTime],
 	);
 
 	const handlePeriodChange = useCallback(
 		(period: string | undefined) => {
 			if (!period) return;
-			const { from, to } = getRangeForPeriod(period);
+			const { from, to } = getRangeForPeriod(period, timezone);
 			setUrlState({
 				period,
 				start_time: Math.floor(from.getTime() / 1000),
 				end_time: Math.floor(to.getTime() / 1000),
 			});
 		},
-		[setUrlState],
+		[setUrlState, timezone],
 	);
 
 	const handleDateRangeChange = useCallback(
@@ -648,7 +667,7 @@ export default function DashboardPage() {
 								<DeferDashboardPlots.Provider value={!pdfDataFor("overview")}>
 									<OverviewTabView
 										ref={overviewRef}
-										filters={filters}
+										filters={llmQueryFilters}
 										pdfData={pdfDataFor("overview")}
 										active={activeTab === "overview"}
 										startTime={chartStartTime}
@@ -681,7 +700,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-provider-usage">
 								<ProviderUsageTabView
 									ref={providerRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									pdfData={pdfDataFor("provider-usage")}
 									active={activeTab === "provider-usage"}
 									startTime={chartStartTime}
@@ -711,7 +730,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-rankings">
 								<ModelRankingsTabView
 									ref={modelRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "rankings"}
 									startTime={chartStartTime}
 									endTime={chartEndTime}
@@ -727,7 +746,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-mcp">
 								<MCPTabView
 									ref={mcpRef}
-									filters={mcpFilters}
+									filters={mcpQueryFilters}
 									pdfData={pdfDataFor("mcp")}
 									active={activeTab === "mcp"}
 									startTime={chartStartTime}
@@ -745,7 +764,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-team-rankings">
 								<DimensionRankingsTabView
 									ref={teamRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "team-rankings"}
 									dimension="team"
 									dimensionLabel={t("labels.team")}
@@ -761,7 +780,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-customer-rankings">
 								<DimensionRankingsTabView
 									ref={customerRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "customer-rankings"}
 									dimension="customer"
 									dimensionLabel={t("labels.customer")}
@@ -777,7 +796,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-bu-rankings">
 								<DimensionRankingsTabView
 									ref={buRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "bu-rankings"}
 									dimension="business_unit"
 									dimensionLabel={t("labels.businessUnit")}
@@ -793,7 +812,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-project-rankings">
 								<DimensionRankingsTabView
 									ref={projectRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "project-rankings"}
 									dimension="project"
 									dimensionLabel={t("labels.project")}
@@ -809,7 +828,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-user-rankings">
 								<DimensionRankingsTabView
 									ref={userRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "user-rankings"}
 									dimension="user"
 									dimensionLabel={t("labels.user")}
@@ -825,7 +844,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-virtual-key-rankings">
 								<DimensionRankingsTabView
 									ref={virtualKeyRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "virtual-key-rankings"}
 									dimension="virtual_key"
 									dimensionLabel={t("labels.virtualKey")}
@@ -840,7 +859,7 @@ export default function DashboardPage() {
 							<div id="dashboard-section-app-rankings">
 								<DimensionRankingsTabView
 									ref={appRankingsRef}
-									filters={filters}
+									filters={llmQueryFilters}
 									active={activeTab === "app-rankings"}
 									dimension="app"
 									dimensionLabel={t("labels.app")}

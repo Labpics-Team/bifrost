@@ -1,5 +1,6 @@
-import { TZDate } from "@date-fns/tz";
-import { startOfDay, startOfMonth, startOfWeek } from "date-fns";
+import { tzOffset, TZDate } from "@date-fns/tz";
+import { addDays, addMonths, addWeeks, startOfDay, startOfMonth, startOfWeek } from "date-fns";
+import { millisecondsInDay, millisecondsInMinute } from "date-fns/constants";
 import type { ParseKeys } from "i18next";
 import { getPreferredTimezone } from "@/lib/timezones";
 
@@ -16,7 +17,13 @@ export const TIME_PERIODS: { label: string; value: string; labelKey: ParseKeys<"
 
 export type TimePeriod = (typeof TIME_PERIODS)[number]["value"];
 
-const CALENDAR_PERIODS = new Set(["today", "this_week", "this_month"]);
+type CalendarPeriod = "today" | "this_week" | "this_month";
+
+/** A named period's identity in the browser cache. Only its timezone is sent to the API. */
+export interface CalendarWindowKey {
+	startsAt: number; // Unix milliseconds at the start of this window
+	timezone: string;
+}
 
 /**
  * Calendar periods (today, this week, this month) start at a wall-clock boundary,
@@ -24,8 +31,29 @@ const CALENDAR_PERIODS = new Set(["today", "this_week", "this_month"]);
  * send them with a `timezone` param (see withPeriodTimezone) so the server can
  * find that midnight.
  */
-export function isCalendarPeriod(period: string | undefined): boolean {
-	return !!period && CALENDAR_PERIODS.has(period);
+export function isCalendarPeriod(period: string | undefined): period is CalendarPeriod {
+	return period === "today" || period === "this_week" || period === "this_month";
+}
+
+function startOfCalendarPeriod(period: CalendarPeriod, timezone: string, now: Date): TZDate {
+	const zoned = new TZDate(now.getTime(), timezone);
+	const start = period === "today" ? startOfDay(zoned) : period === "this_week" ? startOfWeek(zoned, { weekStartsOn: 1 }) : startOfMonth(zoned);
+	// Use the first midnight when the clock repeats it, as the API does. Moving
+	// back by the offset difference gives the same wall time only in the old offset.
+	const priorOffset = tzOffset(timezone, new Date(start.getTime() - millisecondsInDay));
+	const repeatedMinutes = priorOffset - tzOffset(timezone, start);
+	if (repeatedMinutes > 0) {
+		const earlier = new TZDate(start.getTime() - repeatedMinutes * millisecondsInMinute, timezone);
+		if (tzOffset(timezone, earlier) === priorOffset) return earlier;
+	}
+	return start;
+}
+
+export function getCalendarPeriodWindow(period: CalendarPeriod, timezone: string, now: Date = new Date()) {
+	const start = startOfCalendarPeriod(period, timezone, now);
+	const next = period === "today" ? addDays(start, 1) : period === "this_week" ? addWeeks(start, 1) : addMonths(start, 1);
+	// Calendar addition can preserve 01:00 if this window started at a skipped midnight.
+	return { startsAt: start.getTime(), endsAt: startOfCalendarPeriod(period, timezone, next).getTime() };
 }
 
 /**
@@ -36,14 +64,7 @@ export function isCalendarPeriod(period: string | undefined): boolean {
 export function getRangeForPeriod(period: string, timezone: string = getPreferredTimezone()): { from: Date; to: Date } {
 	const to = new Date();
 	if (isCalendarPeriod(period)) {
-		const zonedNow = new TZDate(to.getTime(), timezone);
-		const start =
-			period === "today"
-				? startOfDay(zonedNow)
-				: period === "this_week"
-					? startOfWeek(zonedNow, { weekStartsOn: 1 })
-					: startOfMonth(zonedNow);
-		return { from: new Date(start.getTime()), to };
+		return { from: new Date(startOfCalendarPeriod(period, timezone, to).getTime()), to };
 	}
 	const from = new Date(to.getTime());
 	switch (period) {
@@ -73,14 +94,18 @@ export function getRangeForPeriod(period: string, timezone: string = getPreferre
  * period from the same midnight the picker shows: the user's preferred zone for
  * calendar periods, undefined for sliding periods, which do not depend on it.
  */
-export function getPeriodTimezone(period: string | undefined): string | undefined {
-	return isCalendarPeriod(period) ? getPreferredTimezone() : undefined;
+export function getPeriodTimezone(period: string | undefined, timezone?: string): string | undefined {
+	return isCalendarPeriod(period) ? (timezone ?? getPreferredTimezone()) : undefined;
 }
 
-/** Adds the period's timezone (see getPeriodTimezone) to filters sent as a JSON body. */
-export function withPeriodTimezone<T extends { period?: string }>(filters: T): T & { timezone?: string } {
-	const timezone = getPeriodTimezone(filters.period);
-	return timezone ? { ...filters, timezone } : filters;
+/** Builds the existing JSON filter body without the browser-only calendar key. */
+export function withPeriodTimezone<T extends { period?: string; calendarWindow?: CalendarWindowKey }>(
+	filters: T,
+): Omit<T, "calendarWindow"> & { timezone?: string } {
+	const timezone = getPeriodTimezone(filters.period, filters.calendarWindow?.timezone);
+	if (!filters.calendarWindow) return timezone ? { ...filters, timezone } : filters;
+	const { calendarWindow: _, ...wire } = filters;
+	return timezone ? { ...wire, timezone } : wire;
 }
 
 /** Returns unix timestamps (seconds) for the given relative period string. */
