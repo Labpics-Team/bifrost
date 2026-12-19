@@ -42,8 +42,6 @@ type UIHandler struct {
 	shellRewriter ShellRewriter
 	// basePathShells maps embedded HTML paths to their base-path-adjusted copy; nil without a base path.
 	basePathShells map[string][]byte
-	// gzipAssets holds alternate representations of this build's immutable JS/CSS.
-	gzipAssets map[string][]byte
 }
 
 // NewUIHandler creates a new UIHandler instance. shellRewriter may be nil, in
@@ -66,8 +64,6 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
 		}
-	} else {
-		h.gzipAssets = buildGzipAssets(uiContent)
 	}
 	return h
 }
@@ -136,23 +132,8 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Negotiate here, without rereading the original bytes for a gzip response.
-	if gzip := h.gzipAssets[cleanPath]; gzip != nil {
-		ctx.Response.Header.Add("Vary", "Accept-Encoding")
-		switch uiAssetEncoding(ctx.Request.Header.PeekAll("Accept-Encoding")) {
-		case "gzip":
-			ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
-			ctx.Response.Header.SetContentEncoding("gzip")
-			ctx.SetContentType(uiContentType(filepath.Ext(cleanPath)))
-			ctx.Response.SetBodyRaw(gzip)
-			return
-		case "":
-			ctx.Response.Header.Set("Cache-Control", "no-store")
-			ctx.SetStatusCode(fasthttp.StatusNotAcceptable)
-			ctx.SetContentType("text/plain; charset=utf-8")
-			ctx.SetBodyString("No acceptable content encoding")
-			return
-		}
+	if h.serveCompressedAsset(ctx, cleanPath) {
+		return
 	}
 
 	// Check if this is a static asset request (has file extension)
@@ -233,20 +214,44 @@ func uiContentType(ext string) string {
 	return "application/octet-stream"
 }
 
-// Compress the existing bundle once, so a first visit never compresses dozens
-// of chunks on the gateway's request path. The identity bytes stay in the embed.
-func buildGzipAssets(bundle fs.FS) map[string][]byte {
-	assets := make(map[string][]byte)
-	_ = fs.WalkDir(bundle, "ui/assets", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || (!strings.HasSuffix(name, ".js") && !strings.HasSuffix(name, ".css")) {
-			return nil
-		}
-		if raw, err := fs.ReadFile(bundle, name); err == nil {
-			assets[name] = fasthttp.AppendGzipBytesLevel(nil, raw, fasthttp.CompressBestSpeed)
-		}
-		return nil
-	})
-	return assets
+// The production UI build writes gzip beside the final asset bytes in a
+// private subtree. Source and dev builds without that output keep serving identity.
+func (h *UIHandler) serveCompressedAsset(ctx *fasthttp.RequestCtx, name string) bool {
+	if h.uiDevClient != nil || !strings.HasPrefix(name, "ui/assets/") {
+		return false
+	}
+	ext := filepath.Ext(name)
+	if ext != ".js" && ext != ".css" {
+		return false
+	}
+	file, err := h.uiContent.Open("ui/.compressed/" + strings.TrimPrefix(name, "ui/"))
+	if err != nil {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		_ = file.Close()
+		return false
+	}
+
+	ctx.Response.Header.Add("Vary", "Accept-Encoding")
+	switch uiAssetEncoding(ctx.Request.Header.PeekAll("Accept-Encoding")) {
+	case "gzip":
+		ctx.Response.Header.Set("Cache-Control", uiAssetCacheControl)
+		ctx.Response.Header.SetContentEncoding("gzip")
+		ctx.SetContentType(uiContentType(ext))
+		ctx.Response.SetBodyStream(file, int(info.Size()))
+		return true
+	case "":
+		_ = file.Close()
+		ctx.Response.Header.Set("Cache-Control", "no-store")
+		ctx.SetStatusCode(fasthttp.StatusNotAcceptable)
+		ctx.SetContentType("text/plain; charset=utf-8")
+		ctx.SetBodyString("No acceptable content encoding")
+		return true
+	}
+	_ = file.Close()
+	return false
 }
 
 var uiEncodingQuality = regexp.MustCompile(`^[01](\.[0-9]{0,3})?$`)

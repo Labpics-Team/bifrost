@@ -43,6 +43,10 @@ func TestUIHandler_ImmutableAssetNegotiatesGzip(t *testing.T) {
 	bundle := uiTestFS()
 	source := strings.Repeat("console.log('already built asset');\n", 200)
 	bundle["ui/assets/index-abc.js"].Data = []byte(source)
+	const representation = "ui/.compressed/assets/index-abc.js"
+	bundle[representation] = &fstest.MapFile{
+		Data: fasthttp.AppendGzipBytesLevel(nil, []byte(source), fasthttp.CompressBestSpeed),
+	}
 	h := NewUIHandler(bundle, nil, "")
 	cases := []struct {
 		name, accepted, encoding string
@@ -89,6 +93,23 @@ func TestUIHandler_ImmutableAssetNegotiatesGzip(t *testing.T) {
 			assert.Equal(t, source, string(body))
 		})
 	}
+}
+
+func TestUIHandler_CompressedAssetIsPrivateAndOptional(t *testing.T) {
+	bundle := uiTestFS()
+	bundle["ui/.compressed/assets/index-abc.js"] = &fstest.MapFile{Data: []byte("private fixture")}
+	h := NewUIHandler(bundle, nil, "")
+	hidden := serveUITest(h, "/.compressed/assets/index-abc.js")
+	assert.Equal(t, fasthttp.StatusNotFound, hidden.Response.StatusCode())
+
+	h = NewUIHandler(uiTestFS(), nil, "")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/assets/index-abc.js")
+	ctx.Request.Header.Set("Accept-Encoding", "gzip")
+	h.serveDashboard(ctx)
+	assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+	assert.Empty(t, ctx.Response.Header.ContentEncoding())
+	assert.Equal(t, "console.log(1)", string(ctx.Response.Body()))
 }
 
 // TestUIHandler_NoBasePathServesShellUnchanged pins the default: the shell is
