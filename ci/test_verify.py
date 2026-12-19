@@ -39,6 +39,13 @@ class SuiteSelectionTests(unittest.TestCase):
         for expected, paths in (
             ("dashboard", [b"ui/lib/utils/basePath.test.ts", b"ui/scripts/i18nCheck.test.ts"]),
             ("dashboard", [b".nvmrc"]),
+            ("dashboard", [b"tests/e2e/dashboard-preview/mcp-team-export.spec.ts"]),
+            ("dashboard", [b"ui/app/workspace/dashboard/page.tsx", b"tests/e2e/dashboard-preview/mcp-team-export.spec.ts"]),
+            ("gateway", [b"tests/e2e/features/dashboard/dashboard.spec.ts"]),
+            ("both", [b"tests/e2e/package-lock.json"]),
+            ("both", [b"tests/e2e/tsconfig.json"]),
+            ("both", [b"tests/e2e/dashboard-preview/playwright.config.ts", b"core/bifrost.go"]),
+            ("both", [b"tests/e2e/dashboard-preview/playwright.config.ts", b"tests/e2e/features/dashboard/dashboard.spec.ts"]),
             ("gateway", [b"core/bifrost.go"]),
             ("both", [b"ui/app/workspace/logs/page.tsx"]),
             ("both", [b"ui/app/new.tsx", b"framework/old.go"]),

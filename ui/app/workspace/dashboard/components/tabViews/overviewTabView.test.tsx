@@ -170,6 +170,32 @@ describe("Overview prioritizes its first two cards", () => {
 		vi.unstubAllGlobals();
 	});
 
+	it("shares the default model histogram with Rankings without reusing a different grouping or filter", async () => {
+		const requests: { group: string | null; team: string | null }[] = [];
+		vi.stubGlobal("fetch", async (request: Request) => {
+			const { pathname, searchParams } = new URL(request.url);
+			expect(pathname).toBe(model);
+			const group = searchParams.get("group_by");
+			const team = searchParams.get("team_ids");
+			requests.push({ group, team });
+			return Response.json({ bucket_size_seconds: 60, buckets: [], models: [team ?? group ?? "default-model"] });
+		});
+
+		const endpoint = logsApi.endpoints.getLogsModelHistogram;
+		const load = (args: Parameters<typeof endpoint.initiate>[0]) => store.dispatch(endpoint.initiate(args, { subscribe: false })).unwrap();
+
+		const filters = { period: "1h", providers: ["fixture"] };
+		const overview = await load({ filters });
+		expect(await load({ filters, groupBy: "model_provider" })).toEqual(overview);
+		expect((await load({ filters, groupBy: "model" })).models).toEqual(["model"]);
+		expect((await load({ filters: { ...filters, team_ids: ["team-a"] }, groupBy: "model_provider" })).models).toEqual(["team-a"]);
+		expect(requests).toEqual([
+			{ group: null, team: null },
+			{ group: "model", team: null },
+			{ group: null, team: "team-a" },
+		]);
+	});
+
 	it("shows the volume and starts the rest without waiting for a stalled cost", async () => {
 		await start();
 		await finish(volume);

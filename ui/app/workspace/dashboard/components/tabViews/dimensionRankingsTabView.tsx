@@ -38,18 +38,17 @@ export const DimensionRankingsTabView = forwardRef<DimensionRankingsTabViewHandl
 
 		const loadData = useCallback(async () => {
 			const { data: snapshot } = await triggerDimensionRankings(exportArg, true);
-			// The mounted view only holds the capped result for these exact filters.
-			if (snapshot === undefined && data === undefined) throw new Error("Dashboard rankings are unavailable");
-			setExportData(snapshot ?? null);
-		}, [data, exportArg, triggerDimensionRankings]);
+			if (snapshot === undefined) throw new Error("Dashboard rankings are unavailable");
+			setExportData(snapshot);
+		}, [exportArg, triggerDimensionRankings]);
 
 		useImperativeHandle(
 			ref,
 			() => ({
-				getData: () => ({ [dataKey]: exportData ?? data ?? null }),
+				getData: () => ({ [dataKey]: exportData }),
 				loadData,
 			}),
-			[data, exportData, dataKey, loadData],
+			[exportData, dataKey, loadData],
 		);
 
 		return (

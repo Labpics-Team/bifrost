@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
+	BATCH_PAGE_SIZE,
 	DEFAULT_MAX_EXPORT_LIMIT,
 	calculateExportTargetCount,
 	collectLogsInBatches,
@@ -80,6 +81,7 @@ export function LogsExportDialog({
 	}, [open, isExporting]);
 
 	const activeFilters = useMemo(() => formatActiveFiltersSummary(filters), [filters]);
+	const allEntriesEstimate = grouped ? undefined : totalLogs;
 
 	const handleCancel = () => {
 		if (isExporting) {
@@ -111,38 +113,34 @@ export function LogsExportDialog({
 			toast.error(t("logs.export.toastInvalidMax"));
 			return;
 		}
-		const targetTotal = calculateExportTargetCount(totalLogs, userCap);
-
-		if (targetTotal === 0 || totalLogs === 0) {
-			toast.info(t("logs.export.toastNoMatch"));
-			return;
-		}
-
 		const runId = ++exportRunRef.current;
 		const isRunCancelled = () => exportRunRef.current !== runId;
 
 		setIsExporting(true);
-		setProgress({ current: 0, total: targetTotal });
+		setProgress(null);
 
 		const exportFilters = normalizeExportFilters(filters);
+		const fetchPage = (offset: number, limit: number) =>
+			triggerGetLogs({
+				filters: exportFilters,
+				pagination: {
+					limit,
+					offset,
+					sort_by: (sortBy as "timestamp" | "latency" | "tokens" | "cost") || "timestamp",
+					order: (order as "asc" | "desc") || "desc",
+				},
+			}).unwrap();
 
 		try {
+			// Grouping changes how the table presents records, not which records match.
+			// Take the count from the same ungrouped request that supplies the first page.
+			const cap = calculateExportTargetCount(DEFAULT_MAX_EXPORT_LIMIT, userCap);
+			const first = await fetchPage(0, Math.min(BATCH_PAGE_SIZE, cap));
+			if (isRunCancelled()) return;
+			const targetTotal = calculateExportTargetCount(first.stats.total_requests, cap);
 			const collectedLogs = await collectLogsInBatches({
 				targetTotal,
-				fetchBatch: async (offset, limit) => {
-					const result = await triggerGetLogs({
-						filters: exportFilters,
-						pagination: {
-							limit,
-							offset,
-							sort_by: (sortBy as "timestamp" | "latency" | "tokens" | "cost") || "timestamp",
-							order: (order as "asc" | "desc") || "desc",
-						},
-						rootsOnly: grouped,
-						groupSessions: grouped,
-					}).unwrap();
-					return result.logs ?? [];
-				},
+				fetchBatch: async (offset, limit) => (offset === 0 ? first : await fetchPage(offset, limit)).logs ?? [],
 				onProgress: (current, total) => {
 					if (!isRunCancelled()) {
 						setProgress({ current, total });
@@ -221,9 +219,11 @@ export function LogsExportDialog({
 								)}
 							>
 								<span className="font-medium">{t("logs.export.allEntries")}</span>
-								<span className="text-muted-foreground text-xs">
-									{t("logs.export.totalCount", { total: totalLogs.toLocaleString(getLocale()) })}
-								</span>
+								{allEntriesEstimate !== undefined && (
+									<span className="text-muted-foreground text-xs">
+										{t("logs.export.totalCount", { total: allEntriesEstimate.toLocaleString(getLocale()) })}
+									</span>
+								)}
 							</button>
 						</div>
 					</div>
@@ -241,7 +241,7 @@ export function LogsExportDialog({
 								max="10000"
 								disabled={isExporting}
 								placeholder={t("logs.export.defaultMax", {
-									value: Math.min(DEFAULT_MAX_EXPORT_LIMIT, totalLogs || DEFAULT_MAX_EXPORT_LIMIT).toLocaleString(getLocale()),
+									value: Math.min(DEFAULT_MAX_EXPORT_LIMIT, allEntriesEstimate || DEFAULT_MAX_EXPORT_LIMIT).toLocaleString(getLocale()),
 								})}
 								value={exportMaxLimit}
 								onChange={(e) => setExportMaxLimit(e.target.value)}

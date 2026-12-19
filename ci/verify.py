@@ -335,7 +335,14 @@ def prepare_cache(root, manifest):
 def suite_for(paths):
     if not paths or any(path.startswith((b".github/", b"ci/")) for path in paths):
         return "both"
-    dashboard = {path for path in paths if path.startswith(b"ui/") or path == b".nvmrc"}
+    # These inputs belong to both the preview and full Playwright suites.
+    shared_e2e = (b"tests/e2e/package.json", b"tests/e2e/package-lock.json", b"tests/e2e/.npmrc", b"tests/e2e/tsconfig.json")
+    if any(path in shared_e2e for path in paths):
+        return "both"
+    dashboard = {
+        path for path in paths
+        if path.startswith((b"ui/", b"tests/e2e/dashboard-preview/")) or path == b".nvmrc"
+    }
     if not dashboard:
         return "gateway"
     # TestWarpLogsPageParamsMatchTheLogsPage reads the dashboard source directly.
