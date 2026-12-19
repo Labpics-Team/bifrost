@@ -5,6 +5,7 @@ import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { Provider } from "react-redux";
 import { expect, test, vi } from "vitest";
+import type { DashboardData } from "../../utils/exportUtils";
 import { DimensionRankingsTabView, type DimensionRankingsTabViewHandle } from "./dimensionRankingsTabView";
 import { ModelRankingsTabView, type ModelRankingsTabViewHandle } from "./modelRankingsTabView";
 
@@ -54,34 +55,35 @@ test.each(["team", "model"] as const)(
 		});
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 		vi.stubGlobal("fetch", tracked);
+		const render = (report?: Partial<DashboardData>) => root.render(
+			<Provider store={store}>
+				{kind === "team" ? (
+					<DimensionRankingsTabView
+						ref={team}
+						active
+						filters={filters}
+						pdfRankings={report?.teamRankingsData}
+						dimension="team"
+						dimensionLabel="Team"
+						testIdPrefix="fixture"
+						dataKey="teamRankingsData"
+					/>
+				) : (
+					<ModelRankingsTabView
+						ref={models}
+						active
+						filters={filters}
+						pdfData={report}
+						startTime={0}
+						endTime={1000}
+						groupBy="model_provider"
+						onGroupByChange={() => {}}
+					/>
+				)}
+			</Provider>,
+		);
 		try {
-			await act(async () =>
-				root.render(
-					<Provider store={store}>
-						{kind === "team" ? (
-							<DimensionRankingsTabView
-								ref={team}
-								active
-								filters={filters}
-								dimension="team"
-								dimensionLabel="Team"
-								testIdPrefix="fixture"
-								dataKey="teamRankingsData"
-							/>
-						) : (
-							<ModelRankingsTabView
-								ref={models}
-								active
-								filters={filters}
-								startTime={0}
-								endTime={1000}
-								groupBy="model_provider"
-								onGroupByChange={() => {}}
-							/>
-						)}
-					</Provider>,
-				),
-			);
+			await act(async () => render());
 			const capped =
 				kind === "team"
 					? logsApi.endpoints.getDimensionRankings.select({ filters, dimension: "team", limit: 100 })
@@ -89,16 +91,21 @@ test.each(["team", "model"] as const)(
 			await act(async () => vi.waitFor(() => expect(capped(store.getState()).data?.rankings).toHaveLength(100)));
 			expect(target.textContent).toBe("100");
 			await act(async () => {
-				await expect(handle.current!.loadData()).rejects.toThrow();
+				await expect(handle.current!.loadData(filters, "pdf")).rejects.toThrow();
 			});
-			expect(handle.current!.getData()[key]).toBeNull();
 			expect(target.textContent).toBe("100");
 
 			fullAvailable = true;
+			let report: Partial<DashboardData> | undefined;
 			await act(async () => {
-				await handle.current!.loadData();
+				report = await handle.current!.loadData(filters, "pdf");
 			});
-			expect(handle.current!.getData()[key]).toEqual({ rankings });
+			expect(report?.[key]).toEqual({ rankings });
+			expect(target.textContent).toBe("100");
+			await act(async () => render(report));
+			expect(target.textContent).toBe("101");
+			await act(async () => render());
+			expect(target.textContent).toBe("100");
 			expect(fullReads).toBe(2);
 		} finally {
 			await act(async () => {

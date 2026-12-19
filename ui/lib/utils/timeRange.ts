@@ -48,22 +48,22 @@ export function getRangeForPeriod(period: string, timezone: string = getPreferre
 	const from = new Date(to.getTime());
 	switch (period) {
 		case "1h":
-			from.setHours(from.getHours() - 1);
+			from.setUTCHours(from.getUTCHours() - 1);
 			break;
 		case "6h":
-			from.setHours(from.getHours() - 6);
+			from.setUTCHours(from.getUTCHours() - 6);
 			break;
 		case "24h":
-			from.setHours(from.getHours() - 24);
+			from.setUTCHours(from.getUTCHours() - 24);
 			break;
 		case "7d":
-			from.setDate(from.getDate() - 7);
+			from.setUTCDate(from.getUTCDate() - 7);
 			break;
 		case "30d":
-			from.setDate(from.getDate() - 30);
+			from.setUTCDate(from.getUTCDate() - 30);
 			break;
 		default:
-			from.setHours(from.getHours() - 1);
+			from.setUTCHours(from.getUTCHours() - 1);
 	}
 	return { from, to };
 }

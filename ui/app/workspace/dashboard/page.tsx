@@ -23,7 +23,15 @@ import { type MCPTabViewHandle, MCPTabView } from "./components/tabViews/mcpTabV
 import { type ModelRankingsTabViewHandle, ModelRankingsTabView } from "./components/tabViews/modelRankingsTabView";
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import { type ProviderUsageTabViewHandle, ProviderUsageTabView } from "./components/tabViews/providerUsageTabView";
-import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
+import {
+	type DashboardData,
+	type DashboardDataLoader,
+	type DashboardExportFormat,
+	type DashboardTab,
+	type ExportTab,
+	DASHBOARD_EXPORT_TABS,
+	getRollingExportBounds,
+} from "./utils/exportUtils";
 
 const toChartType = (value: string): ChartType => (value === "line" ? "line" : "bar");
 
@@ -237,93 +245,72 @@ export default function DashboardPage() {
 	const virtualKeyRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const appRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 
-	const allRefs = [
-		overviewRef,
-		providerRef,
-		mcpRef,
-		modelRankingsRef,
-		teamRankingsRef,
-		customerRankingsRef,
-		buRankingsRef,
-		projectRankingsRef,
-		userRankingsRef,
-		virtualKeyRankingsRef,
-		appRankingsRef,
-	];
+	const [pendingExport, setPendingExport] = useState<{
+		scope: ExportTab;
+		format: DashboardExportFormat;
+		selection: typeof exportSelection;
+		data?: Partial<DashboardData>;
+		bounds?: ReturnType<typeof getRollingExportBounds>;
+	} | null>(null);
+	const exportState = pendingExport?.selection === exportSelection ? pendingExport : null;
+	const exportingAll = exportState?.scope === "all";
+	const pdfDataFor = (tab: DashboardTab) => exportState?.format === "pdf" && (exportingAll || exportState.scope === tab)
+		? exportState.data
+		: undefined;
+	const pdfBounds = exportState?.format === "pdf" && exportState.data ? exportState.bounds : undefined;
+	const chartStartTime = pdfBounds ? Date.parse(pdfBounds.start_time) / 1000 : urlState.start_time;
+	const chartEndTime = pdfBounds ? Date.parse(pdfBounds.end_time) / 1000 : urlState.end_time;
 
-	const getDashboardData = useCallback((): DashboardData => {
-		const merged: Partial<DashboardData> = {};
-		for (const r of allRefs) {
-			if (r.current) Object.assign(merged, r.current.getData());
-		}
-		return {
-			histogramData: null,
-			tokenData: null,
-			costData: null,
-			modelData: null,
-			latencyData: null,
-			providerCostData: null,
-			providerTokenData: null,
-			providerLatencyData: null,
-			rankingsData: null,
-			teamRankingsData: null,
-			customerRankingsData: null,
-			buRankingsData: null,
-			projectRankingsData: null,
-			userRankingsData: null,
-			virtualKeyRankingsData: null,
-			appRankingsData: null,
-			mcpHistogramData: null,
-			mcpCostData: null,
-			mcpTopToolsData: null,
-			...merged,
-		};
-	}, []);
-
-	// Which scope the in-flight export covers; null when not exporting.
-	// "all" force-mounts every tab, a single tab exports only what is open.
-	const [exportScope, setExportScope] = useState<ExportTab | null>(null);
-	const exportingAll = exportScope === "all";
-	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
-	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
-
-	const handlePreloadData = useCallback(async (scope: ExportTab) => {
+	const handlePreloadData = useCallback(async (scope: ExportTab, format: DashboardExportFormat) => {
 		const requested = committedSelection.current;
 		const verifySelection = () => {
 			if (committedSelection.current !== requested) throw new Error("Dashboard selection changed during export");
 		};
-		// For an all-tabs export, force-mount every tab before loading: Radix
-		// unmounts inactive TabsContent, so an inactive tab view has no ref yet
-		// and would never load its export snapshot - the report would only cover
-		// the tab that happened to be open. A single-tab export deliberately
-		// skips this, so only the open tab's data reaches the export.
-		setExportScope(scope);
+		const bounds = getRollingExportBounds(filters.period);
+		const reportFilters = { ...filters, ...bounds };
+		const reportMcpFilters = { ...mcpFilters, ...bounds };
+		const exportState = { scope, format, selection: requested, bounds };
+
+		// Mount the loaders for hidden tabs without subscribing their live charts.
+		setPendingExport(exportState);
 		await nextFrames();
 		verifySelection();
 
-		const refsByTab: Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>> = {
-			overview: overviewRef,
-			"provider-usage": providerRef,
-			mcp: mcpRef,
-			rankings: modelRankingsRef,
-			"team-rankings": teamRankingsRef,
-			"customer-rankings": customerRankingsRef,
-			"bu-rankings": buRankingsRef,
-			"project-rankings": projectRankingsRef,
-			"user-rankings": userRankingsRef,
-			"virtual-key-rankings": virtualKeyRankingsRef,
-			"app-rankings": appRankingsRef,
+		function read<Filters>(ref: RefObject<DashboardDataLoader<Filters> | null>, selection: Filters) {
+			if (!ref.current) return Promise.reject(new Error("Dashboard export tab is unavailable"));
+			return ref.current.loadData(selection, format);
+		}
+		const readByTab: Record<DashboardTab, () => Promise<Partial<DashboardData>>> = {
+			overview: () => read(overviewRef, reportFilters),
+			"provider-usage": () => read(providerRef, reportFilters),
+			mcp: () => read(mcpRef, reportMcpFilters),
+			rankings: () => read(modelRankingsRef, reportFilters),
+			"team-rankings": () => read(teamRankingsRef, reportFilters),
+			"customer-rankings": () => read(customerRankingsRef, reportFilters),
+			"bu-rankings": () => read(buRankingsRef, reportFilters),
+			"project-rankings": () => read(projectRankingsRef, reportFilters),
+			"user-rankings": () => read(userRankingsRef, reportFilters),
+			"virtual-key-rankings": () => read(virtualKeyRankingsRef, reportFilters),
+			"app-rankings": () => read(appRankingsRef, reportFilters),
 		};
-
-		const refs = scope === "all" ? allRefs : [refsByTab[scope]];
-		await Promise.all(refs.map((r) => r.current?.loadData()));
-
-		// Let the loaded snapshots commit before the caller reads getData() or
-		// captures the DOM.
-		await nextFrames();
+		const readers = scope === "all" ? Object.values(readByTab) : [readByTab[scope]];
+		const results = await Promise.allSettled(readers.map((read) => read()));
 		verifySelection();
-		return verifySelection;
-	}, []);
+
+		const data: Partial<DashboardData> = {};
+		for (const result of results) {
+			if (result.status === "rejected") throw result.reason;
+			Object.assign(data, result.value);
+		}
+		if (format === "pdf") {
+			setPendingExport({ ...exportState, data });
+			await nextFrames();
+			verifySelection();
+		}
+		return { data, verifySelection };
+	}, [filters, mcpFilters]);
+
+	const handleCsvExport = useCallback((scope: ExportTab) => handlePreloadData(scope, "csv"), [handlePreloadData]);
 
 	// Tab change handler
 	const handleTabChange = useCallback(
@@ -463,7 +450,7 @@ export default function DashboardPage() {
 		async (scope: ExportTab) => {
 			// Enters export mode, force-mounts the scoped tabs and waits for the
 			// loaded snapshots to render.
-			const verifySelection = await handlePreloadData(scope);
+			const { verifySelection } = await handlePreloadData(scope, "pdf");
 
 			// Only an all-tabs export has hidden sections to reveal; a single-tab
 			// export captures the section already on screen.
@@ -507,7 +494,7 @@ export default function DashboardPage() {
 		}
 		hiddenTabsRef.current = [];
 
-		setExportScope(null);
+		setPendingExport(null);
 	}, []);
 
 	// The MCP sidebar writes its own scope; LLM-only selections remain when returning to an LLM tab.
@@ -530,6 +517,9 @@ export default function DashboardPage() {
 	}, [setUrlState]);
 
 	const activeTab = (urlState.tab || "overview") as DashboardTab;
+	const exportMountProps = (tab: DashboardTab) => exportingAll
+		? { forceMount: true as const, ...(tab !== activeTab ? { hidden: true } : {}) }
+		: {};
 	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery(
 		{ dimensions: ["tool_names", "server_labels"] },
 		{ skip: activeTab !== "mcp" },
@@ -597,9 +587,8 @@ export default function DashboardPage() {
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-2 lg:ml-auto">
 								<ExportPopover
-									getData={getDashboardData}
 									activeTab={activeTab}
-									onPreloadData={handlePreloadData}
+									onCsvExport={handleCsvExport}
 									onPdfExport={handlePdfExport}
 									onExportDone={handleExportDone}
 								/>
@@ -654,15 +643,16 @@ export default function DashboardPage() {
 							</div>
 						</div>
 						{/* Overview Tab */}
-						<TabsContent value="overview" key={"overview:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="overview" key={"overview:" + dataKey} {...exportMountProps("overview")}>
 							<div id="dashboard-section-overview">
-								<DeferDashboardPlots.Provider value={!isExportingTab("overview")}>
+								<DeferDashboardPlots.Provider value={!pdfDataFor("overview")}>
 									<OverviewTabView
 										ref={overviewRef}
 										filters={filters}
-										active={activeTab === "overview" || exportingAll}
-										startTime={urlState.start_time}
-										endTime={urlState.end_time}
+										pdfData={pdfDataFor("overview")}
+										active={activeTab === "overview"}
+										startTime={chartStartTime}
+										endTime={chartEndTime}
 										volumeChartType={toChartType(urlState.volume_chart)}
 										tokenChartType={toChartType(urlState.token_chart)}
 										costChartType={toChartType(urlState.cost_chart)}
@@ -687,14 +677,15 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Provider Usage Tab */}
-						<TabsContent value="provider-usage" key={"provider-usage:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="provider-usage" key={"provider-usage:" + dataKey} {...exportMountProps("provider-usage")}>
 							<div id="dashboard-section-provider-usage">
 								<ProviderUsageTabView
 									ref={providerRef}
 									filters={filters}
-									active={activeTab === "provider-usage" || exportingAll}
-									startTime={urlState.start_time}
-									endTime={urlState.end_time}
+									pdfData={pdfDataFor("provider-usage")}
+									active={activeTab === "provider-usage"}
+									startTime={chartStartTime}
+									endTime={chartEndTime}
 									providerCostChartType={toChartType(urlState.provider_cost_chart)}
 									providerTokenChartType={toChartType(urlState.provider_token_chart)}
 									providerLatencyChartType={toChartType(urlState.provider_latency_chart)}
@@ -716,15 +707,15 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Model Rankings Tab */}
-						<TabsContent value="rankings" key={"rankings:" + rankingKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="rankings" key={"rankings:" + rankingKey} {...exportMountProps("rankings")}>
 							<div id="dashboard-section-rankings">
 								<ModelRankingsTabView
 									ref={modelRankingsRef}
 									filters={filters}
-									active={activeTab === "rankings" || exportingAll}
-									startTime={urlState.start_time}
-									endTime={urlState.end_time}
-									pdfMode={isExportingTab("rankings")}
+									active={activeTab === "rankings"}
+									startTime={chartStartTime}
+									endTime={chartEndTime}
+									pdfData={pdfDataFor("rankings")}
 									groupBy={urlState.model_group_by === "model" ? "model" : "model_provider"}
 									onGroupByChange={handleModelGroupByChange}
 								/>
@@ -732,14 +723,15 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* MCP Tab */}
-						<TabsContent value="mcp" key={"mcp:" + mcpKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="mcp" key={"mcp:" + mcpKey} {...exportMountProps("mcp")}>
 							<div id="dashboard-section-mcp">
 								<MCPTabView
 									ref={mcpRef}
 									filters={mcpFilters}
-									active={activeTab === "mcp" || exportingAll}
-									startTime={urlState.start_time}
-									endTime={urlState.end_time}
+									pdfData={pdfDataFor("mcp")}
+									active={activeTab === "mcp"}
+									startTime={chartStartTime}
+									endTime={chartEndTime}
 									mcpVolumeChartType={toChartType(urlState.mcp_volume_chart)}
 									mcpCostChartType={toChartType(urlState.mcp_cost_chart)}
 									onMcpVolumeChartToggle={handleMcpVolumeChartToggle}
@@ -749,112 +741,112 @@ export default function DashboardPage() {
 						</TabsContent>
 
 						{/* Team Rankings Tab */}
-						<TabsContent value="team-rankings" key={"team-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="team-rankings" key={"team-rankings:" + dataKey} {...exportMountProps("team-rankings")}>
 							<div id="dashboard-section-team-rankings">
 								<DimensionRankingsTabView
 									ref={teamRankingsRef}
 									filters={filters}
-									active={activeTab === "team-rankings" || exportingAll}
+									active={activeTab === "team-rankings"}
 									dimension="team"
 									dimensionLabel={t("labels.team")}
 									testIdPrefix="dashboard-team-rankings"
 									dataKey="teamRankingsData"
-									pdfMode={isExportingTab("team-rankings")}
+									pdfRankings={pdfDataFor("team-rankings")?.teamRankingsData}
 								/>
 							</div>
 						</TabsContent>
 
 						{/* Customer Rankings Tab */}
-						<TabsContent value="customer-rankings" key={"customer-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="customer-rankings" key={"customer-rankings:" + dataKey} {...exportMountProps("customer-rankings")}>
 							<div id="dashboard-section-customer-rankings">
 								<DimensionRankingsTabView
 									ref={customerRankingsRef}
 									filters={filters}
-									active={activeTab === "customer-rankings" || exportingAll}
+									active={activeTab === "customer-rankings"}
 									dimension="customer"
 									dimensionLabel={t("labels.customer")}
 									testIdPrefix="dashboard-customer-rankings"
 									dataKey="customerRankingsData"
-									pdfMode={isExportingTab("customer-rankings")}
+									pdfRankings={pdfDataFor("customer-rankings")?.customerRankingsData}
 								/>
 							</div>
 						</TabsContent>
 
 						{/* Business Unit Rankings Tab */}
-						<TabsContent value="bu-rankings" key={"bu-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="bu-rankings" key={"bu-rankings:" + dataKey} {...exportMountProps("bu-rankings")}>
 							<div id="dashboard-section-bu-rankings">
 								<DimensionRankingsTabView
 									ref={buRankingsRef}
 									filters={filters}
-									active={activeTab === "bu-rankings" || exportingAll}
+									active={activeTab === "bu-rankings"}
 									dimension="business_unit"
 									dimensionLabel={t("labels.businessUnit")}
 									testIdPrefix="dashboard-bu-rankings"
 									dataKey="buRankingsData"
-									pdfMode={isExportingTab("bu-rankings")}
+									pdfRankings={pdfDataFor("bu-rankings")?.buRankingsData}
 								/>
 							</div>
 						</TabsContent>
 
 						{/* Project Rankings Tab */}
-						<TabsContent value="project-rankings" key={"project-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="project-rankings" key={"project-rankings:" + dataKey} {...exportMountProps("project-rankings")}>
 							<div id="dashboard-section-project-rankings">
 								<DimensionRankingsTabView
 									ref={projectRankingsRef}
 									filters={filters}
-									active={activeTab === "project-rankings" || exportingAll}
+									active={activeTab === "project-rankings"}
 									dimension="project"
 									dimensionLabel={t("labels.project")}
 									testIdPrefix="dashboard-project-rankings"
 									dataKey="projectRankingsData"
-									pdfMode={isExportingTab("project-rankings")}
+									pdfRankings={pdfDataFor("project-rankings")?.projectRankingsData}
 								/>
 							</div>
 						</TabsContent>
 
 						{/* User Rankings Tab */}
-						<TabsContent value="user-rankings" key={"user-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="user-rankings" key={"user-rankings:" + dataKey} {...exportMountProps("user-rankings")}>
 							<div id="dashboard-section-user-rankings">
 								<DimensionRankingsTabView
 									ref={userRankingsRef}
 									filters={filters}
-									active={activeTab === "user-rankings" || exportingAll}
+									active={activeTab === "user-rankings"}
 									dimension="user"
 									dimensionLabel={t("labels.user")}
 									testIdPrefix="dashboard-user-rankings"
 									dataKey="userRankingsData"
-									pdfMode={isExportingTab("user-rankings")}
+									pdfRankings={pdfDataFor("user-rankings")?.userRankingsData}
 								/>
 							</div>
 						</TabsContent>
 
 						{/* Virtual Key Rankings Tab */}
-						<TabsContent value="virtual-key-rankings" key={"virtual-key-rankings:" + dataKey} {...(exportingAll && { forceMount: true })}>
+						<TabsContent value="virtual-key-rankings" key={"virtual-key-rankings:" + dataKey} {...exportMountProps("virtual-key-rankings")}>
 							<div id="dashboard-section-virtual-key-rankings">
 								<DimensionRankingsTabView
 									ref={virtualKeyRankingsRef}
 									filters={filters}
-									active={activeTab === "virtual-key-rankings" || exportingAll}
+									active={activeTab === "virtual-key-rankings"}
 									dimension="virtual_key"
 									dimensionLabel={t("labels.virtualKey")}
 									testIdPrefix="dashboard-virtual-key-rankings"
 									dataKey="virtualKeyRankingsData"
-									pdfMode={isExportingTab("virtual-key-rankings")}
+									pdfRankings={pdfDataFor("virtual-key-rankings")?.virtualKeyRankingsData}
 								/>
 							</div>
 						</TabsContent>
 						{/* App Rankings Tab */}
-						<TabsContent value="app-rankings" key={"app-rankings:" + dataKey} {...(isExportingTab("app-rankings") && { forceMount: true })}>
+						<TabsContent value="app-rankings" key={"app-rankings:" + dataKey} {...exportMountProps("app-rankings")}>
 							<div id="dashboard-section-app-rankings">
 								<DimensionRankingsTabView
 									ref={appRankingsRef}
 									filters={filters}
-									active={activeTab === "app-rankings" || isExportingTab("app-rankings")}
+									active={activeTab === "app-rankings"}
 									dimension="app"
 									dimensionLabel={t("labels.app")}
 									testIdPrefix="dashboard-app-rankings"
 									dataKey="appRankingsData"
-									pdfMode={isExportingTab("app-rankings")}
+									pdfRankings={pdfDataFor("app-rankings")?.appRankingsData}
 								/>
 							</div>
 						</TabsContent>

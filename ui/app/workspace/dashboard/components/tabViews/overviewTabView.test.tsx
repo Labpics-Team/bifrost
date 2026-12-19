@@ -23,6 +23,7 @@ const throughput = "/api/logs/histogram/throughput";
 const stats = "/api/logs/stats";
 const requestPaths = [volume, cost, tokens, model, latency, throughput, stats];
 const ts = "2026-01-15T11:30:00Z";
+const filters = { period: "1h", providers: ["fixture"] };
 const body: Record<string, unknown> = {
 	[volume]: { bucket_size_seconds: 60, buckets: [{ timestamp: ts, count: 41, success: 36, error: 3, cancelled: 2 }] },
 	[cost]: { bucket_size_seconds: 60, models: ["fixture"], buckets: [{ timestamp: ts, total_cost: 1.53, by_model: { fixture: 1.53 } }] },
@@ -69,7 +70,7 @@ function render() {
 				<OverviewTabView
 					ref={ref}
 					active
-					filters={{ period: "1h", providers: ["fixture"] }}
+					filters={filters}
 					startTime={Date.parse(ts)}
 					endTime={Date.parse(ts) + 60_000}
 					volumeChartType="bar"
@@ -262,7 +263,7 @@ describe("Overview prioritizes its first two cards", () => {
 		await start();
 		let result!: Promise<boolean>;
 		await act(async () => {
-			result = ref.current!.loadData().then(() => true, () => false);
+			result = ref.current!.loadData(filters, "pdf").then(() => true, () => false);
 		});
 		await act(async () => {
 			for (const path of requestPaths) {
@@ -278,24 +279,24 @@ describe("Overview prioritizes its first two cards", () => {
 
 	it("exports every dataset without requiring a first render of the detail charts", async () => {
 		await start();
-		let exporting: Promise<void> | undefined;
+		let exporting: ReturnType<OverviewTabViewHandle["loadData"]> | undefined;
 		await act(async () => {
-			exporting = ref.current?.loadData();
+			exporting = ref.current?.loadData(filters, "pdf");
 		});
 		expectAllRequested();
 		await act(async () => {
 			for (const path of requestPaths) resolve(path);
 			await exporting;
 		});
-		// The export caller waits two animation frames for the query subscriptions to commit.
-		await act(async () => new Promise<void>((ready) => requestAnimationFrame(() => requestAnimationFrame(() => ready()))));
 		expectAllRequested();
-		expect(ref.current?.getData()).toEqual({
+		expect(await exporting).toEqual({
 			histogramData: body[volume],
 			costData: body[cost],
 			tokenData: body[tokens],
 			modelData: body[model],
 			latencyData: body[latency],
+			throughputData: body[throughput],
+			logsStats: body[stats],
 		});
 	});
 	it("keeps a rolling snapshot immediate and refreshes it once when returning after it ages", async () => {
