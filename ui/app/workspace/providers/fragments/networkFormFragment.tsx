@@ -14,6 +14,7 @@ import { networkOnlyFormSchema, type SecretVar, type NetworkOnlyFormSchema } fro
 import {
 	clearUnrestorableMaskedHeaders,
 	headerSecretVarsEqual,
+	toEnvRefString,
 	toExtraHeadersPayload,
 	toOptionalSecretVarPayload,
 	toSecretVarFormValue,
@@ -22,8 +23,8 @@ import {
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { TFunction } from "i18next";
-import { useEffect, useMemo } from "react";
-import { useForm, type Resolver } from "react-hook-form";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useForm, type DeepPartial, type Resolver, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { buildProviderUpdatePayload } from "../views/utils";
@@ -72,7 +73,66 @@ const secondsToHumanReadable = (seconds: number, t: TFunction<"models">) => {
 	return parts.join(" ");
 };
 
+type NetworkFields = Partial<NonNullable<NetworkOnlyFormSchema["network_config"]>>;
+
+function changedNetworkFields(draft?: DeepPartial<NetworkFields>, baseline?: DeepPartial<NetworkFields>): (keyof NetworkFields)[] {
+	const keys = new Set([...Object.keys(draft ?? {}), ...Object.keys(baseline ?? {})] as (keyof NetworkFields)[]);
+	return [...keys].filter((key) => {
+		if (key === "extra_headers") return !headerSecretVarsEqual(draft?.extra_headers, baseline?.extra_headers);
+		if (key === "ca_cert_pem") return toEnvRefString(draft?.ca_cert_pem) !== toEnvRefString(baseline?.ca_cert_pem);
+		return !Object.is(draft?.[key], baseline?.[key]);
+	});
+}
+
+function rebaseHeaderEdits(
+	draft: Record<string, SecretVar> = {},
+	editedFrom: Record<string, SecretVar> = {},
+	snapshot: Record<string, SecretVar> = {},
+): Record<string, SecretVar> {
+	const changedNames = new Set(
+		[...new Set([...Object.keys(draft), ...Object.keys(editedFrom)])]
+			.filter((name) => Object.hasOwn(draft, name) !== Object.hasOwn(editedFrom, name) ||
+				toEnvRefString(draft[name]) !== toEnvRefString(editedFrom[name]))
+			.map((name) => name.toLowerCase()),
+	);
+	return Object.fromEntries([
+		...Object.entries(snapshot).filter(([name]) => !changedNames.has(name.toLowerCase())),
+		...Object.entries(draft).filter(([name]) => changedNames.has(name.toLowerCase())),
+	]);
+}
+
+function networkFormValues(config: ModelProvider["network_config"]): NetworkOnlyFormSchema {
+	return {
+		network_config: {
+			base_url: config?.base_url || undefined,
+			extra_headers: toSecretVarMapFormValue(
+				config?.extra_headers_secret_vars ?? config?.extra_headers,
+			),
+			default_request_timeout_in_seconds:
+				config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
+			max_retries: config?.max_retries ?? DefaultNetworkConfig.max_retries,
+			retry_backoff_initial: config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
+			retry_backoff_max: config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
+			insecure_skip_verify: config?.insecure_skip_verify ?? DefaultNetworkConfig.insecure_skip_verify,
+			ca_cert_pem: toSecretVarFormValue(config?.ca_cert_pem as SecretVar | string | undefined),
+			stream_idle_timeout_in_seconds:
+				config?.stream_idle_timeout_in_seconds ?? DefaultNetworkConfig.stream_idle_timeout_in_seconds,
+			keep_alive_timeout_in_seconds:
+				config?.keep_alive_timeout_in_seconds ?? DefaultNetworkConfig.keep_alive_timeout_in_seconds,
+			max_conns_per_host: config?.max_conns_per_host ?? DefaultNetworkConfig.max_conns_per_host,
+			enforce_http2: config?.enforce_http2 ?? DefaultNetworkConfig.enforce_http2,
+			http2_ping_interval_in_seconds:
+				config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
+			allow_private_network: config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
+		},
+	};
+}
+
 export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
+	return <ProviderNetworkForm key={provider.name} provider={provider} />;
+}
+
+function ProviderNetworkForm({ provider }: NetworkFormFragmentProps) {
 	const { t } = useTranslation("models");
 	const dispatch = useAppDispatch();
 	const hasUpdateProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
@@ -83,39 +143,40 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 		[provider.network_config?.extra_headers],
 	);
 
+	const networkValues = useMemo(() => networkFormValues(provider.network_config), [provider.network_config]);
+	const lastSnapshot = useRef(networkValues.network_config);
 	const form = useForm<NetworkOnlyFormSchema, any, NetworkOnlyFormSchema>({
 		resolver: zodResolver(networkOnlyFormSchema) as Resolver<NetworkOnlyFormSchema, any, NetworkOnlyFormSchema>,
 		mode: "onChange",
 		reValidateMode: "onChange",
-		defaultValues: {
-			network_config: {
-				base_url: provider.network_config?.base_url || undefined,
-				extra_headers: toSecretVarMapFormValue(
-					provider.network_config?.extra_headers_secret_vars ?? provider.network_config?.extra_headers,
-				),
-				default_request_timeout_in_seconds:
-					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
-				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
-				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
-				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
-				insecure_skip_verify: provider.network_config?.insecure_skip_verify ?? DefaultNetworkConfig.insecure_skip_verify,
-				ca_cert_pem: toSecretVarFormValue(provider.network_config?.ca_cert_pem as SecretVar | string | undefined),
-				stream_idle_timeout_in_seconds:
-					provider.network_config?.stream_idle_timeout_in_seconds ?? DefaultNetworkConfig.stream_idle_timeout_in_seconds,
-				keep_alive_timeout_in_seconds:
-					provider.network_config?.keep_alive_timeout_in_seconds ?? DefaultNetworkConfig.keep_alive_timeout_in_seconds,
-				max_conns_per_host: provider.network_config?.max_conns_per_host ?? DefaultNetworkConfig.max_conns_per_host,
-				enforce_http2: provider.network_config?.enforce_http2 ?? DefaultNetworkConfig.enforce_http2,
-				http2_ping_interval_in_seconds:
-					provider.network_config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
-				allow_private_network: provider.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
-			},
-		},
+		defaultValues: networkValues,
 	});
 
-	const watchedHeaders = form.watch("network_config.extra_headers");
-	const defaultHeaders = form.formState.defaultValues?.network_config?.extra_headers as Record<string, SecretVar> | undefined;
-	const isDirty = form.formState.isDirty || !headerSecretVarsEqual(watchedHeaders, defaultHeaders);
+	const { getValues, reset, setValue, trigger } = form;
+	const draftValues = useWatch({ control: form.control, name: "network_config" });
+	const isDirty = changedNetworkFields(draftValues, form.formState.defaultValues?.network_config).length > 0;
+	const loadNetworkValues = useCallback(
+		(snapshot: NetworkOnlyFormSchema, editedFrom: NetworkFields | undefined = lastSnapshot.current) => {
+			const draft = getValues("network_config");
+			// React Hook Form ignores SecretVar refs when comparing dirty fields.
+			const pending = changedNetworkFields(draft, editedFrom);
+			const differsFromServer = new Set(changedNetworkFields(draft, snapshot.network_config));
+			lastSnapshot.current = snapshot.network_config;
+			reset(snapshot);
+			for (const key of pending) {
+				if (!differsFromServer.has(key)) continue;
+				if (key === "extra_headers") {
+					const names = new Set(Object.keys(snapshot.network_config?.extra_headers ?? {}));
+					const headers = rebaseHeaderEdits(draft?.extra_headers, editedFrom?.extra_headers, snapshot.network_config?.extra_headers);
+					setValue("network_config.extra_headers", clearUnrestorableMaskedHeaders(headers, names), { shouldDirty: true });
+				} else {
+					setValue(`network_config.${key}`, draft?.[key], { shouldDirty: true });
+				}
+			}
+			if (pending.length) void trigger("network_config");
+		},
+		[getValues, reset, setValue, trigger],
+	);
 
 	useEffect(() => {
 		dispatch(setProviderFormDirtyState(isDirty));
@@ -166,9 +227,9 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 		});
 		updateProvider(updatedProvider)
 			.unwrap()
-			.then(() => {
+			.then((saved) => {
 				toast.success(t("providers.configUpdated"));
-				form.reset(data);
+				loadNetworkValues(networkFormValues(saved.network_config), data.network_config);
 			})
 			.catch((err) => {
 				toast.error(t("providers.failedUpdateConfig"), {
@@ -178,32 +239,8 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 	};
 
 	useEffect(() => {
-		// Reset form with new provider's network_config when provider.name changes
-		form.reset({
-			network_config: {
-				base_url: provider.network_config?.base_url || undefined,
-				extra_headers: toSecretVarMapFormValue(
-					provider.network_config?.extra_headers_secret_vars ?? provider.network_config?.extra_headers,
-				),
-				default_request_timeout_in_seconds:
-					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
-				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
-				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
-				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
-				insecure_skip_verify: provider.network_config?.insecure_skip_verify ?? DefaultNetworkConfig.insecure_skip_verify,
-				ca_cert_pem: toSecretVarFormValue(provider.network_config?.ca_cert_pem as SecretVar | string | undefined),
-				stream_idle_timeout_in_seconds:
-					provider.network_config?.stream_idle_timeout_in_seconds ?? DefaultNetworkConfig.stream_idle_timeout_in_seconds,
-				keep_alive_timeout_in_seconds:
-					provider.network_config?.keep_alive_timeout_in_seconds ?? DefaultNetworkConfig.keep_alive_timeout_in_seconds,
-				max_conns_per_host: provider.network_config?.max_conns_per_host ?? DefaultNetworkConfig.max_conns_per_host,
-				enforce_http2: provider.network_config?.enforce_http2 ?? DefaultNetworkConfig.enforce_http2,
-				http2_ping_interval_in_seconds:
-					provider.network_config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
-				allow_private_network: provider.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
-			},
-		});
-	}, [form, provider.name, provider.network_config]);
+		loadNetworkValues(networkValues);
+	}, [loadNetworkValues, networkValues]);
 
 	// HTTP/2 PING keepalives only apply when HTTP/2 is enforced
 	const enforceHTTP2 = form.watch("network_config.enforce_http2");

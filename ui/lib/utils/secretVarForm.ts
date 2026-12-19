@@ -88,7 +88,10 @@ export const clearUnrestorableMaskedHeaders = (
 
 // headerSecretVarsEqual compares header maps by their persisted string form. react-hook-form's
 // dirty check skips keys named "ref", so an env/vault-only edit is invisible to isDirty.
-export const headerSecretVarsEqual = (a?: Record<string, SecretVar>, b?: Record<string, SecretVar>): boolean => {
+export const headerSecretVarsEqual = (
+	a?: Readonly<Record<string, SecretVar | undefined>>,
+	b?: Readonly<Record<string, SecretVar | undefined>>,
+): boolean => {
 	const entries = Object.entries(a ?? {});
 	const other = b ?? {};
 	if (entries.length !== Object.keys(other).length) return false;
