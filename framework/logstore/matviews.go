@@ -1938,59 +1938,6 @@ func (s *RDBLogStore) getTokenHistogramFromMatView(ctx context.Context, filters 
 	return &TokenHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds}, nil
 }
 
-// getCostHistogramFromMatView returns time-bucketed cost data with per-model
-// breakdown from mv_logs_hourly.
-func (s *RDBLogStore) getCostHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*CostHistogramResult, error) {
-	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		Model           string  `gorm:"column:model"`
-		Cost            float64 `gorm:"column:cost"`
-	}
-	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
-	q = s.applyMatViewFilters(q, filters)
-	if err := q.Select(fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM hour) / %d) * %d AS BIGINT) AS bucket_timestamp,
-		model,
-		SUM(total_cost) AS cost
-	`, bucketSizeSeconds, bucketSizeSeconds)).
-		Group("bucket_timestamp, model").
-		Order("bucket_timestamp ASC").
-		Find(&results).Error; err != nil {
-		return nil, err
-	}
-
-	type bucketAgg struct {
-		totalCost float64
-		byModel   map[string]float64
-	}
-	grouped := make(map[int64]*bucketAgg)
-	modelsSet := make(map[string]struct{})
-	for _, r := range results {
-		a, ok := grouped[r.BucketTimestamp]
-		if !ok {
-			a = &bucketAgg{byModel: make(map[string]float64)}
-			grouped[r.BucketTimestamp] = a
-		}
-		a.totalCost += r.Cost
-		a.byModel[r.Model] += r.Cost
-		modelsSet[r.Model] = struct{}{}
-	}
-
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
-	buckets := make([]CostHistogramBucket, 0, len(allTimestamps))
-	for _, ts := range allTimestamps {
-		b := CostHistogramBucket{Timestamp: time.Unix(ts, 0).UTC(), ByModel: make(map[string]float64)}
-		if a, ok := grouped[ts]; ok {
-			b.TotalCost = a.totalCost
-			b.ByModel = a.byModel
-		}
-		buckets = append(buckets, b)
-	}
-
-	models := sortedStringKeys(modelsSet)
-	return &CostHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Models: models}, nil
-}
-
 // getModelHistogramFromMatView returns time-bucketed model usage with
 // success/error/cancelled breakdown per model from mv_logs_hourly.
 func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*ModelHistogramResult, error) {
@@ -2232,59 +2179,6 @@ func (s *RDBLogStore) getProviderThroughputHistogramFromMatView(ctx context.Cont
 	return &ProviderThroughputHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Providers: providers}, nil
 }
 
-// getProviderCostHistogramFromMatView returns time-bucketed cost data with
-// per-provider breakdown from mv_logs_hourly.
-func (s *RDBLogStore) getProviderCostHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*ProviderCostHistogramResult, error) {
-	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		Provider        string  `gorm:"column:provider"`
-		Cost            float64 `gorm:"column:cost"`
-	}
-	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
-	q = s.applyMatViewFilters(q, filters)
-	if err := q.Select(fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM hour) / %d) * %d AS BIGINT) AS bucket_timestamp,
-		provider,
-		SUM(total_cost) AS cost
-	`, bucketSizeSeconds, bucketSizeSeconds)).
-		Group("bucket_timestamp, provider").
-		Order("bucket_timestamp ASC").
-		Find(&results).Error; err != nil {
-		return nil, err
-	}
-
-	type bucketAgg struct {
-		totalCost  float64
-		byProvider map[string]float64
-	}
-	grouped := make(map[int64]*bucketAgg)
-	providersSet := make(map[string]struct{})
-	for _, r := range results {
-		a, ok := grouped[r.BucketTimestamp]
-		if !ok {
-			a = &bucketAgg{byProvider: make(map[string]float64)}
-			grouped[r.BucketTimestamp] = a
-		}
-		a.totalCost += r.Cost
-		a.byProvider[r.Provider] += r.Cost
-		providersSet[r.Provider] = struct{}{}
-	}
-
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
-	buckets := make([]ProviderCostHistogramBucket, 0, len(allTimestamps))
-	for _, ts := range allTimestamps {
-		b := ProviderCostHistogramBucket{Timestamp: time.Unix(ts, 0).UTC(), ByProvider: make(map[string]float64)}
-		if a, ok := grouped[ts]; ok {
-			b.TotalCost = a.totalCost
-			b.ByProvider = a.byProvider
-		}
-		buckets = append(buckets, b)
-	}
-
-	providers := sortedStringKeys(providersSet)
-	return &ProviderCostHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Providers: providers}, nil
-}
-
 // getProviderTokenHistogramFromMatView returns time-bucketed token usage with
 // per-provider breakdown from mv_logs_hourly.
 func (s *RDBLogStore) getProviderTokenHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*ProviderTokenHistogramResult, error) {
@@ -2424,66 +2318,6 @@ func (s *RDBLogStore) getProviderLatencyHistogramFromMatView(ctx context.Context
 // ---------------------------------------------------------------------------
 // Generic dimension histogram queries (cost, tokens, latency grouped by any dimension)
 // ---------------------------------------------------------------------------
-
-// getDimensionCostHistogramFromMatView returns time-bucketed cost data grouped by
-// the specified dimension column from mv_logs_hourly.
-func (s *RDBLogStore) getDimensionCostHistogramFromMatView(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionCostHistogramResult, error) {
-	dimCol, ok := histogramDimensionColumn(dimension)
-	if !ok {
-		return nil, fmt.Errorf("invalid histogram dimension: %s", dimension)
-	}
-	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		DimValue        string  `gorm:"column:dim_value"`
-		Cost            float64 `gorm:"column:cost"`
-	}
-	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
-	q = s.applyMatViewFilters(q, filters)
-	// Same ceiling as the raw path: bounded dimensions must not name ids the
-	// caller may not be shown, even when the aggregate is served pre-computed.
-	q = applyDimensionCeiling(ctx, q, dimensionReadSource{}, dimCol)
-	if err := q.Select(fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM hour) / %d) * %d AS BIGINT) AS bucket_timestamp,
-		%s AS dim_value,
-		SUM(total_cost) AS cost
-	`, bucketSizeSeconds, bucketSizeSeconds, dimCol)).
-		Group(fmt.Sprintf("bucket_timestamp, %s", dimCol)).
-		Order("bucket_timestamp ASC").
-		Find(&results).Error; err != nil {
-		return nil, err
-	}
-
-	type bucketAgg struct {
-		totalCost   float64
-		byDimension map[string]float64
-	}
-	grouped := make(map[int64]*bucketAgg)
-	dimSet := make(map[string]struct{})
-	for _, r := range results {
-		a, ok := grouped[r.BucketTimestamp]
-		if !ok {
-			a = &bucketAgg{byDimension: make(map[string]float64)}
-			grouped[r.BucketTimestamp] = a
-		}
-		a.totalCost += r.Cost
-		a.byDimension[r.DimValue] += r.Cost
-		dimSet[r.DimValue] = struct{}{}
-	}
-
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
-	buckets := make([]DimensionCostHistogramBucket, 0, len(allTimestamps))
-	for _, ts := range allTimestamps {
-		b := DimensionCostHistogramBucket{Timestamp: time.Unix(ts, 0).UTC(), ByDimension: make(map[string]float64)}
-		if a, ok := grouped[ts]; ok {
-			b.TotalCost = a.totalCost
-			b.ByDimension = a.byDimension
-		}
-		buckets = append(buckets, b)
-	}
-
-	dimValues := sortedStringKeys(dimSet)
-	return &DimensionCostHistogramResult{Buckets: buckets, BucketSizeSeconds: bucketSizeSeconds, Dimension: dimension, DimensionValues: dimValues}, nil
-}
 
 // getDimensionTokenHistogramFromMatView returns time-bucketed token usage grouped by
 // the specified dimension column from mv_logs_hourly.
