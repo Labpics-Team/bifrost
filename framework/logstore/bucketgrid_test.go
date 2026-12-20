@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -284,9 +285,21 @@ func assertGridSQL(t *testing.T, db *gorm.DB, dialect string, literal func(time.
 				samples = samples[n:]
 				parts := make([]string, len(chunk))
 				for i, u := range chunk {
-					parts[i] = fmt.Sprintf("SELECT %d AS i, %s AS ts", i, literal(time.Unix(u, 0).UTC()))
+					ts := literal(time.Unix(u, 0).UTC())
+					if dialect == "sqlite" {
+						parts[i] = fmt.Sprintf("(%d, %s)", i, ts)
+					} else {
+						parts[i] = fmt.Sprintf("SELECT %d AS i, %s AS ts", i, ts)
+					}
 				}
-				query := fmt.Sprintf("SELECT i, %s AS b FROM (%s) samples ORDER BY i", g.expr(dialect, "ts"), strings.Join(parts, " UNION ALL "))
+				var query string
+				if dialect == "sqlite" {
+					require.NoError(t, db.Exec("DELETE FROM bucket_samples").Error)
+					require.NoError(t, db.Exec("INSERT INTO bucket_samples(i, timestamp) VALUES "+strings.Join(parts, ", ")).Error)
+					query = fmt.Sprintf("SELECT i, %s AS b FROM bucket_samples ORDER BY i", g.expr(dialect, "timestamp"))
+				} else {
+					query = fmt.Sprintf("SELECT i, %s AS b FROM (%s) samples ORDER BY i", g.expr(dialect, "ts"), strings.Join(parts, " UNION ALL "))
+				}
 				var rows []struct {
 					I int64 `gorm:"column:i"`
 					B int64 `gorm:"column:b"`
@@ -303,8 +316,14 @@ func assertGridSQL(t *testing.T, db *gorm.DB, dialect string, literal func(time.
 }
 
 func TestBucketGridSQLSQLite(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	assertGridSQL(t, store.db, "sqlite", func(ts time.Time) string {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.Exec("CREATE TABLE bucket_samples(i INTEGER PRIMARY KEY, timestamp TEXT NOT NULL)").Error)
+	assertGridSQL(t, db, "sqlite", func(ts time.Time) string {
 		return "'" + ts.Format("2006-01-02 15:04:05.000-07:00") + "'"
 	})
 }
