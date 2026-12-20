@@ -1874,7 +1874,8 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) (sc
 // schema references, without visiting literals or independently identified schemas.
 func foldLegacyDefinitions(schema map[string]any) {
 	if _, declared := schema["$defs"]; declared {
-		delete(schema, "definitions")
+		// The two containers can have distinct definitions and references.
+		// Folding the legacy one into the modern one would change the schema.
 		return
 	}
 	definitions, ok := schema["definitions"].(map[string]any)

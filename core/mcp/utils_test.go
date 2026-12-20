@@ -240,6 +240,7 @@ func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
 		name, inputSchema string
 		wantDefs          []string
 		wantRefs          []string
+		keepLegacy        bool
 	}{
 		{
 			name:        "undeclared dialect",
@@ -260,10 +261,11 @@ func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
 			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
 		},
 		{
-			name:        "$defs wins when both are present",
-			inputSchema: `{"type": "object", "$defs": {"Slot": {"type": "string"}}, "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/$defs/Slot"}}}`,
+			name:        "distinct modern and legacy references are preserved",
+			inputSchema: `{"type": "object", "$defs": {"Slot": {"type": "string"}}, "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/$defs/Slot"}, "old": {"$ref": "#/definitions/Window"}}}`,
 			wantDefs:    []string{"Slot"},
-			wantRefs:    []string{"#/$defs/Slot"},
+			wantRefs:    []string{"#/$defs/Slot", "#/definitions/Window", "#/definitions/Window"},
+			keepLegacy:  true,
 		},
 		{
 			name:        "a $ref inside an enum value is data",
@@ -316,7 +318,11 @@ func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
 			}
 			slices.Sort(names)
 			assert.Equal(t, tc.wantDefs, names, "definitions offered as $defs: %s", data)
-			assert.NotContains(t, decoded, "definitions", "one definitions container: %s", data)
+			if tc.keepLegacy {
+				assert.JSONEq(t, `{"Window":`+window+`}`, gjson.GetBytes(data, "definitions").Raw)
+			} else {
+				assert.NotContains(t, decoded, "definitions", "legacy-only definitions should be folded: %s", data)
+			}
 			assert.Equal(t, tc.wantRefs, schemaRefs(decoded), "every $ref names a definition that is sent: %s", data)
 		})
 	}
