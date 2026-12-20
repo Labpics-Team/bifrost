@@ -17,6 +17,8 @@ func ToReplicateResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*
 		return nil, providerUtils.InvalidRequestErrorf(providerUtils.ErrStoredResponsesContext)
 	}
 
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
+
 	input := &ReplicatePredictionRequestInput{}
 
 	if strings.HasPrefix(bifrostReq.Model, "openai/") && strings.Contains(bifrostReq.Model, "gpt-5-structured") {
