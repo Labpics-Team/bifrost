@@ -1523,11 +1523,20 @@ func logsOrderClause(sortBy, order string) string {
 	}
 }
 
+// logPageQuery defines the row scope, filters and order shared by the table and export.
+func (s *RDBLogStore) logPageQuery(ctx context.Context, filters SearchFilters, pagination PaginationOptions, selectColumns string) *gorm.DB {
+	q := s.scopedLogsDB(ctx).Model(&Log{})
+	q = s.applyFilters(q, filters)
+	q = applyKeysetCursor(q, s.db.Dialector.Name(), pagination)
+	q = q.Order(logsOrderClause(pagination.SortBy, pagination.Order)).Select(selectColumns).Limit(pagination.Limit)
+	if pagination.Offset > 0 {
+		q = q.Offset(pagination.Offset)
+	}
+	return q
+}
+
 // searchLogs runs scoped log searches with the requested projection.
 func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pagination PaginationOptions, selectColumns string) (*SearchResult, error) {
-	// Build order clause up front (needed by the data goroutine).
-	orderClause := logsOrderClause(pagination.SortBy, pagination.Order)
-
 	limit := pagination.Limit
 	if limit <= 0 || limit > defaultMaxSearchLimit {
 		limit = defaultMaxSearchLimit
@@ -1563,14 +1572,7 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 	}
 
 	g.Go(func() error {
-		dataQuery := s.scopedLogsDB(gCtx).Model(&Log{})
-		dataQuery = s.applyFilters(dataQuery, filters)
-		dataQuery = applyKeysetCursor(dataQuery, s.db.Dialector.Name(), pagination)
-		dataQuery = dataQuery.Order(orderClause).Select(selectColumns).Limit(limit)
-		if pagination.Offset > 0 {
-			dataQuery = dataQuery.Offset(pagination.Offset)
-		}
-		err := dataQuery.Find(&logs).Error
+		err := s.logPageQuery(gCtx, filters, pagination, selectColumns).Find(&logs).Error
 		if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}

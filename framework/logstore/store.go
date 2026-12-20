@@ -104,6 +104,7 @@ type LogStore interface {
 	FindAllDistinct(ctx context.Context, query any, fields ...string) ([]*Log, error)
 	HasLogs(ctx context.Context) (bool, error)
 	SearchLogs(ctx context.Context, filters SearchFilters, pagination PaginationOptions) (*SearchResult, error)
+	WalkLogExport(ctx context.Context, filters SearchFilters, pagination PaginationOptions, emit func(LogExportRow) error) error
 	// SearchLogsForBilling is SearchLogs projected for cost recomputation: exactly the
 	// columns pricing reads and nothing else, with each modality payload pulled only
 	// for the request types that bill on it.

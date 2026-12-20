@@ -2066,6 +2066,10 @@ func (h *HybridLogStore) SearchLogs(ctx context.Context, filters SearchFilters, 
 	return h.inner.SearchLogs(ctx, filters, pagination)
 }
 
+func (h *HybridLogStore) WalkLogExport(ctx context.Context, filters SearchFilters, pagination PaginationOptions, emit func(LogExportRow) error) error {
+	return h.inner.WalkLogExport(ctx, filters, pagination, emit)
+}
+
 // SearchLogsForBilling delegates to the inner store. Hydration is deliberately NOT
 // done here — see HydrateBillingChunk.
 func (h *HybridLogStore) SearchLogsForBilling(ctx context.Context, filters SearchFilters, pagination PaginationOptions) (*SearchResult, error) {

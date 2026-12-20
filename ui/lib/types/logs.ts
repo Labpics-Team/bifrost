@@ -926,6 +926,59 @@ export type DisplayLogEntry = LogEntry & {
 	__parentIsLast?: boolean;
 };
 
+type CSVTokenCounts = Pick<NonNullable<LogEntry["token_usage"]>, "prompt_tokens" | "completion_tokens" | "total_tokens">;
+
+// Inputs shared by the visible rows and the server's one-read export projection.
+export type LogCSVFields = Pick<
+	LogEntry,
+	| "id"
+	| "timestamp"
+	| "status"
+	| "object"
+	| "provider"
+	| "model"
+	| "canonical_model_name"
+	| "app"
+	| "user_agent"
+	| "latency"
+	| "upstream_latency"
+	| "overhead_latency"
+	| "cost"
+	| "children_cost"
+	| "session_id"
+	| "service_tier"
+	| "virtual_key_name"
+	| "virtual_key"
+	| "virtual_key_id"
+	| "routing_rule_name"
+	| "routing_rule"
+	| "routing_rule_id"
+	| "team_name"
+	| "team_names"
+	| "team_id"
+	| "team_ids"
+	| "customer_name"
+	| "customer_names"
+	| "customer_id"
+	| "customer_ids"
+	| "user_name"
+	| "user_id"
+	| "business_unit_name"
+	| "business_unit_names"
+	| "business_unit_id"
+	| "business_unit_ids"
+	| "project_name"
+	| "project_id"
+	| "stop_reason"
+	| "client_ip"
+	| "user_email"
+> & {
+	token_usage?: CSVTokenCounts | null;
+	batch_debug?: {
+		accounting?: { cost?: number | null; model_breakdowns?: Record<string, { usage?: CSVTokenCounts }> };
+	} | null;
+};
+
 export interface LogFilters {
 	providers?: string[];
 	models?: string[];

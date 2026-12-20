@@ -938,21 +938,18 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	}
 	parseMetadataFilters(ctx, filters)
 
-	// Extract pagination parameters
-	pagination.Limit = 50 // Default limit
-	if limit := string(ctx.QueryArgs().Peek("limit")); limit != "" {
-		if i, err := strconv.Atoi(limit); err == nil {
-			if i <= 0 {
-				SendError(ctx, fasthttp.StatusBadRequest, "limit must be greater than 0")
-				return
-			}
-			if i > 1000 {
-				SendError(ctx, fasthttp.StatusBadRequest, "limit cannot exceed 1000")
-				return
-			}
-			pagination.Limit = i
-		}
+	// Export uses the same route, visibility, filters and sorting as the ungrouped table.
+	exportMode := string(ctx.QueryArgs().Peek("export"))
+	if exportMode != "" && exportMode != "csv" {
+		SendError(ctx, fasthttp.StatusBadRequest, "export must be csv")
+		return
 	}
+	exporting := exportMode == "csv"
+	limit, ok := logRequestLimit(ctx, exporting)
+	if !ok {
+		return
+	}
+	pagination.Limit = limit
 
 	pagination.Offset = 0 // Default offset
 	if offset := string(ctx.QueryArgs().Peek("offset")); offset != "" {
@@ -978,6 +975,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 		if order == "asc" || order == "desc" {
 			pagination.Order = order
 		}
+	}
+
+	if exporting {
+		h.sendLogExport(ctx, filters, pagination)
+		return
 	}
 
 	result, err := h.logManager.Search(ctx, filters, pagination)

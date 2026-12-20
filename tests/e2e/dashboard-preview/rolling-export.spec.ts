@@ -190,3 +190,102 @@ test('Rolling CSV uses one window across tabs and discards a late export after s
     releaseA()
   }
 })
+
+const logsCsvCases = [
+  { title: 'empty results', rows: 0 },
+  { title: 'a result despite the visible table count being zero', rows: 1 },
+  { title: 'exactly 1,000 values', rows: 1000 },
+  { title: 'more than a table page', rows: 1001 },
+  { title: 'the selected limit', rows: 1002, cap: 1001 },
+  { title: 'the maximum export limit', rows: 10001, cap: 12000 },
+  { title: 'one snapshot while a returned request is repriced', rows: 2002, cap: 2000, drift: true },
+]
+
+for (const scenario of logsCsvCases) {
+  test('Logs CSV downloads ' + scenario.title, async ({ context, page, baseURL }) => {
+    const origin = new URL(baseURL!).origin
+    const start = t0 - 72 * hour
+    const provider = 'openai'
+    const limit = Math.min(scenario.cap ?? 10000, 10000)
+    const logRows = Array.from({ length: scenario.rows }, (_, i) => ({
+      id: 'log-' + i, timestamp: new Date(start + 1000 + i).toISOString(),
+      object: 'chat.completion', status: 'success', provider, model: 'fixture',
+      cost: scenario.drift ? i === 0 ? 100 : i < 1000 ? 90 : i === 1000 ? 80 : 3 : scenario.rows - i,
+    }))
+    const expected = logRows.slice(0, limit).map(row => [row.id, row.cost])
+    // The table's estimate is not a license to discard rows.
+    const stats = { total_requests: scenario.drift ? 2002 : Math.max(0, scenario.rows - 1), success_rate: 100 }
+    const meta = new Map<string, unknown>([
+      ['/api/config', { is_db_connected: true, is_logs_connected: true, client_config: {}, framework_config: {}, disable_onboarding: true }],
+      ['/api/session/is-auth-enabled', { is_auth_enabled: false }],
+      ['/api/version', '0.0.0'],
+      ['/api/providers', { providers: [{ name: provider }] }],
+      ['/api/logs/filterdata', { providers: [provider], models: ['fixture'], metadata_keys: {} }],
+    ])
+    const exports: Record<string, string>[] = []
+    const downloads: import('@playwright/test').Download[] = []
+    let changed = false
+    page.on('download', file => downloads.push(file))
+    await context.routeWebSocket('**/*', socket => socket.close())
+    await context.route('**/*', async route => {
+      const { origin: seen, pathname, searchParams } = new URL(route.request().url())
+      if (seen !== origin) return route.abort()
+      if (!pathname.startsWith('/api/')) return route.continue()
+      if (route.request().method() !== 'GET') return route.abort()
+      if (meta.has(pathname)) return route.fulfill({ json: meta.get(pathname) })
+      if (pathname === '/api/logs/stats') return route.fulfill({ json: stats })
+      if (pathname.startsWith('/api/logs/histogram')) return route.fulfill({ json: emptyBuckets })
+      if (pathname !== '/api/logs') return route.fulfill({ status: 404, json: { message: 'Not part of this fixture' } })
+      const offset = Number(searchParams.get('offset')), pageSize = Number(searchParams.get('limit'))
+      if (!searchParams.has('group_sessions')) exports.push(Object.fromEntries(searchParams))
+      if (searchParams.get('export') === 'csv') {
+        const captured = logRows.slice(0, pageSize).map(row => ({ ...row }))
+        if (scenario.drift) {
+          logRows[0].cost = 1
+          logRows.push(logRows.shift()!)
+          changed = true
+        }
+        return route.fulfill({ json: captured })
+      }
+      // The former client reads from an offset after the same concurrent write.
+      if (scenario.drift && !searchParams.has('group_sessions') && offset > 0 && !changed) {
+        logRows[0].cost = 1
+        logRows.push(logRows.shift()!)
+        changed = true
+      }
+      return route.fulfill({
+        json: { has_logs: true, logs: logRows.slice(offset, offset + pageSize), stats, pagination: { offset, limit: pageSize, total_count: stats.total_requests } },
+      })
+    })
+
+    const by = (id: string) => page.getByTestId(id)
+    await page.goto('/workspace/logs?grouped=true&polling=false&providers=' + provider
+      + '&start_time=' + start / 1000 + '&end_time=' + t0 / 1000 + '&sort_by=cost&order=desc')
+    await by('logs-more-actions-btn').click()
+    await by('logs-export-btn').click()
+    await by('logs-export-scope-all').click()
+    if (scenario.cap !== undefined) await by('logs-export-max-limit').fill(String(scenario.cap))
+    await by('logs-export-confirm-btn').click()
+    if (expected.length === 0) {
+      await expect(page.getByText('No logs matched the selected filters to export')).toBeVisible()
+      await expect(page.getByRole('dialog')).toBeHidden()
+      expect(downloads).toHaveLength(0)
+    } else {
+      await expect.poll(() => downloads.length).toBe(1)
+      const csv = readFileSync(await downloads[0].path(), 'utf8').replace(/^\uFEFF/, '')
+      const [header, ...lines] = csv.trimEnd().split('\n')
+      const idColumn = header.split(',').indexOf('"Request ID"')
+      const costColumn = header.split(',').indexOf('"Cost ($)"')
+      expect(lines).toHaveLength(expected.length)
+      expect(lines.map(line => {
+        const cells = line.split(',')
+        return [JSON.parse(cells[idColumn]), Number(JSON.parse(cells[costColumn]))]
+      })).toEqual(expected)
+    }
+    if (scenario.drift) expect(changed).toBe(true)
+    expect(exports).toEqual([{
+      export: 'csv', limit: String(limit), sort_by: 'cost', order: 'desc', providers: provider,
+      start_time: new Date(start).toISOString(), end_time: new Date(t0).toISOString(),
+    }])
+  })
+}

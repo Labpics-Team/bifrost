@@ -2,9 +2,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
 import { getErrorMessage } from "@/lib/store";
-import { useLazyGetLogsQuery } from "@/lib/store/apis/logsApi";
+import { useExportLogsMutation } from "@/lib/store/apis/logsApi";
 import type { LogEntry, LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { downloadCSV } from "@/lib/utils/csv";
@@ -12,15 +11,7 @@ import { Download, Loader2, ShieldCheck, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import {
-	BATCH_PAGE_SIZE,
-	DEFAULT_MAX_EXPORT_LIMIT,
-	calculateExportTargetCount,
-	collectLogsInBatches,
-	formatActiveFiltersSummary,
-	logsToCSV,
-	normalizeExportFilters,
-} from "../utils/logsExport";
+import { DEFAULT_MAX_EXPORT_LIMIT, formatActiveFiltersSummary, logsToCSV, normalizeExportFilters } from "../utils/logsExport";
 import { getLocale } from "@/lib/i18n";
 
 export type LogsExportScope = "current_page" | "all";
@@ -30,64 +21,49 @@ interface LogsExportDialogProps {
 	onOpenChange: (open: boolean) => void;
 	filters: LogFilters;
 	currentPageLogs: LogEntry[];
-	totalLogs: number;
 	sortBy?: string;
 	order?: string;
-	grouped?: boolean;
 }
 
 /**
  * Modal dialog for exporting filtered logs to CSV.
- * Supports exporting the currently visible table rows or client-side batched collection of all matching logs up to 10,000.
+ * Supports exporting the currently visible table rows or one snapshot of matching logs up to 10,000.
  */
 export function LogsExportDialog({
 	open,
 	onOpenChange,
 	filters,
 	currentPageLogs,
-	totalLogs,
 	sortBy = "timestamp",
 	order = "desc",
-	grouped = false,
 }: LogsExportDialogProps) {
 	const { t } = useTranslation("observability");
 	const { t: tCommon } = useTranslation("common");
 	const [exportScope, setExportScope] = useState<LogsExportScope>("current_page");
 	const [exportMaxLimit, setExportMaxLimit] = useState("");
-	const [isExporting, setIsExporting] = useState(false);
-	const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
+	const [triggerExport, { isLoading: isExporting }] = useExportLogsMutation();
+	const pending = useRef<ReturnType<typeof triggerExport> | null>(null);
 
-	const exportRunRef = useRef(0);
-	const prevOpenRef = useRef(open);
-	const [triggerGetLogs] = useLazyGetLogsQuery();
-
-	// Reset dialog state when opened, or cancel active export when closed
 	useEffect(() => {
-		if (open && !prevOpenRef.current) {
-			// Dialog transitioned from closed to open: reset fields
-			setExportScope("current_page");
-			setExportMaxLimit("");
-			setIsExporting(false);
-			setProgress(null);
-		} else if (!open && prevOpenRef.current) {
-			// Dialog transitioned from open to closed: cancel any in-flight export
-			exportRunRef.current++;
-			if (isExporting) {
-				setIsExporting(false);
-				setProgress(null);
-			}
-		}
-		prevOpenRef.current = open;
-	}, [open, isExporting]);
+		if (!open) return;
+		setExportScope("current_page");
+		setExportMaxLimit("");
+		return () => {
+			const request = pending.current;
+			pending.current = null;
+			request?.abort();
+			request?.reset();
+		};
+	}, [open]);
 
 	const activeFilters = useMemo(() => formatActiveFiltersSummary(filters), [filters]);
-	const allEntriesEstimate = grouped ? undefined : totalLogs;
 
 	const handleCancel = () => {
-		if (isExporting) {
-			exportRunRef.current++;
-			setIsExporting(false);
-			setProgress(null);
+		const request = pending.current;
+		if (request) {
+			pending.current = null;
+			request.abort();
+			request.reset();
 			toast.info(t("logs.export.toastCancelled"), { id: "logs-export-cancel" });
 		} else {
 			onOpenChange(false);
@@ -107,71 +83,40 @@ export function LogsExportDialog({
 			return;
 		}
 
-		// Scope: All matching entries (client-side batched collection)
-		const userCap = exportMaxLimit ? Number(exportMaxLimit) : undefined;
-		if (userCap !== undefined && (!Number.isInteger(userCap) || userCap < 1)) {
+		if (pending.current) return;
+		const userCap = exportMaxLimit ? Number(exportMaxLimit) : DEFAULT_MAX_EXPORT_LIMIT;
+		if (!Number.isInteger(userCap) || userCap < 1) {
 			toast.error(t("logs.export.toastInvalidMax"));
 			return;
 		}
-		const runId = ++exportRunRef.current;
-		const isRunCancelled = () => exportRunRef.current !== runId;
 
-		setIsExporting(true);
-		setProgress(null);
-
-		const exportFilters = normalizeExportFilters(filters);
-		const fetchPage = (offset: number, limit: number) =>
-			triggerGetLogs({
-				filters: exportFilters,
-				pagination: {
-					limit,
-					offset,
-					sort_by: (sortBy as "timestamp" | "latency" | "tokens" | "cost") || "timestamp",
-					order: (order as "asc" | "desc") || "desc",
-				},
-			}).unwrap();
-
+		const request = triggerExport({
+			filters: normalizeExportFilters(filters),
+			limit: Math.min(userCap, DEFAULT_MAX_EXPORT_LIMIT),
+			sortBy,
+			order,
+		});
+		pending.current = request;
 		try {
-			// Grouping changes how the table presents records, not which records match.
-			// Take the count from the same ungrouped request that supplies the first page.
-			const cap = calculateExportTargetCount(DEFAULT_MAX_EXPORT_LIMIT, userCap);
-			const first = await fetchPage(0, Math.min(BATCH_PAGE_SIZE, cap));
-			if (isRunCancelled()) return;
-			const targetTotal = calculateExportTargetCount(first.stats.total_requests, cap);
-			const collectedLogs = await collectLogsInBatches({
-				targetTotal,
-				fetchBatch: async (offset, limit) => (offset === 0 ? first : await fetchPage(offset, limit)).logs ?? [],
-				onProgress: (current, total) => {
-					if (!isRunCancelled()) {
-						setProgress({ current, total });
-					}
-				},
-				isCancelled: isRunCancelled,
-			});
-
-			if (isRunCancelled()) {
-				toast.info(t("logs.export.toastCancelled"), { id: "logs-export-cancel" });
-				return;
-			}
-
-			if (collectedLogs.length === 0) {
+			const logs = await request.unwrap();
+			if (pending.current !== request) return;
+			// A gateway without snapshot support still returns the ordinary page object.
+			if (!Array.isArray(logs)) throw new Error(tCommon("apiErrors.unexpected"));
+			if (logs.length === 0) {
 				toast.info(t("logs.export.toastNoMatch"));
-				onOpenChange(false);
-				return;
+			} else {
+				downloadCSV(logsToCSV(logs), "logs");
+				toast.success(t("logs.export.toastExported", { count: logs.length }));
 			}
-
-			const csv = logsToCSV(collectedLogs);
-			downloadCSV(csv, "logs");
-			toast.success(t("logs.export.toastExported", { count: collectedLogs.length }));
 			onOpenChange(false);
 		} catch (error) {
-			if (!isRunCancelled()) {
+			if (pending.current === request) {
 				toast.error(t("logs.export.toastFailed", { error: getErrorMessage(error) }));
 			}
 		} finally {
-			if (!isRunCancelled()) {
-				setIsExporting(false);
-				setProgress(null);
+			if (pending.current === request) {
+				pending.current = null;
+				request.reset();
 			}
 		}
 	};
@@ -219,11 +164,6 @@ export function LogsExportDialog({
 								)}
 							>
 								<span className="font-medium">{t("logs.export.allEntries")}</span>
-								{allEntriesEstimate !== undefined && (
-									<span className="text-muted-foreground text-xs">
-										{t("logs.export.totalCount", { total: allEntriesEstimate.toLocaleString(getLocale()) })}
-									</span>
-								)}
 							</button>
 						</div>
 					</div>
@@ -238,10 +178,10 @@ export function LogsExportDialog({
 								data-testid="logs-export-max-limit"
 								type="number"
 								min="1"
-								max="10000"
+								max={DEFAULT_MAX_EXPORT_LIMIT}
 								disabled={isExporting}
 								placeholder={t("logs.export.defaultMax", {
-									value: Math.min(DEFAULT_MAX_EXPORT_LIMIT, allEntriesEstimate || DEFAULT_MAX_EXPORT_LIMIT).toLocaleString(getLocale()),
+									value: DEFAULT_MAX_EXPORT_LIMIT.toLocaleString(getLocale()),
 								})}
 								value={exportMaxLimit}
 								onChange={(e) => setExportMaxLimit(e.target.value)}
@@ -259,18 +199,6 @@ export function LogsExportDialog({
 						<ShieldCheck className="h-3.5 w-3.5 shrink-0" />
 						<p className="text-xs">{t("logs.export.bodiesExcluded")}</p>
 					</div>
-
-					{isExporting && progress && (
-						<div className="space-y-1.5 pt-1" data-testid="logs-export-progress">
-							<Progress value={progress.total > 0 ? (progress.current / progress.total) * 100 : 0} className="h-1.5" />
-							<p className="text-muted-foreground text-center text-xs">
-								{t("logs.export.progress", {
-									current: progress.current.toLocaleString(getLocale()),
-									total: progress.total.toLocaleString(getLocale()),
-								})}
-							</p>
-						</div>
-					)}
 				</div>
 
 				<DialogFooter className="pt-0">
