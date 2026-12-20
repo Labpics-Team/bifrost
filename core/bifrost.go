@@ -7643,6 +7643,7 @@ func executeRequestWithRetries[T any](
 	type reasoningRecovery struct {
 		key                schemas.Key
 		original, stripped schemas.BifrostRequest
+		refusalIDNote      string
 	}
 	var pending, recovery *reasoningRecovery
 	defer func() {
@@ -8003,8 +8004,8 @@ func executeRequestWithRetries[T any](
 		if lastWasEncryptedContentStrip {
 			recovery, pending = pending, nil
 			*req = recovery.stripped
-			logger.Warn("upstream rejected replayed reasoning for %s/%s; retrying once without unverifiable content", providerKey, model)
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+			logger.Warn("upstream rejected replayed reasoning for %s/%s; retrying once without unverifiable content%s", providerKey, model, recovery.refusalIDNote)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once%s", providerKey, model, recovery.refusalIDNote))
 		} else if recovery != nil && currentKey.ID != previousKeyID {
 			if currentKey.ID == recovery.key.ID {
 				*req = recovery.stripped
@@ -8305,10 +8306,11 @@ func executeRequestWithRetries[T any](
 			shouldRetry = retriesWithoutRotation(bifrostError, class)
 		}
 
-		errMessage := bifrostError.GetErrorString()
+		refusalIDNote := ""
 		if ids := providerUtils.FormatProviderRequestIDs(bifrostError.ExtraFields.ProviderRequestIDs); ids != "" {
-			errMessage += " (" + ids + ")"
+			refusalIDNote = " (" + ids + ")"
 		}
+		errMessage := bifrostError.GetErrorString() + refusalIDNote
 		if shouldRetry {
 			logger.Debug("attempt failed with a %s error, will retry: %s", class, errMessage)
 			if hint := bifrostError.ExtraFields.RetryAfter; hint > 0 {
@@ -8373,7 +8375,8 @@ func executeRequestWithRetries[T any](
 			if stripUnverifiableReasoning(ctx, &stripped) {
 				// Keep the native one-shot recovery on the key that rejected
 				// the signature, but give eligible peers the full history first.
-				pending = &reasoningRecovery{key: currentKey, original: *req, stripped: stripped}
+				// Name this refusal even when a peer also fails before recovery.
+				pending = &reasoningRecovery{key: currentKey, original: *req, stripped: stripped, refusalIDNote: refusalIDNote}
 				lastWasEncryptedContentStrip = !shouldRetry
 			}
 		}

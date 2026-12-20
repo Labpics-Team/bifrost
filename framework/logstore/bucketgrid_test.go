@@ -244,6 +244,24 @@ func TestBucketGridOpenStartCoversOlderRows(t *testing.T) {
 		want, _ := referenceBucket(loc, time.Unix(u, 0), secondsPerDay, u)
 		require.Equal(t, want, g.startOf(u), "bucket of %s", time.Unix(u, 0).In(loc))
 	}
+
+	t.Run("POSIX fallback after a leap year", func(t *testing.T) {
+		// A TZif v2 with one standard offset, no explicit transitions, and a POSIX DST rule.
+		// Force the same path as the bundled database, independent of host tzdata.
+		var header [44]byte
+		copy(header[:], "TZif2")
+		header[39], header[43] = 1, 4                                              // one local-time type, four abbreviation bytes
+		block := append(header[:], 0xff, 0xff, 0xb9, 0xb0, 0, 0, 'E', 'S', 'T', 0) // UTC-05:00
+		tzif := append(append([]byte{}, block...), block...)                       // 32-bit and 64-bit blocks
+		tzif = append(tzif, "\nEST5EDT,M3.2.0,M11.1.0\n"...)
+		loc, err := time.LoadLocationFromTZData("POSIX Eastern", tzif)
+		require.NoError(t, err)
+		end := time.Date(2009, 4, 1, 0, 0, 0, 0, time.UTC)
+		grid := newBucketGridIn(loc, nil, &end, secondsPerDay)
+		row := time.Date(2009, 3, 20, 8, 30, 0, 0, time.UTC).Unix()
+		want := time.Date(2009, 3, 20, 4, 0, 0, 0, time.UTC).Unix()
+		require.Equal(t, want, grid.startOf(row), "the row belongs to its EDT calendar day")
+	})
 }
 
 // Offsets are worked out only for the years logs can be in, so even a window of centuries keeps the

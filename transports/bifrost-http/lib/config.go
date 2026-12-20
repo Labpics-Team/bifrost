@@ -262,6 +262,9 @@ type ConfigData struct {
 	rejectedMCPClients        map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
 	rejectedMCPClientIDs      map[string]bool       // the same clients by their declared client_id, for a renamed entry
 	governanceInputs          *fileGovernanceInputs // what re-preparing the governance section for a retried sync reads
+
+	authEnabledProvided           bool
+	governanceAuthEnabledProvided bool
 }
 
 // rejectMCPClient records a file client dropped while loading, so a config.json
@@ -578,6 +581,34 @@ func (cd *ConfigData) governanceSectionPresent(name string) bool {
 	}
 }
 
+// fileAuth returns the effective file setting and whether its enable flag was provided.
+func (cd *ConfigData) fileAuth() (*configstore.AuthConfig, bool) {
+	if cd == nil {
+		return nil, false
+	}
+	// A ConfigData built in code has no JSON presence information.
+	if cd.Governance != nil && cd.Governance.AuthConfig != nil {
+		return cd.Governance.AuthConfig, cd.presentSections == nil || cd.governanceAuthEnabledProvided
+	}
+	return cd.AuthConfig, cd.presentSections == nil || cd.authEnabledProvided
+}
+
+type fileAuthEnabled struct {
+	value, provided bool
+}
+
+func (f *fileAuthEnabled) UnmarshalJSON(data []byte) error {
+	// Like decoding into a bool, null leaves an earlier value intact.
+	if string(data) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(data, &f.value); err != nil {
+		return err
+	}
+	f.provided = true
+	return nil
+}
+
 // UnmarshalJSON unmarshals the ConfigData from JSON using internal unmarshallers
 // for VectorStoreConfig, ConfigStoreConfig, and LogsStoreConfig to ensure proper
 // type safety and configuration parsing.
@@ -591,6 +622,23 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		cd.presentSections[key] = true
 	}
 
+	// Keep auth flag presence in the file decoder, not in the stored config.
+	type authInput struct {
+		configstore.AuthConfig
+		Enabled fileAuthEnabled `json:"is_enabled"`
+	}
+	type governanceInput struct {
+		configstore.GovernanceConfig
+		AuthConfig *authInput `json:"auth_config"`
+	}
+	decodeAuth := func(input *authInput) (*configstore.AuthConfig, bool) {
+		if input == nil {
+			return nil, false
+		}
+		input.AuthConfig.IsEnabled = input.Enabled.value
+		return &input.AuthConfig, input.Enabled.provided
+	}
+
 	// First, unmarshal into a temporary struct to get all fields except the complex configs
 	type TempConfigData struct {
 		Version            int                                   `json:"version,omitempty"`
@@ -601,7 +649,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		Server             *ServerConfig                         `json:"server,omitempty"`
 		Client             *configstore.ClientConfig             `json:"client"`
 		EncryptionKey      *schemas.SecretVar                    `json:"encryption_key"`
-		AuthConfig         *configstore.AuthConfig               `json:"auth_config,omitempty"`
+		AuthConfig         *authInput                            `json:"auth_config,omitempty"`
 		SetupToken         *schemas.SecretVar                    `json:"setup_token,omitempty"`
 		Providers          map[string]configstore.ProviderConfig `json:"providers"`
 		MCP                *schemas.MCPConfig                    `json:"mcp,omitempty"`
@@ -610,7 +658,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		Relays             []*schemas.RelayConfig                `json:"relays,omitempty"`
 		DatasheetOverrides []DatasheetOverrideFileConfig         `json:"datasheet_overrides,omitempty"`
 		ModelRouters       []configstore.ModelRouter             `json:"model_routers,omitempty"`
-		Governance         *configstore.GovernanceConfig         `json:"governance,omitempty"`
+		Governance         *governanceInput                      `json:"governance,omitempty"`
 		VectorStoreConfig  json.RawMessage                       `json:"vector_store,omitempty"`
 		ConfigStoreConfig  json.RawMessage                       `json:"config_store,omitempty"`
 		LogsStoreConfig    json.RawMessage                       `json:"logs_store,omitempty"`
@@ -636,7 +684,7 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.Client = temp.Client
 	cd.Server = temp.Server
 	cd.EncryptionKey = temp.EncryptionKey
-	cd.AuthConfig = temp.AuthConfig
+	cd.AuthConfig, cd.authEnabledProvided = decodeAuth(temp.AuthConfig)
 	cd.SetupToken = temp.SetupToken
 	cd.Providers = temp.Providers
 	cd.MCP = temp.MCP
@@ -645,7 +693,11 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.Relays = temp.Relays
 	cd.DatasheetOverrides = temp.DatasheetOverrides
 	cd.ModelRouters = temp.ModelRouters
-	cd.Governance = temp.Governance
+	cd.Governance, cd.governanceAuthEnabledProvided = nil, false
+	if temp.Governance != nil {
+		cd.Governance = &temp.Governance.GovernanceConfig
+		cd.Governance.AuthConfig, cd.governanceAuthEnabledProvided = decodeAuth(temp.Governance.AuthConfig)
+	}
 	cd.Plugins = temp.Plugins
 	cd.WebSocket = temp.WebSocket
 	cd.FeatureFlags = temp.FeatureFlags
@@ -2058,10 +2110,7 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		toolManagerFromFile = configData.MCP.ToolManagerConfig
 	}
 
-	fileAuth := configData.AuthConfig
-	if configData.Governance != nil && configData.Governance.AuthConfig != nil {
-		fileAuth = configData.Governance.AuthConfig
-	}
+	fileAuth, _ := configData.fileAuth()
 	firstAdmin := false
 	// File-only deployments have no persisted auth to compare against, so first-admin
 	// detection (and the inference-auth default) needs a store. loadAuthConfig keeps
@@ -7881,11 +7930,10 @@ func preserveSecretVar(source *schemas.SecretVar, value string) *schemas.SecretV
 	return &schemas.SecretVar{Val: value}
 }
 
-// loadAuthConfig loads auth config from file.
-// File config (configData) always takes precedence over DB config.
+// loadAuthConfig applies the effective file auth or keeps the stored setting.
 func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData) error {
-	hasFileConfig := configData != nil && (configData.AuthConfig != nil || (configData.Governance != nil && configData.Governance.AuthConfig != nil))
-	if !hasFileConfig && (config.GovernanceConfig == nil || config.GovernanceConfig.AuthConfig == nil) {
+	authConfig, enabledProvided := configData.fileAuth()
+	if authConfig == nil && (config.GovernanceConfig == nil || config.GovernanceConfig.AuthConfig == nil) {
 		return nil
 	}
 	// Ensure GovernanceConfig is initialized
@@ -7894,7 +7942,7 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 	}
 	if config.ConfigStore == nil {
 		logger.Warn("config store is required to load auth config from file")
-		if hasFileConfig {
+		if authConfig != nil {
 			config.GovernanceConfig.AuthConfig = configData.AuthConfig
 		}
 		return nil
@@ -7905,19 +7953,10 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 		return fmt.Errorf("failed to get auth config from store: %w", err)
 	}
 	// If no file config, use DB config and return (no write needed)
-	if !hasFileConfig {
+	if authConfig == nil {
 		if dbAuthConfig != nil {
 			config.GovernanceConfig.AuthConfig = dbAuthConfig
 		}
-		return nil
-	}
-	var authConfig *configstore.AuthConfig
-	if configData.Governance != nil && configData.Governance.AuthConfig != nil {
-		authConfig = configData.Governance.AuthConfig
-	} else if configData.AuthConfig != nil {
-		authConfig = configData.AuthConfig
-	}
-	if authConfig == nil {
 		return nil
 	}
 	// Fail-closed: if env/vault reference is unresolved, don't persist empty credentials.
@@ -7930,8 +7969,13 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 	if err := authConfig.OIDC.Validate(); err != nil {
 		return err
 	}
-	if authConfig.IsEnabled && !authConfig.OIDCEnabled() && (authConfig.AdminPassword == nil || authConfig.AdminUserName == nil) {
+	hasUser, hasPassword := authConfig.AdminUserName != nil, authConfig.AdminPassword != nil
+	// A partial local login without an enable/disable decision must not turn off
+	// stored auth. Explicit disable and OIDC-only still need no local credentials.
+	if !authConfig.OIDCEnabled() && (!hasUser || !hasPassword) &&
+		(authConfig.IsEnabled || !enabledProvided && hasUser != hasPassword) {
 		logger.Warn("auth config is missing admin_username or admin_password, skipping auth config processing")
+		config.GovernanceConfig.AuthConfig = dbAuthConfig
 		return nil
 	}
 	if authConfig.AdminUserName == nil {

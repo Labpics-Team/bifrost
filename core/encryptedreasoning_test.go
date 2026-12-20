@@ -4204,21 +4204,39 @@ func TestReasoningRecoveryWaitsForOriginalHistory(t *testing.T) {
 				seen = append(seen, k.ID+"/"+strconv.FormatBool(signed))
 				if k.ID == "b" {
 					return "", &schemas.BifrostError{StatusCode: &tc.status, Error: &schemas.ErrorField{Message: tc.name},
-						ExtraFields: schemas.BifrostErrorExtraFields{RetryAfter: tc.after}}
+						ExtraFields: schemas.BifrostErrorExtraFields{
+							RetryAfter: tc.after, ProviderRequestIDs: map[string]string{"x-request-id": "req_peer_refusal"},
+						}}
 				}
 				if signed {
-					return "", encryptedContentError()
+					err := encryptedContentError()
+					err.ExtraFields.ProviderRequestIDs = map[string]string{"x-request-id": "req_original_refusal"}
+					return "", err
 				}
 				return item.Summary[0].Text, nil
 			}
 			cfg := createTestConfig(tc.retries, time.Millisecond, time.Millisecond)
-			got, err := executeRequestWithRetries(ctx, cfg, handler, pick, schemas.ResponsesRequest, schemas.OpenAI, "m", req, NewDefaultLogger(schemas.LogLevelError))
+			logger := &warnCapture{Logger: NewDefaultLogger(schemas.LogLevelError)}
+			got, err := executeRequestWithRetries(ctx, cfg, handler, pick, schemas.ResponsesRequest, schemas.OpenAI, "m", req, logger)
 			want := []string{"a/true", "b/true", "a/false"}
 			if tc.status == 0 {
 				want = []string{"a/true", "a/false"}
 			}
 			if err != nil || got != "planning the run" || !slices.Equal(seen, want) {
 				t.Fatalf("want %v and the summary, got %v, %q, error %v", want, seen, got, err)
+			}
+			const originalRefusal = " (upstream x-request-id=req_original_refusal)"
+			if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], originalRefusal) {
+				t.Fatalf("recovery warning must name the original refusal: %q", logger.warns)
+			}
+			var recoveryWarning string
+			for _, entry := range ctx.GetRoutingEngineLogs() {
+				if strings.HasPrefix(entry.Message, "Stripped unverifiable encrypted reasoning content") {
+					recoveryWarning = entry.Message
+				}
+			}
+			if !strings.HasSuffix(recoveryWarning, originalRefusal) {
+				t.Fatalf("routing log must name the original refusal: %q", recoveryWarning)
 			}
 			trail := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
 			if len(trail) != len(want) || trail[0].TriggeredRotation != (tc.status != 0) || tc.status != 0 && !trail[1].TriggeredRotation {

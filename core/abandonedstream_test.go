@@ -1335,8 +1335,14 @@ func TestCancelledRequestExportsLateProviderTime(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("caller waited for provider completion after cancellation")
 	}
-	if got, _ := tracer.get(schemas.AttrBifrostUpstreamDurationMs); got != float64(57) {
-		t.Fatalf("departing handler stamped %v ms, want the 57 ms recorded before cancellation", got)
+	// Delivery was abandoned, so only the worker may stamp and export the final timing.
+	if got, ok := tracer.get(schemas.AttrBifrostUpstreamDurationMs); ok {
+		t.Fatalf("departing handler stamped partial provider timing: %v ms", got)
+	}
+	select {
+	case <-tracer.exported:
+		t.Fatal("abandoned trace exported before the provider returned")
+	default:
 	}
 
 	release()

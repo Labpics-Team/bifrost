@@ -121,7 +121,15 @@ func zoneSpans(loc *time.Location, from, to time.Time) []zoneSpan {
 	spans := []zoneSpan{{from: from.Unix(), offset: int64(offset)}}
 	for range 1000 {
 		_, next := t.ZoneBounds()
-		if next.IsZero() || next.After(to) {
+		if next.IsZero() {
+			break
+		}
+		if !next.After(t) {
+			// Go's POSIX fallback uses 365 days for the end of the year.
+			// In a leap year we are past its last transition; resume at Jan 1 UTC.
+			next = time.Date(t.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC)
+		}
+		if next.After(to) {
 			break
 		}
 		t = next.In(loc)

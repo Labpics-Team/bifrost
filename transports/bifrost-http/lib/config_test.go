@@ -18528,26 +18528,68 @@ func TestFileGovernanceInputsFollowFieldBinding(t *testing.T) {
 	assert.Equal(t, upper, upperAgain, "a retry must re-prepare the section the same way")
 }
 
-// TestSQLite_GovernanceMemoryAuthConfigFollowsTheStore: once the store holds governance, the in-memory auth
-// config is the stored one, as in v2.9.2; the file's is used only on the first import. An incomplete file
-// auth config, which loadAuthConfig does not save, must not reach memory.
+// A partial local login with no stated intent must not replace stored auth. The
+// same file explicitly disabling auth must still take effect.
 func TestSQLite_GovernanceMemoryAuthConfigFollowsTheStore(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 50, ResetDuration: "1M"}}}
+	readAuth := func() *configstore.AuthConfig {
+		t.Helper()
+		config, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer config.Close(ctx)
+		stored, err := config.ConfigStore.GetAuthConfig(ctx)
+		require.NoError(t, err)
+		require.True(t, stored.Equals(config.GovernanceConfig.AuthConfig), "store and in-memory auth disagree")
+		return stored
+	}
+	writePartial := func(rawAuth string) {
+		t.Helper()
+		raw, err := json.Marshal(configData)
+		require.NoError(t, err)
+		raw, err = sjson.SetRawBytes(raw, "governance.auth_config", []byte(rawAuth))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), raw, 0600))
+	}
+	const partial = `{"admin_username":"nested-admin"}`
 	createConfigFile(t, tempDir, configData)
-	config, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	config.Close(ctx)
+	require.Nil(t, readAuth())
+	writePartial(partial)
+	require.Nil(t, readAuth(), "a partial file login must not write new auth state")
 
-	configData.Governance.AuthConfig = &configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin")}
+	oidc := &configstore.OIDCConfig{
+		Enabled: true, IssuerURL: "https://id.example", ClientID: "bifrost",
+		RedirectURL: "https://ai.example/api/session/oidc/callback", AllowedSubjects: []string{"admin"},
+	}
+	configData.Governance.AuthConfig = &configstore.AuthConfig{IsEnabled: true, OIDC: oidc}
 	createConfigFile(t, tempDir, configData)
-	config, err = LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	defer config.Close(ctx)
-	assert.Nil(t, config.GovernanceConfig.AuthConfig, "an auth config the store does not hold reached memory")
+	stored := readAuth()
+	require.True(t, stored.OIDCEnabled())
+	require.False(t, stored.HasPassword())
+
+	configData.AuthConfig = &configstore.AuthConfig{
+		IsEnabled: true, AdminUserName: schemas.NewSecretVar("legacy-admin"), AdminPassword: schemas.NewSecretVar("fixture-pass"),
+	}
+	writePartial(partial)
+	stored = readAuth()
+	require.True(t, stored.OIDCEnabled(), "an incomplete canonical section must not replace stored OIDC with the deprecated top-level login")
+	require.True(t, oidc.Equals(stored.OIDC))
+
+	writePartial(`{"admin_username":"nested-admin","is_enabled":false}`)
+	stored = readAuth()
+	require.NotNil(t, stored)
+	require.False(t, stored.IsEnabled, "explicit disable must still take effect without both local credentials")
+	require.Nil(t, stored.OIDC)
+	require.Equal(t, "nested-admin", stored.AdminUserName.GetValue())
+
+	configData.Governance.AuthConfig = nil
+	createConfigFile(t, tempDir, configData)
+	stored = readAuth()
+	require.True(t, stored.IsEnabled, "an unshadowed top-level login must still take effect")
+	require.Equal(t, "legacy-admin", stored.AdminUserName.GetValue())
 }
 
 // TestGovernanceSyncRetryDelayIsJittered: 100ms doubling per attempt, within ±50%.
