@@ -130,6 +130,7 @@ export default function DashboardPage() {
 
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			...(urlState.period
 				? { period: urlState.period }
 				: {
@@ -176,6 +177,7 @@ export default function DashboardPage() {
 			...(urlState.topic_ids.length > 0 && { topic_ids: urlState.topic_ids }),
 		}),
 		[
+			timezone,
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
@@ -213,11 +215,11 @@ export default function DashboardPage() {
 
 	const mcpFilters = useMemo<MCPToolLogFilters>(() => {
 		const {
-			period, start_time, end_time, status, virtual_key_ids, agent_names, session_id,
+			period, start_time, end_time, timezone, status, virtual_key_ids, agent_names, session_id,
 			agent_correlation_id, user_ids, team_ids, customer_ids, business_unit_ids, project_ids, apps,
 		} = filters;
 		return {
-			period, start_time, end_time, status, virtual_key_ids, agent_names, session_id,
+			period, start_time, end_time, timezone, status, virtual_key_ids, agent_names, session_id,
 			agent_correlation_id, user_ids, team_ids, customer_ids, business_unit_ids, project_ids, apps,
 			tool_names: selectedMcpToolNames.length ? selectedMcpToolNames : undefined,
 			server_labels: selectedMcpServerLabels.length ? selectedMcpServerLabels : undefined,
