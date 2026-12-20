@@ -17667,6 +17667,24 @@ func TestSQLite_SourceOfTruthConfigJSON_KeyGuardErrorKeepsEveryKey(t *testing.T)
 	assert.Equal(t, []string{"vk-a", "vk-b", "vk-c"}, ids)
 }
 
+// governanceDeleteTrace records the tables a single test transaction deletes from.
+type governanceDeleteTrace struct {
+	gormlogger.Interface
+	onDelete func(table string)
+}
+
+func (l governanceDeleteTrace) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+	return sql, nil
+}
+
+func (l governanceDeleteTrace) Trace(_ context.Context, _ time.Time, query func() (string, int64), _ error) {
+	sql, _ := query()
+	if target, ok := strings.CutPrefix(sql, "DELETE FROM "); ok {
+		table, _, _ := strings.Cut(target, " ")
+		l.onDelete(strings.Trim(table, "`\""))
+	}
+}
+
 // TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys: only a dropped key whose name
 // or value a file entry takes goes early. A protected colliding key is kept and nothing is locked; a dropped
 // key nothing collides with is left to the prune.
@@ -17708,36 +17726,38 @@ func TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys(t *
 		return ids
 	}
 
-	// Records, at each delete the store runs, whether the limits were already locked.
+	// Observe SQL on these transactions, not the sweeps LoadConfig starts on the same store.
 	locks := newGovernanceLimitLocks()
-	var deletes, deletesBeforeLocks int
-	require.NoError(t, config.ConfigStore.DB().Callback().Delete().Before("gorm:delete").Register("test:delete_after_locks", func(*gorm.DB) {
-		deletes++
-		if !locks.budgets["shared-budget"] || !locks.rateLimits["shared-rl"] {
-			deletesBeforeLocks++
-		}
-	}))
-	t.Cleanup(func() { _ = config.ConfigStore.DB().Callback().Delete().Remove("test:delete_after_locks") })
+	var deleteTables, deletesBeforeLocks []string
+	trace := governanceDeleteTrace{
+		Interface: gormlogger.Discard,
+		onDelete: func(table string) {
+			deleteTables = append(deleteTables, table)
+			if !locks.budgets["shared-budget"] || !locks.rateLimits["shared-rl"] {
+				deletesBeforeLocks = append(deletesBeforeLocks, table)
+			}
+		},
+	}
 
 	// Both colliding keys protected: nothing goes and nothing is locked.
 	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true, "vk-by-value": true})
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx.Session(&gorm.Session{Logger: trace}), locks, stored, configData, dropped, map[string]bool{"vk-guarded": true, "vk-by-value": true})
 		assert.False(t, deleted)
 		return err
 	}))
 	assert.Empty(t, locks.budgets, "budgets were locked with nothing to delete")
 	assert.Empty(t, locks.rateLimits, "rate limits were locked with nothing to delete")
-	assert.Zero(t, deletes, "a delete ran with every colliding key protected")
+	assert.Empty(t, deleteTables, "a delete ran with every colliding key protected")
 	assert.Equal(t, []string{"vk-by-value", "vk-guarded", "vk-unrelated"}, storedIDs(), "a protected colliding key was deleted")
 
 	// With vk-guarded protected, only vk-by-value goes, after the limits are locked.
 	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true})
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx.Session(&gorm.Session{Logger: trace}), locks, stored, configData, dropped, map[string]bool{"vk-guarded": true})
 		assert.True(t, deleted)
 		return err
 	}))
-	assert.Positive(t, deletes, "the colliding key was not deleted")
-	assert.Zero(t, deletesBeforeLocks, "a delete ran before the limits were locked")
+	assert.Contains(t, deleteTables, tables.TableVirtualKey{}.TableName(), "the colliding key was not deleted")
+	assert.Empty(t, deletesBeforeLocks, "a delete ran before the limits were locked")
 	assert.Equal(t, []string{"vk-guarded", "vk-unrelated"}, storedIDs(), "a non-colliding key was deleted early, or the colliding one was kept")
 
 	// A replica whose read still has vk-by-value, which another replica deleted, retries from a fresh read.
