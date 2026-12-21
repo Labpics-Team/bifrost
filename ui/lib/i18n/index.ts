@@ -42,37 +42,135 @@ export function getLocale(): SupportedLocale {
 	return isSupportedLocale(current) ? current : DEFAULT_LOCALE;
 }
 
-let latestLocaleChoice: { locale: SupportedLocale; entered: boolean } | undefined;
+interface LocaleChoice {
+	locale: SupportedLocale;
+	entered: boolean;
+	pending: boolean;
+	wake?: () => void;
+}
 
-export async function changeLocale(locale: SupportedLocale, visibleNamespace?: I18nNamespace): Promise<SupportedLocale> {
-	const choice = { locale, entered: false };
-	latestLocaleChoice = choice;
-	localeDetector.cacheUserLanguage(locale, ["localStorage"]);
+interface VisibleCatalogScope {
+	current(): { namespaces: readonly I18nNamespace[]; complete: boolean };
+	subscribe?(notify: () => void): () => void;
+}
 
-	if (visibleNamespace) {
-		// Invalidate an older native change without replacing the displayed language.
-		if (changingLocale) void i18n.changeLanguage(getLocale());
-		try {
-			const namespaces = [...new Set<I18nNamespace>(["common", visibleNamespace])];
-			await Promise.all(
-				namespaces.map(async (namespace) => {
-					if (i18n.hasResourceBundle(locale, namespace)) return;
-					const catalog = await loadCatalog(locale, namespace);
-					if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
-						i18n.addResourceBundle(locale, namespace, catalog);
-					}
-				}),
-			);
-		} catch {
-			return getLocale();
+let latestLocaleChoice: LocaleChoice | undefined;
+const localeSelectionListeners = new Set<() => void>();
+
+// Pickers track the requested choice while the page still uses its applied catalog.
+export function getLocaleSelection(): SupportedLocale {
+	return latestLocaleChoice?.pending ? latestLocaleChoice.locale : getLocale();
+}
+
+export function subscribeLocaleSelection(listener: () => void): () => void {
+	localeSelectionListeners.add(listener);
+	i18n.on("languageChanged", listener);
+	return () => {
+		localeSelectionListeners.delete(listener);
+		i18n.off("languageChanged", listener);
+	};
+}
+
+function publishLocaleSelection() {
+	for (const listener of localeSelectionListeners) listener();
+}
+
+function applyVisibleLocale(locale: SupportedLocale, namespaces: readonly I18nNamespace[]) {
+	// With an explicit locale, i18next starts loading synchronously from options.ns.
+	// Use only the catalogs already prepared for this action, not the native list
+	// accumulated by earlier views. Keep normal lazy registration after this call.
+	const registered = i18n.options.ns;
+	const scoped = [...namespaces];
+	i18n.options.ns = scoped;
+	try {
+		return i18n.changeLanguage(locale);
+	} finally {
+		i18n.options.ns = registered;
+		// Native events can synchronously mount consumers that call loadNamespaces.
+		if (Array.isArray(registered)) {
+			for (const namespace of scoped.slice(namespaces.length)) {
+				if (!registered.includes(namespace)) registered.push(namespace);
+			}
 		}
 	}
+}
 
-	if (latestLocaleChoice === choice) {
-		choice.entered = true;
-		await i18n.changeLanguage(locale);
+export async function changeLocale(locale: SupportedLocale, visibleScope?: VisibleCatalogScope): Promise<SupportedLocale> {
+	const previous = latestLocaleChoice;
+	const choice: LocaleChoice = { locale, entered: false, pending: true };
+	latestLocaleChoice = choice;
+	previous?.wake?.();
+	localeDetector.cacheUserLanguage(locale, ["localStorage"]);
+	publishLocaleSelection();
+
+	try {
+		if (latestLocaleChoice !== choice) return getLocale();
+		if (!visibleScope) {
+			choice.entered = true;
+			await i18n.changeLanguage(locale);
+			return getLocale();
+		}
+
+		// Invalidate an older native change without replacing the displayed language.
+		if (changingLocale) void applyVisibleLocale(getLocale(), ["common"]);
+
+		const required = () => {
+			const { namespaces, complete } = visibleScope.current();
+			return { namespaces: [...new Set<I18nNamespace>(["common", ...namespaces])], complete };
+		};
+		const unsubscribe = visibleScope.subscribe?.(() => {
+			// A native change can still be waiting on registered catalogs. Invalidate
+			// it at the navigation boundary before checking the new visible copy.
+			if (latestLocaleChoice === choice && choice.entered && changingLocale) {
+				choice.entered = false;
+				void applyVisibleLocale(getLocale(), ["common"]);
+			}
+			choice.wake?.();
+		});
+		try {
+			while (latestLocaleChoice === choice) {
+				const changed = new Promise<false>((resolve) => {
+					choice.wake = () => resolve(false);
+				});
+				const { namespaces, complete } = required();
+				const missing = namespaces.filter((namespace) => !i18n.hasResourceBundle(locale, namespace));
+
+				if (missing.length > 0) {
+					const catalogs = Promise.all(
+						missing.map(async (namespace) => {
+							try {
+								const catalog = await loadCatalog(locale, namespace);
+								if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
+									i18n.addResourceBundle(locale, namespace, catalog);
+								}
+							} catch (error) {
+								if (latestLocaleChoice === choice && required().namespaces.includes(namespace)) throw error;
+							}
+						}),
+					);
+					// A route that left the screen no longer holds the choice. Its import can still finish.
+					await Promise.race([catalogs, changed]);
+					continue;
+				}
+
+				choice.entered = true;
+				// Only a route that declares all of its mounted catalogs may bypass
+				// the native registered namespace list. Other routes keep native readiness.
+				const application = complete ? applyVisibleLocale(locale, namespaces) : i18n.changeLanguage(locale);
+				const applied = await Promise.race([application.then(() => true), changed]);
+				if (applied) break;
+			}
+		} catch {
+			return getLocale();
+		} finally {
+			choice.wake = undefined;
+			unsubscribe?.();
+		}
+		return getLocale();
+	} finally {
+		choice.pending = false;
+		if (latestLocaleChoice === choice) publishLocaleSelection();
 	}
-	return getLocale();
 }
 
 const CATALOG_WAIT_MS = 3000;

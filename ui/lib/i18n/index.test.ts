@@ -93,11 +93,56 @@ describe("document language", () => {
 		}
 	});
 
+	it("restores the native catalog list when a listener registers another view and changes the choice", async () => {
+		const french = Promise.withResolvers<void>();
+		const {
+			default: i18n,
+			changeLocale,
+			i18nReady,
+		} = await loadI18n(async (lang, ns) => {
+			if (lang === "fr" && ns === "common") await french.promise;
+		});
+		await i18nReady;
+		await i18n.loadNamespaces(["config", "shell"]);
+		const registered = i18n.options.ns;
+		const shell = { current: () => ({ namespaces: ["shell"] as const, complete: true }) };
+		let newer!: ReturnType<typeof changeLocale>;
+		const replaceRussian = (language: string) => {
+			if (language !== "ru") return;
+			i18n.off("languageChanging", replaceRussian);
+			void i18n.loadNamespaces("mcp");
+			newer = changeLocale("fr", shell);
+			throw new Error("interrupted language listener");
+		};
+		i18n.on("languageChanging", replaceRussian);
+
+		try {
+			await expect(changeLocale("ru", shell)).resolves.toBe("en");
+			expect(i18n.options.ns).toBe(registered);
+			expect(i18n.options.ns).toEqual(["common", "config", "shell", "mcp"]);
+			expect(documentElement.lang).toBe("en");
+
+			french.resolve();
+			await expect(newer).resolves.toBe("fr");
+			expect(i18n.options.ns).toBe(registered);
+			expect(documentElement.lang).toBe("fr");
+			expect(writes).toEqual(["ru", "fr"]);
+		} finally {
+			i18n.off("languageChanging", replaceRussian);
+			french.resolve();
+		}
+	});
+
 	it("keeps the previous Settings language while the latest choice loads", async () => {
 		const russianRequested = Promise.withResolvers<void>();
 		const russianResponse = Promise.withResolvers<void>();
 		let russianReads = 0;
-		const { default: i18n, changeLocale, getLocale, i18nReady } = await loadI18n(async (lang, ns) => {
+		const {
+			default: i18n,
+			changeLocale,
+			getLocale,
+			i18nReady,
+		} = await loadI18n(async (lang, ns) => {
 			if (lang !== "ru" || ns !== "config") return;
 			russianReads++;
 			russianRequested.resolve();
@@ -110,13 +155,13 @@ describe("document language", () => {
 
 		vi.useFakeTimers();
 		try {
-			const russian = changeLocale("ru", "config");
+			const russian = changeLocale("ru", { current: () => ({ namespaces: ["shell", "config"], complete: true }) });
 			await russianRequested.promise;
 			await vi.advanceTimersByTimeAsync(3000);
 			expect(getLocale()).toBe("fr");
 			expect(heading()).toBe("Paramètres client");
 
-			await expect(changeLocale("en", "config")).resolves.toBe("en");
+			await expect(changeLocale("en", { current: () => ({ namespaces: ["shell", "config"], complete: true }) })).resolves.toBe("en");
 			russianResponse.resolve();
 			await expect(russian).resolves.toBe("en");
 			expect(heading()).toBe("Client Settings");
@@ -145,9 +190,9 @@ describe("document language", () => {
 
 		vi.useFakeTimers();
 		try {
-			const slower = older.changeLocale("ru", "config");
+			const slower = older.changeLocale("ru", { current: () => ({ namespaces: ["shell", "config"], complete: true }) });
 			await russianRequested.promise;
-			await expect(newer.changeLocale("en", "config")).resolves.toBe("en");
+			await expect(newer.changeLocale("en", { current: () => ({ namespaces: ["shell", "config"], complete: true }) })).resolves.toBe("en");
 			await vi.advanceTimersByTimeAsync(3000);
 			expect(older.getLocale()).toBe("fr");
 			russianResponse.resolve();

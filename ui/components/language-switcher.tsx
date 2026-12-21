@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dropdownMenu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { changeLocale, getLocale, SUPPORTED_LOCALES, type SupportedLocale } from "@/lib/i18n";
-import { useMatch } from "@tanstack/react-router";
+import { useWorkspaceLocale } from "@/lib/i18n/useWorkspaceLocale";
 import { Check, Languages } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -65,14 +65,8 @@ export function LanguageSwitcher() {
  * Settings View, so this keeps the preference reachable for roles without it.
  */
 export function LanguageMenuSub() {
-	const { t, i18n } = useTranslation("common");
-	const clientSettings = useMatch({ from: "/workspace/config/client-settings", shouldThrow: false });
-	const current = (i18n.resolvedLanguage ?? getLocale()) as SupportedLocale;
-
-	const handleChange = (value: string) => {
-		if (value === current) return;
-		void changeLocale(value as SupportedLocale, clientSettings ? "config" : undefined);
-	};
+	const { t } = useTranslation("common");
+	const { selection, selectLocale } = useWorkspaceLocale();
 
 	return (
 		<DropdownMenuSub>
@@ -81,7 +75,7 @@ export function LanguageMenuSub() {
 				<span>{t("language")}</span>
 			</DropdownMenuSubTrigger>
 			<DropdownMenuSubContent>
-				<DropdownMenuRadioGroup value={current} onValueChange={handleChange}>
+				<DropdownMenuRadioGroup value={selection} onValueChange={(value) => selectLocale(value as SupportedLocale)}>
 					{SUPPORTED_LOCALES.map(({ code, label }) => (
 						<DropdownMenuRadioItem key={code} value={code} data-testid={`topbar-language-option-${code}`} className="cursor-pointer">
 							{label}
@@ -95,20 +89,14 @@ export function LanguageMenuSub() {
 
 /**
  * Form-style language picker for Client Settings. The choice is a per-browser
- * preference (persisted to localStorage by the i18n detector), so it applies
- * immediately and is independent of the page's Save button and RBAC.
+ * preference, independent of the page's Save button and RBAC. The selected
+ * language can change before its catalog is ready to display.
  */
 export function LanguageSelect({ id }: { id?: string }) {
-	const { i18n } = useTranslation("common");
-	const current = (i18n.resolvedLanguage ?? getLocale()) as SupportedLocale;
-
-	const handleChange = (value: string) => {
-		if (value === current) return;
-		void changeLocale(value as SupportedLocale, "config");
-	};
+	const { selection, selectLocale } = useWorkspaceLocale();
 
 	return (
-		<Select value={current} onValueChange={handleChange}>
+		<Select value={selection} onValueChange={(value) => selectLocale(value as SupportedLocale)}>
 			<SelectTrigger id={id} data-testid="client-settings-language-select" className="w-full shrink-0 sm:w-[180px]">
 				<SelectValue />
 			</SelectTrigger>
