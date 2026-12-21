@@ -47,7 +47,15 @@ const catalogLoaders = import.meta.glob<Catalog>(["/locales/*/*.json", "@enterpr
 const loaderByLocale = new Map<string, () => Promise<Catalog>>();
 for (const [file, load] of Object.entries(catalogLoaders)) {
 	const match = /\/([^/]+)\/([^/]+)\.json$/.exec(file);
-	if (match) loaderByLocale.set(`${match[1]}/${match[2]}`, load);
+	if (match) {
+		let pending: Promise<Catalog> | undefined;
+		loaderByLocale.set(`${match[1]}/${match[2]}`, () => {
+			pending ??= load().finally(() => {
+				pending = undefined;
+			});
+			return pending;
+		});
+	}
 }
 
 export async function loadCatalog(language: string, namespace: string): Promise<Catalog> {

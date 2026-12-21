@@ -2,9 +2,16 @@ import i18n, { type BackendModule } from "i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 import { initReactI18next } from "react-i18next";
 
-import { NAMESPACES, loadCatalog, resources } from "./resources";
+import { NAMESPACES, loadCatalog, resources, type I18nNamespace } from "./resources";
 
 export const LOCALE_STORAGE_KEY = "bifrost.locale";
+
+// A restored language never replaces a newer preference selected in another tab.
+const localeDetector = new LanguageDetector(undefined, {
+	order: ["localStorage", "navigator"],
+	lookupLocalStorage: LOCALE_STORAGE_KEY,
+	caches: [],
+});
 
 export const SUPPORTED_LOCALES = [
 	{ code: "en", label: "English" },
@@ -35,9 +42,36 @@ export function getLocale(): SupportedLocale {
 	return isSupportedLocale(current) ? current : DEFAULT_LOCALE;
 }
 
-// The language detector persists the choice to localStorage on every change.
-export async function changeLocale(locale: SupportedLocale): Promise<SupportedLocale> {
-	await i18n.changeLanguage(locale);
+let latestLocaleChoice: { locale: SupportedLocale; entered: boolean } | undefined;
+
+export async function changeLocale(locale: SupportedLocale, visibleNamespace?: I18nNamespace): Promise<SupportedLocale> {
+	const choice = { locale, entered: false };
+	latestLocaleChoice = choice;
+	localeDetector.cacheUserLanguage(locale, ["localStorage"]);
+
+	if (visibleNamespace) {
+		// Invalidate an older native change without replacing the displayed language.
+		if (changingLocale) void i18n.changeLanguage(getLocale());
+		try {
+			const namespaces = [...new Set<I18nNamespace>(["common", visibleNamespace])];
+			await Promise.all(
+				namespaces.map(async (namespace) => {
+					if (i18n.hasResourceBundle(locale, namespace)) return;
+					const catalog = await loadCatalog(locale, namespace);
+					if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
+						i18n.addResourceBundle(locale, namespace, catalog);
+					}
+				}),
+			);
+		} catch {
+			return getLocale();
+		}
+	}
+
+	if (latestLocaleChoice === choice) {
+		choice.entered = true;
+		await i18n.changeLanguage(locale);
+	}
 	return getLocale();
 }
 
@@ -64,7 +98,8 @@ const lazyCatalogBackend: BackendModule = {
 				}
 				// Recover a locale that initially had only fallback resources without
 				// undoing a different choice made while this catalog was in flight.
-				if (!changingLocale && i18n.language === language && i18n.resolvedLanguage !== language) {
+				const ownsLocale = !latestLocaleChoice || (latestLocaleChoice.entered && latestLocaleChoice.locale === language);
+				if (ownsLocale && !changingLocale && i18n.language === language && i18n.resolvedLanguage !== language) {
 					void i18n.changeLanguage(language);
 				}
 			},
@@ -93,7 +128,7 @@ if (!i18n.isInitialized) {
 	});
 	ready = i18n
 		.use(lazyCatalogBackend)
-		.use(LanguageDetector)
+		.use(localeDetector)
 		.use(initReactI18next)
 		.init({
 			resources,
@@ -110,11 +145,6 @@ if (!i18n.isInitialized) {
 			load: "currentOnly",
 			interpolation: {
 				escapeValue: false,
-			},
-			detection: {
-				order: ["localStorage", "navigator"],
-				lookupLocalStorage: LOCALE_STORAGE_KEY,
-				caches: ["localStorage"],
 			},
 			react: {
 				bindI18nStore: "added",

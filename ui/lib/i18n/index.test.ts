@@ -1,6 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const documentElement = { lang: "" };
+// The real detector checks storage support once. Keep the fake available across cases.
+const saved = new Map<string, string>();
+const writes: string[] = [];
+const localStorage = {
+	getItem: (key: string) => saved.get(key) ?? null,
+	setItem: (key: string, value: string) => {
+		saved.set(key, value);
+		if (key === "bifrost.locale") writes.push(value);
+	},
+	removeItem: (key: string) => saved.delete(key),
+};
 
 // Catalogs for "de" fail to load, so i18next falls back to English for that selection.
 async function loadI18n(beforeLoad?: (lang: string, ns: string) => Promise<void>) {
@@ -26,6 +37,9 @@ async function loadI18n(beforeLoad?: (lang: string, ns: string) => Promise<void>
 
 beforeEach(() => {
 	documentElement.lang = "";
+	saved.clear();
+	writes.length = 0;
+	vi.stubGlobal("window", { localStorage });
 });
 
 afterEach(() => {
@@ -76,6 +90,73 @@ describe("document language", () => {
 			expect(i18n.t("saveChanges", { ns: "config" })).toBe("Сохранить изменения");
 		} finally {
 			settingsResponse.resolve();
+		}
+	});
+
+	it("keeps the previous Settings language while the latest choice loads", async () => {
+		const russianRequested = Promise.withResolvers<void>();
+		const russianResponse = Promise.withResolvers<void>();
+		let russianReads = 0;
+		const { default: i18n, changeLocale, getLocale, i18nReady } = await loadI18n(async (lang, ns) => {
+			if (lang !== "ru" || ns !== "config") return;
+			russianReads++;
+			russianRequested.resolve();
+			await russianResponse.promise;
+		});
+		await i18nReady;
+		await changeLocale("fr");
+		await i18n.loadNamespaces("config");
+		const heading = () => i18n.t("clientSettings.title", { ns: "config" });
+
+		vi.useFakeTimers();
+		try {
+			const russian = changeLocale("ru", "config");
+			await russianRequested.promise;
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(getLocale()).toBe("fr");
+			expect(heading()).toBe("Paramètres client");
+
+			await expect(changeLocale("en", "config")).resolves.toBe("en");
+			russianResponse.resolve();
+			await expect(russian).resolves.toBe("en");
+			expect(heading()).toBe("Client Settings");
+			expect(russianReads).toBe(1);
+		} finally {
+			russianResponse.resolve();
+		}
+	});
+
+	it("preserves the most recent language choice across tabs", async () => {
+		saved.set("bifrost.locale", "fr");
+		const russianRequested = Promise.withResolvers<void>();
+		const russianResponse = Promise.withResolvers<void>();
+		const older = await loadI18n(async (lang, ns) => {
+			if (lang !== "ru" || ns !== "config") return;
+			russianRequested.resolve();
+			await russianResponse.promise;
+		});
+		await older.i18nReady;
+		await older.default.loadNamespaces("config");
+		const newer = await loadI18n();
+		await newer.i18nReady;
+		await newer.default.loadNamespaces("config");
+		expect([older.getLocale(), newer.getLocale()]).toEqual(["fr", "fr"]);
+		writes.length = 0;
+
+		vi.useFakeTimers();
+		try {
+			const slower = older.changeLocale("ru", "config");
+			await russianRequested.promise;
+			await expect(newer.changeLocale("en", "config")).resolves.toBe("en");
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(older.getLocale()).toBe("fr");
+			russianResponse.resolve();
+			await expect(slower).resolves.toBe("ru");
+			expect(newer.getLocale()).toBe("en");
+			expect(saved.get("bifrost.locale")).toBe("en");
+			expect(writes).toEqual(["ru", "en"]);
+		} finally {
+			russianResponse.resolve();
 		}
 	});
 

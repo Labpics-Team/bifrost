@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdownMenu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { changeLocale, getLocale, SUPPORTED_LOCALES, type SupportedLocale } from "@/lib/i18n";
+import { useMatch } from "@tanstack/react-router";
 import { Check, Languages } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -65,11 +66,12 @@ export function LanguageSwitcher() {
  */
 export function LanguageMenuSub() {
 	const { t, i18n } = useTranslation("common");
+	const clientSettings = useMatch({ from: "/workspace/config/client-settings", shouldThrow: false });
 	const current = (i18n.resolvedLanguage ?? getLocale()) as SupportedLocale;
 
 	const handleChange = (value: string) => {
 		if (value === current) return;
-		void changeLocale(value as SupportedLocale);
+		void changeLocale(value as SupportedLocale, clientSettings ? "config" : undefined);
 	};
 
 	return (
@@ -102,7 +104,7 @@ export function LanguageSelect({ id }: { id?: string }) {
 
 	const handleChange = (value: string) => {
 		if (value === current) return;
-		void changeLocale(value as SupportedLocale);
+		void changeLocale(value as SupportedLocale, "config");
 	};
 
 	return (
