@@ -1239,6 +1239,9 @@ func HandleAnthropicChatCompletionStreaming(
 		var messageID string
 		var modelName string
 		var finishReason *string
+		// Matched stop sequence and refusal detail from message_delta, set on the final chunk.
+		var stopSequence *string
+		var stopDetails *schemas.ResponsesStopDetails
 
 		usage := &schemas.BifrostLLMUsage{}
 		var promptUsage anthropicStreamPromptUsage
@@ -1461,6 +1464,10 @@ func HandleAnthropicChatCompletionStreaming(
 			if event.Delta != nil && event.Delta.StopReason != nil {
 				mappedReason := ConvertAnthropicFinishReasonToBifrost(*event.Delta.StopReason)
 				finishReason = &mappedReason
+				if *event.Delta.StopReason == AnthropicStopReasonStopSequence {
+					stopSequence = event.Delta.StopSequence
+				}
+				stopDetails = stopDetailsToBifrost(event.Delta.StopDetails)
 
 				// Override finish reason for structured output only when the SO tool
 				// was consumed into content AND no real tool calls were also emitted.
@@ -1544,6 +1551,7 @@ func HandleAnthropicChatCompletionStreaming(
 					}
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -1594,6 +1602,8 @@ func HandleAnthropicChatCompletionStreaming(
 
 		normalizeUsage()
 		response := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finishReason, chunkIndex, modelName, 0)
+		response.Choices[0].StopSequence = stopSequence
+		response.Choices[0].StopDetails = stopDetails
 		if postResponseConverter != nil {
 			response = postResponseConverter(response)
 			if response == nil {
@@ -2187,6 +2197,7 @@ func HandleAnthropicResponsesStream(
 					}
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.

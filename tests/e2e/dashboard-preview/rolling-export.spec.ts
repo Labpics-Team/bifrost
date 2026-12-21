@@ -284,7 +284,7 @@ for (const scenario of logsCsvCases) {
     }
     if (scenario.drift) expect(changed).toBe(true)
     expect(exports).toEqual([{
-      export: 'csv', limit: String(limit), sort_by: 'cost', order: 'desc', providers: provider,
+      export: 'csv', limit: String(limit), sort_by: 'cost', order: 'desc', providers: provider, timezone: 'America/New_York',
       start_time: new Date(start).toISOString(), end_time: new Date(t0).toISOString(),
     }])
   })

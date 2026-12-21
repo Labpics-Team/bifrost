@@ -63,8 +63,10 @@ describe("pricingFieldUnit", () => {
 		}
 	});
 
-	it("classifies the geo multiplier as a multiplier, not currency", () => {
+	it("classifies the geo multipliers as multipliers, not currency", () => {
 		expect(pricingFieldUnit("inference_geo_us_multiplier")).toBe("multiplier");
+		expect(pricingFieldUnit("regional_processing_uplift_multiplier_us")).toBe("multiplier");
+		expect(pricingFieldUnit("regional_processing_uplift_multiplier_eu")).toBe("multiplier");
 	});
 
 	it("classifies flat and per-unit costs as currency", () => {
@@ -93,8 +95,13 @@ describe("pricingFieldUnit", () => {
 			expect(byUnit[unit], `${field.key} resolved to unexpected unit ${unit}`).toBeDefined();
 			byUnit[unit].push(field.key);
 		}
-		expect(PRICING_FIELDS).toHaveLength(139);
-		expect(byUnit.multiplier).toEqual(["inference_geo_us_multiplier", "off_peak_cost_multiplier"]);
+		expect(new Set(PRICING_FIELDS.map(({ key }) => key)).size).toBe(PRICING_FIELDS.length);
+		expect(byUnit.multiplier).toEqual([
+			"inference_geo_us_multiplier",
+			"regional_processing_uplift_multiplier_us",
+			"regional_processing_uplift_multiplier_eu",
+			"off_peak_cost_multiplier",
+		]);
 		expect(byUnit.character).toEqual(["input_cost_per_character"]);
 		// Sanity: the split is real, not everything collapsing into one bucket.
 		expect(byUnit.token.length).toBeGreaterThan(20);

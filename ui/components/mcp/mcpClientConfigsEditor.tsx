@@ -68,7 +68,7 @@ export function MCPClientConfigsEditor({
 	emptyState,
 	allClientTools = false,
 }: MCPClientConfigsEditorProps) {
-	const { t } = useTranslation("governance");
+	const { t } = useTranslation(["governance", "mcp"]);
 	const resolvedLabel = label ?? t("mcpConfigs.title");
 	const resolvedTooltip = tooltip ?? (
 		<p>

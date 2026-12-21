@@ -13,6 +13,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { MCPStatuses, Statuses, UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
 import { useGetAgentsQuery, useGetMCPLogsFilterDataQuery } from "@/lib/store";
 import type { MCPToolLogFilters } from "@/lib/types/logs";
+import { countActiveLogFilters } from "@/lib/utils/logFilterCount";
 import { PanelLeftClose, RotateCcw, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -56,15 +57,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange, mode = "logs" }: MC
 		});
 	}, []);
 
-	const activeFilterCount = useMemo(() => {
-		const excludedKeys = ["start_time", "end_time", "content_search", "period", "polling"];
-		let count = Object.entries(filters).reduce((c, [key, value]) => {
-			if (excludedKeys.includes(key)) return c;
-			if (Array.isArray(value)) return c + value.length;
-			return c + (value ? 1 : 0);
-		}, 0);
-		return count;
-	}, [filters]);
+	const activeFilterCount = useMemo(() => countActiveLogFilters(filters), [filters]);
 
 	const handleReset = useCallback(() => {
 		onFiltersChange({

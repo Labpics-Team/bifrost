@@ -1442,28 +1442,39 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 	req.Method = string(ctx.Method())
 	req.Path = string(ctx.Request.URI().PathOriginal())
 
-	// Copy headers
+	// Copy headers, collecting repeated values so each combined string is built once.
+	var extraHeaderValues map[string][]string
 	for key, value := range ctx.Request.Header.All() {
-		name := string(key)
-		listValued := strings.EqualFold(name, "anthropic-beta") || strings.EqualFold(name, "openai-beta")
-		if listValued {
-			// Keep the native map key existing hooks update. Merge repeated
-			// fields case-insensitively into the first projected spelling.
+		keyStr := string(key)
+		// Native beta-header spelling may vary before fasthttp's header
+		// normalization. Keep one map entry for both caching and forwarding.
+		if strings.EqualFold(keyStr, "anthropic-beta") || strings.EqualFold(keyStr, "openai-beta") {
 			for projectedName := range req.Headers {
-				if strings.EqualFold(projectedName, name) {
-					name = projectedName
+				if strings.EqualFold(projectedName, keyStr) {
+					keyStr = projectedName
 					break
 				}
 			}
 		}
-		// Native beta headers are list-valued. The plugin wire format stores
-		// one string per name, so retain repeated fields as an equivalent list.
-		// The same projection reaches cache identity and the provider request.
-		if listValued && req.Headers[name] != "" {
-			req.Headers[name] += "," + string(value)
-		} else {
-			req.Headers[name] = string(value)
+		if _, ok := req.Headers[keyStr]; ok {
+			if extraHeaderValues == nil {
+				extraHeaderValues = make(map[string][]string)
+			}
+			extraValues, repeated := extraHeaderValues[keyStr]
+			if !repeated {
+				req.MarkHeaderCombined(keyStr)
+			}
+			extraHeaderValues[keyStr] = append(extraValues, string(value))
+			continue
 		}
+		req.Headers[keyStr] = string(value)
+	}
+	for key, values := range extraHeaderValues {
+		separator := ", "
+		if strings.EqualFold(key, "anthropic-beta") || strings.EqualFold(key, "openai-beta") {
+			separator = "," // Keep existing beta cache identity and wire bytes.
+		}
+		req.Headers[key] += separator + strings.Join(values, separator)
 	}
 
 	// Copy query params
@@ -1583,8 +1594,9 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	bodyMode := pluginRequestBodyMode(ctx)
 	// Apply headers
 	for key, value := range req.Headers {
-		if strings.EqualFold(key, "anthropic-beta") || strings.EqualFold(key, "openai-beta") {
-			// fasthttp.Set replaces only the first field of a repeated name.
+		// Set replaces only the first ordinary header value. Remove all original values
+		// only when conversion combined them into a single plugin-visible value.
+		if req.HeaderWasCombined(key) {
 			ctx.Request.Header.Del(key)
 		}
 		ctx.Request.Header.Set(key, value)

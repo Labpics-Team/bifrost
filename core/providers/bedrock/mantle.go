@@ -167,6 +167,10 @@ func (provider *BedrockProvider) mantleChatCompletions(
 		}
 	}
 
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIChatCompletionRequest(
 		ctx,
 		provider.mantleClient,
@@ -204,6 +208,10 @@ func (provider *BedrockProvider) mantleChatCompletionsStream(
 		signer = func(body []byte) (map[string]string, *schemas.BifrostError) {
 			return SignMantleV4Headers(ctx, body, url, "text/event-stream", key, region, provider.networkConfig.ExtraHeaders)
 		}
+	}
+
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
 	return openai.HandleOpenAIChatCompletionStreaming(
@@ -249,6 +257,10 @@ func (provider *BedrockProvider) mantleResponses(
 		}
 	}
 
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		provider.mantleClient,
@@ -291,6 +303,10 @@ func (provider *BedrockProvider) mantleResponsesStream(
 		signer = func(body []byte) (map[string]string, *schemas.BifrostError) {
 			return SignMantleV4Headers(ctx, body, url, "text/event-stream", key, region, provider.networkConfig.ExtraHeaders)
 		}
+	}
+
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
 	return openai.HandleOpenAIResponsesStreaming(

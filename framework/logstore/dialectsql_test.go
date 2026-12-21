@@ -62,13 +62,13 @@ func TestSQLiteHistogramBucketPreservesTimestampSemantics(t *testing.T) {
 		}
 	}
 
-	// All timestamp formats, including old offsets and a bucket-edge
-	// fraction, should land in exactly the same group as the former SQL.
+	// Keep integer-epoch extraction equivalent to text conversion across old offsets
+	// and bucket-edge fractions, with floor semantics on both sides of 1970.
 	for _, bucketSize := range []int64{1, 17, 60, 900, 3600, 86400} {
 		t.Run(fmt.Sprint(bucketSize), func(t *testing.T) {
 			stmt, err := db.Prepare(fmt.Sprintf(
-				"SELECT %s, (CAST(strftime('%%s', timestamp) AS INTEGER) / ?) * ? FROM (SELECT ? AS timestamp)",
-				unixBucketExpr("sqlite", bucketSize),
+				"SELECT %s, epoch - ((epoch %% ?) + ?) %% ? FROM (SELECT CAST(strftime('%%s', ?) AS INTEGER) AS epoch, ? AS timestamp)",
+				sqliteFloorBucket("timestamp", bucketSize),
 			))
 			if err != nil {
 				t.Fatal(err)
@@ -76,7 +76,7 @@ func TestSQLiteHistogramBucketPreservesTimestampSemantics(t *testing.T) {
 			defer stmt.Close()
 			for _, timestamp := range timestamps {
 				var actual, previous sql.NullInt64
-				if err := stmt.QueryRow(bucketSize, bucketSize, timestamp).Scan(&actual, &previous); err != nil {
+				if err := stmt.QueryRow(bucketSize, bucketSize, bucketSize, timestamp, timestamp).Scan(&actual, &previous); err != nil {
 					t.Fatalf("bucket for %v: %v", timestamp, err)
 				}
 				if actual != previous {

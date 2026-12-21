@@ -24,7 +24,9 @@ import (
 // wsSpanTestAccount is a minimal offline Account exposing OpenAI with one keyed
 // entry, so GetProviderByKey / SelectKeyForProviderRequestType resolve without
 // any network call.
-type wsSpanTestAccount struct{}
+type wsSpanTestAccount struct {
+	baseURL string // the fake upstream the provider is configured for
+}
 
 func (wsSpanTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
@@ -42,12 +44,14 @@ func (wsSpanTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelPr
 	}}, nil
 }
 
-func (wsSpanTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+func (a wsSpanTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	if p != schemas.OpenAI {
 		return nil, fmt.Errorf("unsupported provider %s", p)
 	}
+	networkConfig := schemas.DefaultNetworkConfig
+	networkConfig.BaseURL = a.baseURL
 	return &schemas.ProviderConfig{
-		NetworkConfig:            schemas.DefaultNetworkConfig,
+		NetworkConfig:            networkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
 	}, nil
 }
@@ -386,4 +390,20 @@ func runNativeTurn(t *testing.T, h *WSResponsesHandler, session *bfws.Session) b
 	require.Nil(t, failure)
 	require.Nil(t, stream)
 	return handled
+}
+
+// TestWSTurnSpanResponseCarriesProcessingRegion pins that the response the llm.call span of a
+// native WebSocket turn is priced from carries the region of the upstream connection, so the
+// span's cost includes the regional uplift the billed cost applies.
+func TestWSTurnSpanResponseCarriesProcessingRegion(t *testing.T) {
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5.4"}
+	for _, region := range []schemas.ProcessingRegion{schemas.ProcessingRegionNone, schemas.ProcessingRegionUS, schemas.ProcessingRegionEU} {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type:     schemas.ResponsesStreamResponseTypeCompleted,
+			Response: &schemas.BifrostResponsesResponse{},
+		}
+		resp := buildWSTurnSpanResponse(streamResp, req, region)
+		require.NotNil(t, resp)
+		require.Equal(t, region, resp.GetExtraFields().RoutingInfo.ProcessingRegion, "region %q", region.InferenceGeo())
+	}
 }

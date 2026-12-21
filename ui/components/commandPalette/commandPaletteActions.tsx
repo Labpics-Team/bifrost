@@ -5,7 +5,8 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { withActionParam, withActionParamOnPage } from "@/hooks/useActionParam";
-import { changeLocale, getLocale, SUPPORTED_LOCALES } from "@/lib/i18n";
+import { getLocale, SUPPORTED_LOCALES } from "@/lib/i18n";
+import { useWorkspaceLocale } from "@/lib/i18n/useWorkspaceLocale";
 import { RbacOperation, useRbacContext } from "@enterprise/lib";
 
 import type { PaletteAction, PaletteNavCommand } from "./commandPalette.utils";
@@ -51,6 +52,7 @@ export function usePaletteActions({ close, commands, currentId }: PaletteActions
 	const { isAllowed } = useRbacContext();
 	const router = useRouter();
 	const locale = i18n.resolvedLanguage ?? getLocale();
+	const { selection, selectLocale } = useWorkspaceLocale();
 
 	const createActions = useMemo(() => {
 		const pagesByHref = new Map(commands.map((c) => [c.href, c]));
@@ -143,16 +145,16 @@ export function usePaletteActions({ close, commands, currentId }: PaletteActions
 						id: `language:${code}`,
 						title: label,
 						keywords: localeKeywords(code, locale),
-						checked: locale === code,
+						checked: selection === code,
 						run: () => {
-							if (locale !== code) void changeLocale(code);
+							selectLocale(code);
 							close();
 						},
 					})),
 				},
 			},
 		];
-	}, [t, tCommon, theme, setTheme, locale, close, createActions]);
+	}, [t, tCommon, theme, setTheme, locale, selection, selectLocale, close, createActions]);
 
 	return { actions, thisPage };
 }

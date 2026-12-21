@@ -234,7 +234,9 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
 					<ReduxProvider>
 						<NuqsAdapter>
 							<RbacProvider>
-								<AppContent>{children}</AppContent>
+								<AppContent>
+									<Suspense fallback={<FullPageLoader />}>{children}</Suspense>
+								</AppContent>
 								{process.env.NODE_ENV === "development" && !process.env.BIFROST_DISABLE_PROFILER && <DevProfiler />}
 							</RbacProvider>
 						</NuqsAdapter>
