@@ -30,6 +30,7 @@ type LogManager interface {
 
 	// Search searches for log entries based on filters and pagination
 	Search(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions) (*logstore.SearchResult, error)
+	WalkLogExport(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions, emit func(logstore.LogExportRow) error) error
 
 	// GetSessionLogs returns paginated logs for a single parent_request_id session.
 	GetSessionLogs(ctx context.Context, sessionID string, pagination *logstore.PaginationOptions) (*logstore.SessionDetailResult, error)
@@ -238,6 +239,13 @@ func (p *PluginLogManager) Search(ctx context.Context, filters *logstore.SearchF
 		return nil, fmt.Errorf("filters and pagination cannot be nil")
 	}
 	return p.plugin.SearchLogs(ctx, *filters, *pagination)
+}
+
+func (p *PluginLogManager) WalkLogExport(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions, emit func(logstore.LogExportRow) error) error {
+	if filters == nil || pagination == nil {
+		return fmt.Errorf("filters and pagination cannot be nil")
+	}
+	return p.plugin.store.WalkLogExport(ctx, *filters, *pagination, emit)
 }
 
 func (p *PluginLogManager) GetSessionLogs(ctx context.Context, sessionID string, pagination *logstore.PaginationOptions) (*logstore.SessionDetailResult, error) {

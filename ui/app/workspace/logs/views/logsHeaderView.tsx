@@ -540,10 +540,8 @@ export function LogsHeaderView({
 				onOpenChange={setExportDialogOpen}
 				filters={filters}
 				currentPageLogs={currentPageLogs}
-				totalLogs={totalLogs}
 				sortBy={sortBy}
 				order={order}
-				grouped={grouped}
 			/>
 		</div>
 	);

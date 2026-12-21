@@ -1339,6 +1339,10 @@ func (m *dashboardLogManager) Search(ctx context.Context, filters *logstore.Sear
 	return &logstore.SearchResult{Logs: m.searchLogs, Pagination: logstore.PaginationOptions{TotalCount: int64(len(m.searchLogs))}}, nil
 }
 
+func (m *dashboardLogManager) WalkLogExport(context.Context, *logstore.SearchFilters, *logstore.PaginationOptions, func(logstore.LogExportRow) error) error {
+	return errors.New("unexpected log export")
+}
+
 // GetSessionLogs implements the test double used by logging handler tests.
 func (m *dashboardLogManager) GetSessionLogs(ctx context.Context, sessionID string, pagination *logstore.PaginationOptions) (*logstore.SessionDetailResult, error) {
 	return nil, nil

@@ -3,6 +3,7 @@ import {
 	CostHistogramResponse,
 	DimensionRankingsResponse,
 	LatencyHistogramResponse,
+	type LogCSVFields,
 	LogEntry,
 	LogFilters,
 	LogSessionDetailResponse,
@@ -202,6 +203,15 @@ export const logsApi = baseApi.injectEndpoints({
 				},
 			}),
 			providesTags: ["Logs"],
+		}),
+
+		// An export is a one-off read, not a cached table page.
+		exportLogs: builder.mutation<LogCSVFields[], { filters: LogFilters; limit: number; sortBy: string; order: string }>({
+			query: ({ filters, limit, sortBy, order }) => ({
+				url: "/logs",
+				method: "GET",
+				params: { ...buildFilterParams(filters), export: "csv", limit, sort_by: sortBy, order },
+			}),
 		}),
 
 		// openingId scopes cache ownership only; it is never sent to the server.
@@ -540,6 +550,7 @@ export const logsApi = baseApi.injectEndpoints({
 
 export const {
 	useGetLogsQuery,
+	useExportLogsMutation,
 	useGetLogsStatsQuery,
 	useGetLogsHistogramQuery,
 	useGetLogsTokenHistogramQuery,

@@ -190,3 +190,232 @@ test('Rolling CSV uses one window across tabs and discards a late export after s
     releaseA()
   }
 })
+
+const logsCsvCases = [
+  { title: 'empty results', rows: 0 },
+  { title: 'a result despite the visible table count being zero', rows: 1 },
+  { title: 'exactly 1,000 values', rows: 1000 },
+  { title: 'more than a table page', rows: 1001 },
+  { title: 'the selected limit', rows: 1002, cap: 1001 },
+  { title: 'the maximum export limit', rows: 10001, cap: 12000 },
+  { title: 'one snapshot while a returned request is repriced', rows: 2002, cap: 2000, drift: true },
+]
+
+for (const scenario of logsCsvCases) {
+  test('Logs CSV downloads ' + scenario.title, async ({ context, page, baseURL }) => {
+    const origin = new URL(baseURL!).origin
+    const start = t0 - 72 * hour
+    const provider = 'openai'
+    const limit = Math.min(scenario.cap ?? 10000, 10000)
+    const logRows = Array.from({ length: scenario.rows }, (_, i) => ({
+      id: 'log-' + i, timestamp: new Date(start + 1000 + i).toISOString(),
+      object: 'chat.completion', status: 'success', provider, model: 'fixture',
+      cost: scenario.drift ? i === 0 ? 100 : i < 1000 ? 90 : i === 1000 ? 80 : 3 : scenario.rows - i,
+    }))
+    const expected = logRows.slice(0, limit).map(row => [row.id, row.cost])
+    // The table's estimate is not a license to discard rows.
+    const stats = { total_requests: scenario.drift ? 2002 : Math.max(0, scenario.rows - 1), success_rate: 100 }
+    const meta = new Map<string, unknown>([
+      ['/api/config', { is_db_connected: true, is_logs_connected: true, client_config: {}, framework_config: {}, disable_onboarding: true }],
+      ['/api/session/is-auth-enabled', { is_auth_enabled: false }],
+      ['/api/version', '0.0.0'],
+      ['/api/providers', { providers: [{ name: provider }] }],
+      ['/api/logs/filterdata', { providers: [provider], models: ['fixture'], metadata_keys: {} }],
+    ])
+    const exports: Record<string, string>[] = []
+    const downloads: import('@playwright/test').Download[] = []
+    let changed = false
+    page.on('download', file => downloads.push(file))
+    await context.routeWebSocket('**/*', socket => socket.close())
+    await context.route('**/*', async route => {
+      const { origin: seen, pathname, searchParams } = new URL(route.request().url())
+      if (seen !== origin) return route.abort()
+      if (!pathname.startsWith('/api/')) return route.continue()
+      if (route.request().method() !== 'GET') return route.abort()
+      if (meta.has(pathname)) return route.fulfill({ json: meta.get(pathname) })
+      if (pathname === '/api/logs/stats') return route.fulfill({ json: stats })
+      if (pathname.startsWith('/api/logs/histogram')) return route.fulfill({ json: emptyBuckets })
+      if (pathname !== '/api/logs') return route.fulfill({ status: 404, json: { message: 'Not part of this fixture' } })
+      const offset = Number(searchParams.get('offset')), pageSize = Number(searchParams.get('limit'))
+      if (!searchParams.has('group_sessions')) exports.push(Object.fromEntries(searchParams))
+      if (searchParams.get('export') === 'csv') {
+        const captured = logRows.slice(0, pageSize).map(row => ({ ...row }))
+        if (scenario.drift) {
+          logRows[0].cost = 1
+          logRows.push(logRows.shift()!)
+          changed = true
+        }
+        return route.fulfill({ json: captured })
+      }
+      // The former client reads from an offset after the same concurrent write.
+      if (scenario.drift && !searchParams.has('group_sessions') && offset > 0 && !changed) {
+        logRows[0].cost = 1
+        logRows.push(logRows.shift()!)
+        changed = true
+      }
+      return route.fulfill({
+        json: { has_logs: true, logs: logRows.slice(offset, offset + pageSize), stats, pagination: { offset, limit: pageSize, total_count: stats.total_requests } },
+      })
+    })
+
+    const by = (id: string) => page.getByTestId(id)
+    await page.goto('/workspace/logs?grouped=true&polling=false&providers=' + provider
+      + '&start_time=' + start / 1000 + '&end_time=' + t0 / 1000 + '&sort_by=cost&order=desc')
+    await by('logs-more-actions-btn').click()
+    await by('logs-export-btn').click()
+    await by('logs-export-scope-all').click()
+    if (scenario.cap !== undefined) await by('logs-export-max-limit').fill(String(scenario.cap))
+    await by('logs-export-confirm-btn').click()
+    if (expected.length === 0) {
+      await expect(page.getByText('No logs matched the selected filters to export')).toBeVisible()
+      await expect(page.getByRole('dialog')).toBeHidden()
+      expect(downloads).toHaveLength(0)
+    } else {
+      await expect.poll(() => downloads.length).toBe(1)
+      const csv = readFileSync(await downloads[0].path(), 'utf8').replace(/^\uFEFF/, '')
+      const [header, ...lines] = csv.trimEnd().split('\n')
+      const idColumn = header.split(',').indexOf('"Request ID"')
+      const costColumn = header.split(',').indexOf('"Cost ($)"')
+      expect(lines).toHaveLength(expected.length)
+      expect(lines.map(line => {
+        const cells = line.split(',')
+        return [JSON.parse(cells[idColumn]), Number(JSON.parse(cells[costColumn]))]
+      })).toEqual(expected)
+    }
+    if (scenario.drift) expect(changed).toBe(true)
+    expect(exports).toEqual([{
+      export: 'csv', limit: String(limit), sort_by: 'cost', order: 'desc', providers: provider, timezone: 'America/New_York',
+      start_time: new Date(start).toISOString(), end_time: new Date(t0).toISOString(),
+    }])
+  })
+}
+
+test('Logs CSV finishes the accepted selection after Back unless cancelled', async ({ context, page, baseURL }) => {
+  const origin = new URL(baseURL!).origin
+  const start = t0 - hour
+  const makeLog = (id: string, team: typeof teams[number], user: string, cost: number) => ({
+    id, timestamp: new Date(start + 1000).toISOString(), object: 'chat.completion', status: 'success',
+    provider: 'openai', model: 'fixture-' + id, team_id: team.id, team_name: team.name,
+    user_id: user.toLowerCase(), user_name: user, cost,
+  })
+  const logRows = [
+    makeLog('b-ada', teams[1], 'Ada', 51),
+    makeLog('a-ben', teams[0], 'Ben', 25),
+    makeLog('a-ada', teams[0], 'Ada', 11.25),
+  ]
+  const meta = new Map<string, unknown>([
+    ['/api/config', { is_db_connected: true, is_logs_connected: true, client_config: {}, framework_config: {}, disable_onboarding: true }],
+    ['/api/session/is-auth-enabled', { is_auth_enabled: false }],
+    ['/api/version', '0.0.0'],
+    ['/api/providers', { providers: [{ name: 'openai' }] }],
+    ['/api/logs/filterdata', { teams, users: [{ id: 'ada', name: 'Ada' }, { id: 'ben', name: 'Ben' }], metadata_keys: {} }],
+  ])
+  const exports: Record<string, string>[] = []
+  const downloads: import('@playwright/test').Download[] = []
+  page.on('download', file => downloads.push(file))
+  let hold: Promise<void> | undefined
+  let release = () => {}
+  await context.routeWebSocket('**/*', socket => socket.close())
+  await context.route('**/*', async route => {
+    const { origin: seen, pathname, searchParams } = new URL(route.request().url())
+    if (seen !== origin) return route.abort()
+    if (!pathname.startsWith('/api/')) return route.continue()
+    if (route.request().method() !== 'GET') return route.abort()
+    if (meta.has(pathname)) return route.fulfill({ json: meta.get(pathname) })
+    if (pathname.startsWith('/api/logs/histogram')) return route.fulfill({ json: emptyBuckets })
+    const includes = (key: string, value: string) => searchParams.get(key)?.split(',').includes(value) ?? true
+    const matching = logRows.filter(row => includes('team_ids', row.team_id) && includes('user_ids', row.user_id))
+    const stats = { total_requests: matching.length, success_rate: 100 }
+    if (pathname === '/api/logs/stats') return route.fulfill({ json: stats })
+    if (pathname !== '/api/logs') return route.fulfill({ status: 404, json: { message: 'Not part of this fixture' } })
+    const limit = Number(searchParams.get('limit')), offset = Number(searchParams.get('offset'))
+    if (searchParams.get('export') === 'csv') {
+      exports.push(Object.fromEntries(searchParams))
+      await hold
+      if (route.request().failure()) return // The browser's Cancel already stopped this request.
+      return route.fulfill({ json: matching.slice(0, limit) })
+    }
+    return route.fulfill({ json: { has_logs: true, logs: matching.slice(offset, offset + limit), stats, pagination: { offset, limit, total_count: matching.length } } })
+  })
+
+  const by = (id: string) => page.getByTestId(id)
+  const dialog = page.getByRole('dialog', { name: 'Export Logs' })
+  const table = by('logs-table')
+  const bRow = table.getByText('fixture-b-ada', { exact: true })
+  const openExport = async () => {
+    await by('logs-more-actions-btn').click()
+    await by('logs-export-btn').click()
+  }
+  const startExport = async () => {
+    await openExport()
+    await by('logs-export-scope-all').click()
+    await by('logs-export-max-limit').fill('5')
+    hold = new Promise<void>(resolve => { release = resolve })
+    const request = page.waitForRequest(r => r.method() === 'GET' && new URL(r.url()).searchParams.get('export') === 'csv')
+    await by('logs-export-confirm-btn').click()
+    return request
+  }
+  const backToBothTeams = async () => {
+    await page.goBack()
+    await expect(page).toHaveURL(url => url.searchParams.get('team_ids') === teamA + ',' + teamB)
+    await expect(dialog).toBeHidden()
+    await expect(bRow).toBeVisible()
+  }
+  const reopenAccepted = async () => {
+    await openExport()
+    await expect(by('logs-export-confirm-btn')).toBeDisabled()
+    await expect(by('logs-export-cancel-btn')).toHaveText('Cancel Export')
+    await expect(dialog.getByText('Filters applied: teams (1)', { exact: true })).toBeVisible()
+    await expect(by('logs-export-scope-current')).toContainText('1 entry')
+    await expect(by('logs-export-max-limit')).toHaveValue('5')
+  }
+
+  try {
+    await page.clock.setFixedTime(new Date(t0))
+    await page.goto('/workspace/logs?grouped=true&polling=false&team_ids=' + teamA + ',' + teamB + '&user_ids=ada'
+      + '&start_time=' + start / 1000 + '&end_time=' + t0 / 1000 + '&sort_by=cost&order=desc')
+    await expect(bRow).toBeVisible()
+    const teamBCheckbox = page.locator('label[data-testid^="teams-filter-checkbox-"]').filter({ hasText: 'Team B' }).getByRole('checkbox')
+    await teamBCheckbox.click()
+    await expect(page).toHaveURL(url => url.searchParams.get('team_ids') === teamA)
+    await expect(bRow).toHaveCount(0)
+    await expect(table.getByText('fixture-a-ada', { exact: true })).toBeVisible()
+
+    await startExport()
+    await backToBothTeams()
+    await reopenAccepted()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    const downloaded = page.waitForEvent('download')
+    release()
+    const file = await downloaded
+    expect(file.suggestedFilename()).toBe('logs-2026-03-08.csv')
+    const [header, ...lines] = readFileSync(await file.path(), 'utf8').replace(/^\uFEFF/, '').trimEnd().split('\n')
+    expect(lines).toHaveLength(1)
+    const cells = lines[0].split(',')
+    expect(['Request ID', 'Team', 'User', 'Cost ($)'].map(name => JSON.parse(cells[header.split(',').indexOf('"' + name + '"')])))
+      .toEqual(['a-ada', 'Team A', 'Ada', '11.25'])
+
+    await page.goForward()
+    await expect(page).toHaveURL(url => url.searchParams.get('team_ids') === teamA)
+    await expect(dialog).toBeHidden()
+    await expect(bRow).toHaveCount(0)
+    const cancelled = await startExport()
+    await backToBothTeams()
+    await reopenAccepted()
+    const failed = page.waitForEvent('requestfailed', request => request === cancelled)
+    await by('logs-export-cancel-btn').click()
+    expect((await failed).failure()?.errorText).toContain('ERR_ABORTED')
+    release()
+    await expect(page.getByText('Export cancelled', { exact: true })).toBeVisible()
+    await expect(dialog.getByText('Filters applied: teams (2)', { exact: true })).toBeVisible()
+    expect(downloads).toHaveLength(1)
+    const scope = {
+      export: 'csv', limit: '5', sort_by: 'cost', order: 'desc', team_ids: teamA, user_ids: 'ada', timezone: 'America/New_York',
+      start_time: new Date(start).toISOString(), end_time: new Date(t0).toISOString(),
+    }
+    expect(exports).toEqual([scope, scope])
+  } finally {
+    release()
+  }
+})
