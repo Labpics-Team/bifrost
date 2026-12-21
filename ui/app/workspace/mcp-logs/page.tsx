@@ -23,7 +23,7 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
-import { parseAsSafeString } from "@/lib/queryParamsParser";
+import { parseAsMcpTeamIds, parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseAsArrayOf, parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createMCPColumns } from "./views/columns";
@@ -63,7 +63,7 @@ export default function MCPLogsPage() {
 		{
 			tool_names: parseAsArrayOf(parseAsString).withDefault([]),
 			user_ids: parseAsArrayOf(parseAsString).withDefault([]),
-			team_ids: parseAsArrayOf(parseAsString).withDefault([]),
+			team_ids: parseAsMcpTeamIds.withDefault([]),
 			customer_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			business_unit_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			project_ids: parseAsArrayOf(parseAsString).withDefault([]),

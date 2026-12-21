@@ -30,7 +30,7 @@ import { useTheme } from "next-themes";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCookies } from "react-cookie";
 import { Trans, useTranslation } from "react-i18next";
-import { preserveTimeFilters } from "./navigation/navItem";
+import { preserveNavigationFilters } from "./navigation/navItem";
 import { getNavItemHref, type NavItem, useNavItems } from "./navigation/navItems";
 import { Badge } from "./ui/badge";
 import { PromoCardStack } from "./ui/promoCardStack";
@@ -252,7 +252,7 @@ const NavItemView = ({
 						<div className="text-muted-foreground px-2 py-1.5 text-xs font-normal">{item.title}</div>
 						{item.subItems?.map((subItem) => {
 							const baseHref = getNavItemHref(subItem);
-							const href = preserveTimeFilters(baseHref, subItem.url, pathname, search);
+							const href = preserveNavigationFilters(baseHref, subItem.url, pathname, search);
 							const isSubItemActive = subItem.queryParam ? pathname === subItem.url : isRouteMatch(subItem.url);
 							const SubItemIcon = subItem.icon;
 							const subSlug = subItem.testId ?? slug(subItem.title);
@@ -304,7 +304,7 @@ const NavItemView = ({
 				<SidebarMenuSub className="border-sidebar-border mt-1 ml-4 space-y-0.5 border-l pl-2">
 					{item.subItems?.map((subItem: NavItem) => {
 						const baseHref = getNavItemHref(subItem);
-						const subItemHref = preserveTimeFilters(baseHref, subItem.url, pathname, search);
+						const subItemHref = preserveNavigationFilters(baseHref, subItem.url, pathname, search);
 						// For query param based subitems, check if tab matches
 						const isSubItemActive = subItem.queryParam ? pathname === subItem.url : isRouteMatch(subItem.url);
 						const isSubItemHighlighted = highlightedUrl ? subItemHref.startsWith(highlightedUrl) : false;

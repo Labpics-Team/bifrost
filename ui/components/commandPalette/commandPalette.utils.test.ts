@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { type NavItem, preserveTimeFilters } from "@/components/navigation/navItem";
+import { type NavItem, preserveNavigationFilters } from "@/components/navigation/navItem";
 
 import {
 	findCurrentCommandId,
@@ -173,23 +173,51 @@ describe("isInsideCodeEditor", () => {
 	});
 });
 
-describe("preserveTimeFilters", () => {
+describe("preserveNavigationFilters", () => {
 	it("carries the period between time-filtered pages", () => {
-		expect(preserveTimeFilters("/workspace/logs", "/workspace/logs", "/workspace/dashboard", "?period=24h")).toBe(
+		expect(preserveNavigationFilters("/workspace/logs", "/workspace/logs", "/workspace/dashboard", "?period=24h")).toBe(
 			"/workspace/logs?period=24h",
 		);
 	});
 
 	it("carries an absolute range", () => {
-		const href = preserveTimeFilters("/workspace/logs", "/workspace/logs", "/workspace/dashboard", "?start_time=a&end_time=b");
+		const href = preserveNavigationFilters("/workspace/logs", "/workspace/logs", "/workspace/dashboard", "?start_time=a&end_time=b");
 		expect(new URLSearchParams(href.split("?")[1]).get("end_time")).toBe("b");
 	});
 
+	it("carries the Dashboard's Team selection and exact dates to MCP Logs", () => {
+		const href = preserveNavigationFilters(
+			"/workspace/mcp-logs",
+			"/workspace/mcp-logs",
+			"/workspace/dashboard",
+			"?tab=mcp&start_time=1772969400&end_time=1772970120&team_ids=team-a%2Cunassigned&tool_names=other",
+		);
+		expect(href).toBe("/workspace/mcp-logs?start_time=1772969400&end_time=1772970120&team_ids=team-a%2Cunassigned");
+	});
+
+	it("carries the selected Team even without an explicit time range", () => {
+		expect(preserveNavigationFilters("/workspace/mcp-logs", "/workspace/mcp-logs", "/workspace/dashboard", "?team_ids=quiet")).toBe(
+			"/workspace/mcp-logs?team_ids=quiet",
+		);
+	});
+
+	it("does not add an empty or unrelated Team scope", () => {
+		expect(preserveNavigationFilters("/workspace/mcp-logs", "/workspace/mcp-logs", "/workspace/dashboard", "?period=24h&team_ids=")).toBe(
+			"/workspace/mcp-logs?period=24h",
+		);
+		expect(preserveNavigationFilters("/workspace/logs", "/workspace/logs", "/workspace/dashboard", "?period=24h&team_ids=quiet")).toBe(
+			"/workspace/logs?period=24h",
+		);
+		expect(preserveNavigationFilters("/workspace/mcp-logs", "/workspace/mcp-logs", "/workspace/relay-logs", "?team_ids=quiet")).toBe(
+			"/workspace/mcp-logs",
+		);
+	});
+
 	it("leaves other destinations and sources alone", () => {
-		expect(preserveTimeFilters("/workspace/plugins", "/workspace/plugins", "/workspace/dashboard", "?period=24h")).toBe(
+		expect(preserveNavigationFilters("/workspace/plugins", "/workspace/plugins", "/workspace/dashboard", "?period=24h")).toBe(
 			"/workspace/plugins",
 		);
-		expect(preserveTimeFilters("/workspace/logs", "/workspace/logs", "/workspace/plugins", "?period=24h")).toBe("/workspace/logs");
+		expect(preserveNavigationFilters("/workspace/logs", "/workspace/logs", "/workspace/plugins", "?period=24h")).toBe("/workspace/logs");
 	});
 });
 
