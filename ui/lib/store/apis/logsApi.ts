@@ -3,6 +3,7 @@ import {
 	CostHistogramResponse,
 	DimensionRankingsResponse,
 	LatencyHistogramResponse,
+	type LogCSVFields,
 	LogEntry,
 	LogFilters,
 	LogSessionDetailResponse,
@@ -25,7 +26,8 @@ import {
 	TokenHistogramResponse,
 } from "@/lib/types/logs";
 import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/metadataFilters";
-import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
+import { chartTimezone } from "@/lib/utils/bucketTime";
+import { withPeriodTimezone } from "@/lib/utils/timeRange";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
 import { RoutingRule } from "@/lib/types/routingRules";
@@ -104,12 +106,12 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.period) {
 		params.period = filters.period;
-		const timezone = getPeriodTimezone(filters.period, filters.calendarWindow?.timezone);
-		if (timezone) params.timezone = timezone;
 	} else {
 		if (filters.start_time) params.start_time = filters.start_time;
 		if (filters.end_time) params.end_time = filters.end_time;
 	}
+	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
+	params.timezone = (filters.calendarWindow?.timezone ?? filters.timezone) || chartTimezone();
 	if (filters.min_latency !== undefined) params.min_latency = filters.min_latency;
 	if (filters.max_latency !== undefined) params.max_latency = filters.max_latency;
 	if (filters.min_cost !== undefined) params.min_cost = filters.min_cost;
@@ -201,6 +203,15 @@ export const logsApi = baseApi.injectEndpoints({
 				},
 			}),
 			providesTags: ["Logs"],
+		}),
+
+		// An export is a one-off read, not a cached table page.
+		exportLogs: builder.mutation<LogCSVFields[], { filters: LogFilters; limit: number; sortBy: string; order: string }>({
+			query: ({ filters, limit, sortBy, order }) => ({
+				url: "/logs",
+				method: "GET",
+				params: { ...buildFilterParams(filters), export: "csv", limit, sort_by: sortBy, order },
+			}),
 		}),
 
 		// openingId scopes cache ownership only; it is never sent to the server.
@@ -539,6 +550,7 @@ export const logsApi = baseApi.injectEndpoints({
 
 export const {
 	useGetLogsQuery,
+	useExportLogsMutation,
 	useGetLogsStatsQuery,
 	useGetLogsHistogramQuery,
 	useGetLogsTokenHistogramQuery,

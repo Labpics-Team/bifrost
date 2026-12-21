@@ -1,4 +1,5 @@
 // Kept free of store and component imports so pure helpers and their tests can use it.
+import { parseAsMcpTeamIds, parseAsSafeArrayOf } from "@/lib/queryParamsParser";
 
 // One entry in the workspace navigation, shared by the sidebar and the command palette.
 export interface NavItem {
@@ -40,8 +41,10 @@ export const preserveNavigationFilters = (baseHref: string, subItemUrl: string, 
 	const period = currentParams.get("period");
 	const hasTimeRange = (startTime && endTime) || period;
 	// Opening MCP rows from Dashboard keeps its Team scope even without an explicit time range.
-	const teamIds = pathname === "/workspace/dashboard" && subItemUrl === "/workspace/mcp-logs" ? currentParams.get("team_ids") : null;
-	if (!hasTimeRange && !teamIds) return baseHref;
+	const dashboardTeamParam =
+		pathname === "/workspace/dashboard" && subItemUrl === "/workspace/mcp-logs" ? currentParams.get("team_ids") : null;
+	const teamIds = dashboardTeamParam ? parseAsSafeArrayOf.parse(dashboardTeamParam) : null;
+	if (!hasTimeRange && !teamIds?.length) return baseHref;
 
 	const params = new URLSearchParams();
 	if (hasTimeRange) {
@@ -49,7 +52,7 @@ export const preserveNavigationFilters = (baseHref: string, subItemUrl: string, 
 		if (endTime) params.set("end_time", endTime);
 		if (period) params.set("period", period);
 	}
-	if (teamIds) params.set("team_ids", teamIds);
+	if (teamIds?.length) params.set("team_ids", parseAsMcpTeamIds.serialize(teamIds));
 
 	const sep = baseHref.includes("?") ? "&" : "?";
 	return `${baseHref}${sep}${params.toString()}`;

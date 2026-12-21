@@ -1,4 +1,4 @@
-import { createParser, parseAsArrayOf } from "nuqs";
+import { createParser, parseAsArrayOf, parseAsString } from "nuqs";
 
 // nuqs's encodeQueryValue skips characters like "/" that TanStack Router's
 // navigate({ to }) interprets as path/query delimiters. Full URI-encoding
@@ -23,3 +23,6 @@ export const parseAsSafeString = createParser({
 // Comma-separated filter values (models, providers, etc.) with the same
 // encoding guarantees as parseAsSafeString.
 export const parseAsSafeArrayOf = parseAsArrayOf(parseAsSafeString);
+
+// MCP Logs URLs keep the existing plain comma-separated Team format.
+export const parseAsMcpTeamIds = parseAsArrayOf(parseAsString);

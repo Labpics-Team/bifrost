@@ -1870,6 +1870,61 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) (sc
 	}, nil
 }
 
+// foldLegacyDefinitions moves draft-07 definitions into $defs and updates local
+// schema references, without visiting literals or independently identified schemas.
+func foldLegacyDefinitions(schema map[string]any) {
+	if _, declared := schema["$defs"]; declared {
+		// The two containers can have distinct definitions and references.
+		// Folding the legacy one into the modern one would change the schema.
+		return
+	}
+	definitions, ok := schema["definitions"].(map[string]any)
+	if !ok {
+		return
+	}
+	schema["$defs"] = definitions
+	delete(schema, "definitions")
+	rewriteLegacyDefinitionRefs(schema, true)
+}
+
+// rewriteLegacyDefinitionRefs rewrites the local "#/definitions/..." $refs of the schema at node to
+// "#/$defs/...". It follows schema keywords only, so a $ref inside enum, const, default or examples
+// stays as data, and it stops at a nested schema whose $id gives it definitions of its own.
+func rewriteLegacyDefinitionRefs(node any, isRoot bool) {
+	const legacyPrefix = "#/definitions/"
+	schema, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	// Draft-07 ignores the siblings of $ref, $id among them, so the ref is rewritten first.
+	if ref, ok := schema["$ref"].(string); ok && strings.HasPrefix(ref, legacyPrefix) {
+		schema["$ref"] = "#/$defs/" + ref[len(legacyPrefix):]
+	}
+	if id, ok := schema["$id"].(string); ok && !isRoot && id != "" && !strings.HasPrefix(id, "#") {
+		return
+	}
+	for keyword, value := range schema {
+		switch keyword {
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
+			if children, ok := value.(map[string]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			}
+		case "additionalProperties", "additionalItems", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			rewriteLegacyDefinitionRefs(value, false)
+		case "items", "allOf", "anyOf", "oneOf", "prefixItems":
+			if children, ok := value.([]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			} else if keyword == "items" {
+				rewriteLegacyDefinitionRefs(value, false)
+			}
+		}
+	}
+}
+
 func mcpToolParameters(tool *mcp.Tool, logger schemas.Logger) (*schemas.ToolFunctionParameters, error) {
 	// The SDK typed form remains available for clients supplied by embedders.
 	schema := tool.RawInputSchema
@@ -1896,6 +1951,12 @@ func mcpToolParameters(tool *mcp.Tool, logger schemas.Logger) (*schemas.ToolFunc
 			return nil, fmt.Errorf("additionalProperties must be either a boolean or an object")
 		}
 	}
+	// The SDK's typed schema serializer emits required:[] even for a nil
+	// list. Keep explicitly empty lists, but do not manufacture one.
+	if len(tool.RawInputSchema) == 0 && tool.InputSchema.Required == nil {
+		delete(fields, "required")
+	}
+	foldLegacyDefinitions(fields)
 	fixArraySchema(fields, logger)
 	for _, name := range []string{"oneOf", "anyOf", "allOf"} {
 		if err := normalizeRootComposition(fields, name); err != nil {
@@ -2037,6 +2098,18 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
+// ValidateLastUserCredential reports whether config may have last_user_credential
+// enabled: only per_user_oauth keeps an admin discovery credential a caller's sign-in can stand in for.
+func ValidateLastUserCredential(config *schemas.MCPClientConfig) error {
+	if config == nil || config.LastUserCredential != schemas.MCPLastUserCredentialEnabled {
+		return nil
+	}
+	if config.AuthType != schemas.MCPAuthTypePerUserOauth {
+		return fmt.Errorf("last_user_credential can only be enabled for the per_user_oauth auth type, not '%s', in client '%s'", config.AuthType, config.Name)
+	}
+	return nil
+}
+
 // validateMCPClientConfig validates an MCP client configuration.
 func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 	if strings.TrimSpace(config.ID) == "" {
@@ -2091,7 +2164,16 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 			return fmt.Errorf("oauth_config_id must not be set for per_user_headers auth type in client '%s'", config.Name)
 		}
 	}
+	if err := config.ServerTypeOnSlug.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if err := config.LastUserCredential.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
 	if err := ValidatePerUserDiscovery(config); err != nil {
+		return err
+	}
+	if err := ValidateLastUserCredential(config); err != nil {
 		return err
 	}
 	if config.AuthType == schemas.MCPAuthTypeClientCredentials {
