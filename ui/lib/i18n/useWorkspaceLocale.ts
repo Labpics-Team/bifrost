@@ -5,6 +5,7 @@ import { changeLocale, getLocale, getLocaleSelection, subscribeLocaleSelection, 
 
 export interface WorkspaceLocaleRouteData {
 	localeNamespaces: readonly I18nNamespace[];
+	completeLocaleScope?: true;
 }
 
 /** An explicit choice waits for the current route's visible copy, not every view's catalogs. */
@@ -15,10 +16,19 @@ export function useWorkspaceLocale() {
 	const selectLocale = useCallback(
 		(locale: SupportedLocale) => {
 			if (locale === getLocaleSelection()) return;
-			const namespaces = router.state.matches.flatMap(
-				({ staticData }) => (staticData as Partial<WorkspaceLocaleRouteData>).localeNamespaces ?? [],
-			);
-			void changeLocale(locale, namespaces);
+			void changeLocale(locale, {
+				current: () => {
+					const matches = router.state.matches.map(({ staticData }) => staticData as Partial<WorkspaceLocaleRouteData>);
+					return {
+						namespaces: matches.flatMap(({ localeNamespaces }) => localeNamespaces ?? []),
+						complete: matches.at(-1)?.completeLocaleScope === true,
+					};
+				},
+				subscribe: (notify) =>
+					router.subscribe("onResolved", ({ pathChanged }) => {
+						if (pathChanged) notify();
+					}),
+			});
 		},
 		[router],
 	);

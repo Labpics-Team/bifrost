@@ -16,7 +16,8 @@ function RouteComponent() {
 }
 
 export const Route = createFileRoute("/workspace")({
-	staticData: { localeNamespaces: ["shell"] } satisfies WorkspaceLocaleRouteData,
+	// The mounted notification trigger uses governance labels even with its tray closed.
+	staticData: { localeNamespaces: ["shell", "governance"] } satisfies WorkspaceLocaleRouteData,
 	beforeLoad: ({ location }) => {
 		if (location.pathname === "/workspace" || location.pathname === "/workspace/") {
 			// Enterprise lands on the personal Home page; OSS keeps the dashboard.

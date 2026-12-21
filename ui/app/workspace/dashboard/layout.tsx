@@ -13,6 +13,6 @@ function RouteComponent() {
 }
 
 export const Route = createFileRoute("/workspace/dashboard")({
-	staticData: { localeNamespaces: ["observability"] } satisfies WorkspaceLocaleRouteData,
+	staticData: { localeNamespaces: ["observability"], completeLocaleScope: true } satisfies WorkspaceLocaleRouteData,
 	component: RouteComponent,
 });
