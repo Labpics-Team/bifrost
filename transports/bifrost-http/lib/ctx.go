@@ -171,6 +171,19 @@ func ResolveHarnessSessionID(headers map[string]string) string {
 	return ""
 }
 
+// ParseSessionTTL parses an x-bf-session-ttl value: a Go duration string, or a positive
+// integer number of seconds. It returns 0 for anything else.
+func ParseSessionTTL(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if ttl, err := time.ParseDuration(value); err == nil {
+		return ttl
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
 // ResolveSessionIDFromHeaders returns the session ID for a request from a
 // lowercased header map. An explicit x-bf-session-id decides the outcome
 // whenever the caller sends one: if it is valid it wins, and if it is oversized
@@ -402,7 +415,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			// path, so the client socket is watched here too; the branch above, where a
 			// cancel func already exists, means a watcher is already running.
 			bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(existing)
-			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 		}
@@ -422,7 +435,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(parent)
 		// Cancel the request when the client closes its socket while the handler
 		// is still waiting on core; fasthttp offers no per-request Done (#7035).
-		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 	}

@@ -1,8 +1,8 @@
 {
   "upstream": {
     "repository": "https://github.com/maximhq/bifrost.git",
-    "commit": "b87ffc62b8d40d4f3128189f620f639fb0f5d824",
-    "version": "2.9.1"
+    "commit": "8dd4e5ce78e8571546a0020561ae66b141cc4ceb",
+    "version": "2.9.2"
   },
   "required_tests": {
     "github.com/maximhq/bifrost/plugins/logging": [

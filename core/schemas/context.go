@@ -19,6 +19,7 @@ var NoDeadline time.Time
 // and indexing a map with a non-comparable key (slice, map, func) would panic.
 var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyStreamUsageProvisional:  {},
+	BifrostContextKeyProcessingRegion:        {},
 	BifrostContextKeyVirtualKey:              {},
 	BifrostContextKeyAPIKeyName:              {},
 	BifrostContextKeyAPIKeyID:                {},
@@ -41,6 +42,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyAttemptTrail:            {},
 	BifrostContextKeyThinkingDropBlockRetry:  {},
 	BifrostContextKeyThinkingDropBlockNoop:   {},
+	BifrostContextKeySafeguardsSent:          {},
 	BifrostContextKeyStreamGated:             {},
 	BifrostContextKeyStreamAttemptAbort:      {},
 	BifrostContextKeyStreamCommitWatch:       {},
@@ -107,6 +109,8 @@ type BifrostContext struct {
 	cancellation          context.Context
 	cancelContext         context.CancelFunc
 	done                  <-chan struct{}
+	clientDisconnectProbe func() bool // HTTP transport only; guarded by probeMu
+	probeMu               sync.RWMutex
 	userValues            map[any]any
 	realtimeTurnKeys      map[any]struct{} // opt-in keys copied from HTTP setup into a realtime or Live session
 	trustedValues         map[any]any      // read only by a holder of the key; see SetTrustedValue

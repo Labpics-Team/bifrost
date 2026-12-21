@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createTable, flexRender, getCoreRowModel } from "@tanstack/react-table";
 
@@ -7,6 +7,8 @@ import type { LogEntry } from "@/lib/types/logs";
 import i18n from "@/lib/i18n";
 
 import { createColumns, getMessage, safeguardStageLabel } from "./columns";
+
+beforeAll(() => i18n.loadNamespaces("observability"));
 
 describe("metadata cells", () => {
 	it.each([

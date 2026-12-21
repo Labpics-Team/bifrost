@@ -1,4 +1,5 @@
 import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
+import type { WorkspaceLocaleRouteData } from "@/lib/i18n/useWorkspaceLocale";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { ClientLayout } from "../clientLayout";
 
@@ -15,6 +16,8 @@ function RouteComponent() {
 }
 
 export const Route = createFileRoute("/workspace")({
+	// The mounted notification trigger uses governance labels even with its tray closed.
+	staticData: { localeNamespaces: ["shell", "governance"] } satisfies WorkspaceLocaleRouteData,
 	beforeLoad: ({ location }) => {
 		if (location.pathname === "/workspace" || location.pathname === "/workspace/") {
 			// Enterprise lands on the personal Home page; OSS keeps the dashboard.

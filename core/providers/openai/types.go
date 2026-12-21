@@ -1614,8 +1614,11 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 	}
 
 	data, err := providerUtils.MarshalSorted(aux)
-	if err != nil || resp.Provider != schemas.BytePlus || resp.Reasoning == nil {
+	if err != nil || resp.Reasoning == nil {
 		return data, err
+	}
+	if resp.Provider != schemas.BytePlus {
+		return data, nil
 	}
 	// Ark's Responses decoder rejects reasoning.summary as an unknown field, even when it is null,
 	// and Summary has no omitempty, so the key is removed from the encoded body instead.
