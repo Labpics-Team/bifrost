@@ -2,9 +2,16 @@ import i18n, { type BackendModule } from "i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 import { initReactI18next } from "react-i18next";
 
-import { NAMESPACES, loadCatalog, resources } from "./resources";
+import { NAMESPACES, loadCatalog, resources, type I18nNamespace } from "./resources";
 
 export const LOCALE_STORAGE_KEY = "bifrost.locale";
+
+// A restored language never replaces a newer preference selected in another tab.
+const localeDetector = new LanguageDetector(undefined, {
+	order: ["localStorage", "navigator"],
+	lookupLocalStorage: LOCALE_STORAGE_KEY,
+	caches: [],
+});
 
 export const SUPPORTED_LOCALES = [
 	{ code: "en", label: "English" },
@@ -35,19 +42,71 @@ export function getLocale(): SupportedLocale {
 	return isSupportedLocale(current) ? current : DEFAULT_LOCALE;
 }
 
-// The language detector persists the choice to localStorage on every change.
-export async function changeLocale(locale: SupportedLocale): Promise<SupportedLocale> {
-	await i18n.changeLanguage(locale);
+let latestLocaleChoice: { locale: SupportedLocale; entered: boolean } | undefined;
+
+export async function changeLocale(locale: SupportedLocale, visibleNamespace?: I18nNamespace): Promise<SupportedLocale> {
+	const choice = { locale, entered: false };
+	latestLocaleChoice = choice;
+	localeDetector.cacheUserLanguage(locale, ["localStorage"]);
+
+	if (visibleNamespace) {
+		// Invalidate an older native change without replacing the displayed language.
+		if (changingLocale) void i18n.changeLanguage(getLocale());
+		try {
+			const namespaces = [...new Set<I18nNamespace>(["common", visibleNamespace])];
+			await Promise.all(
+				namespaces.map(async (namespace) => {
+					if (i18n.hasResourceBundle(locale, namespace)) return;
+					const catalog = await loadCatalog(locale, namespace);
+					if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
+						i18n.addResourceBundle(locale, namespace, catalog);
+					}
+				}),
+			);
+		} catch {
+			return getLocale();
+		}
+	}
+
+	if (latestLocaleChoice === choice) {
+		choice.entered = true;
+		await i18n.changeLanguage(locale);
+	}
 	return getLocale();
 }
+
+const CATALOG_WAIT_MS = 3000;
+let changingLocale = false;
 
 const lazyCatalogBackend: BackendModule = {
 	type: "backend",
 	init: () => {},
 	read: (language, namespace, callback) => {
+		let expired = false;
+		const deadline = setTimeout(() => {
+			expired = true;
+			callback(new Error("Translation catalog timed out"), false);
+		}, CATALOG_WAIT_MS);
 		loadCatalog(language, namespace).then(
-			(catalog) => callback(null, catalog),
-			(error: Error) => callback(error, false),
+			(catalog) => {
+				clearTimeout(deadline);
+				if (expired) {
+					// The import can still return after the fallback is visible.
+					i18n.addResourceBundle(language, namespace, catalog);
+				} else {
+					callback(null, catalog);
+				}
+				// Recover a locale that initially had only fallback resources without
+				// undoing a different choice made while this catalog was in flight.
+				const ownsLocale = !latestLocaleChoice || (latestLocaleChoice.entered && latestLocaleChoice.locale === language);
+				if (ownsLocale && !changingLocale && i18n.language === language && i18n.resolvedLanguage !== language) {
+					void i18n.changeLanguage(language);
+				}
+			},
+			(error: Error) => {
+				clearTimeout(deadline);
+				if (!expired) callback(error, false);
+			},
 		);
 	},
 };
@@ -60,16 +119,22 @@ function syncDocumentLanguage() {
 let ready: Promise<unknown> = Promise.resolve();
 
 if (!i18n.isInitialized) {
-	i18n.on("languageChanged", syncDocumentLanguage);
+	i18n.on("languageChanging", () => {
+		changingLocale = true;
+	});
+	i18n.on("languageChanged", () => {
+		changingLocale = false;
+		syncDocumentLanguage();
+	});
 	ready = i18n
 		.use(lazyCatalogBackend)
-		.use(LanguageDetector)
+		.use(localeDetector)
 		.use(initReactI18next)
 		.init({
 			resources,
 			// English is bundled; other languages come from lazyCatalogBackend.
 			partialBundledLanguages: true,
-			ns: [...NAMESPACES],
+			ns: ["common"], // Views request their own catalogs through useTranslation.
 			defaultNS: "common",
 			// Namespaces are chosen via useTranslation(ns) or { ns }, never a "ns:key" prefix.
 			// Keep in sync with CustomTypeOptions in i18next.d.ts.
@@ -81,18 +146,12 @@ if (!i18n.isInitialized) {
 			interpolation: {
 				escapeValue: false,
 			},
-			detection: {
-				order: ["localStorage", "navigator"],
-				lookupLocalStorage: LOCALE_STORAGE_KEY,
-				caches: ["localStorage"],
-			},
 			react: {
-				useSuspense: false,
+				bindI18nStore: "added",
 			},
 		});
 }
 
-// Resolves once the detected language's catalogs are loaded, so the first render is not English.
 export const i18nReady = ready.catch(() => undefined);
 
 export { NAMESPACES };

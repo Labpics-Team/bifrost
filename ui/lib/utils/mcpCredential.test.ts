@@ -64,6 +64,7 @@ describe("formatTokenExpiry", () => {
 	test("uses the current language without changing expiry and refresh semantics", async () => {
 		try {
 			await i18n.changeLanguage("zh-CN");
+			await i18n.loadNamespaces("mcp");
 			expect(formatRelativePast("2026-09-03T11:55:00Z")).toBe("5 分钟前");
 			expect(formatTokenExpiry("2026-09-03T12:42:00Z", "active")).toBe("42 分钟后");
 			expect(formatTokenExpiry("2026-09-01T12:00:00Z", "active", true)).toBe("下次使用时刷新");
