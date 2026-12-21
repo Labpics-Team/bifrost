@@ -235,6 +235,7 @@ class CombinedVerificationTests(unittest.TestCase):
             (good + [event([], "pass")], 0, False),
             (good, 1, False),
         ]
+        command = verify.short_command()
         for events, code, success in variants:
             with self.subTest(events=events, code=code):
                 with patch.object(verify.subprocess, "Popen") as popen:
@@ -242,11 +243,11 @@ class CombinedVerificationTests(unittest.TestCase):
                     process.stdout = events
                     process.wait.return_value = code
                     if success:
-                        verify.run_test_packages(Path("."), {}, packages, ["go", "test"])
-                        self.assertEqual(popen.call_args.args[0], ["go", "test", *packages])
+                        verify.run_test_packages(Path("."), {}, packages, command)
+                        self.assertEqual(popen.call_args.args[0], [*command, *packages])
                     else:
                         with self.assertRaises(verify.VerificationError):
-                            verify.run_test_packages(Path("."), {}, packages, ["go", "test"])
+                            verify.run_test_packages(Path("."), {}, packages, command)
 
     def test_empty_roster_rejected_before_spawn(self):
         with patch.object(verify.subprocess, "Popen") as popen:
@@ -265,17 +266,33 @@ class NativeMultiPackageTests(unittest.TestCase):
                 pkg = root / name
                 pkg.mkdir()
                 (pkg / "value_test.go").write_text(
-                    f'package {name}\nimport "testing"\nfunc TestRequired(t *testing.T) {{}}\n',
+                    f'''package {name}
+import ("os"; "testing")
+func TestRequired(t *testing.T) {{
+    if os.Getenv("FAIL_PACKAGE") == "{name}" {{ t.Fatal("deliberate failure") }}
+    if err := os.WriteFile("ran", nil, 0600); err != nil {{ t.Fatal(err) }}
+}}
+''',
                     encoding="utf-8",
                 )
             env = {**os.environ, "GOWORK": "off", "GOTOOLCHAIN": "local", "GOPROXY": "off",
-                   "GOSUMDB": "off", "GOFLAGS": "-p=2", "GOMAXPROCS": "2"}
+                   "GOSUMDB": "off", "GOFLAGS": "-p=1", "GOMAXPROCS": "2", "FAIL_PACKAGE": ""}
             packages = {"example.org/testplan/a": ["TestRequired"], "example.org/testplan/b": ["TestRequired"]}
-            command = ["go", "test", "-json", "-short", "-count=1"]
+            # Scheduling does not need cgo/race instrumentation in this fixture.
+            command = [flag for flag in verify.short_command() if flag != "-race"]
             verify.run_test_packages(root, env, packages, command)
+            marker = root / "b/ran"
+            self.assertTrue(marker.exists())
             packages["example.org/testplan/b"] = ["TestMissing"]
             with self.assertRaisesRegex(verify.VerificationError, "example.org/testplan/b: required tests did not pass: TestMissing"):
                 verify.run_test_packages(root, env, packages, command)
+            packages["example.org/testplan/b"] = ["TestRequired"]
+            marker.unlink()
+            with self.assertRaises(verify.VerificationError) as stopped:
+                verify.run_test_packages(root, {**env, "FAIL_PACKAGE": "a"}, packages, command)
+            self.assertFalse(marker.exists(), "a pending package ran after the job was already red")
+            self.assertIn("failed: TestRequired", str(stopped.exception))
+            self.assertIn("No test result from 1 additional package", str(stopped.exception))
 
 
 @unittest.skipUnless(shutil.which("go"), "Go is needed for local workspace checks")
