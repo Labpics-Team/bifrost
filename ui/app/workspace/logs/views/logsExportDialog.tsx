@@ -41,22 +41,35 @@ export function LogsExportDialog({
 	const { t: tCommon } = useTranslation("common");
 	const [exportScope, setExportScope] = useState<LogsExportScope>("current_page");
 	const [exportMaxLimit, setExportMaxLimit] = useState("");
-	const [triggerExport, { isLoading: isExporting }] = useExportLogsMutation();
+	const [triggerExport] = useExportLogsMutation();
 	const pending = useRef<ReturnType<typeof triggerExport> | null>(null);
+	const [acceptedView, setAcceptedView] = useState<{ filters: LogFilters; pageCount: number } | null>(null);
+	const isExporting = acceptedView !== null;
 
 	useEffect(() => {
 		if (!open) return;
-		setExportScope("current_page");
-		setExportMaxLimit("");
+		if (!pending.current) {
+			setExportScope("current_page");
+			setExportMaxLimit("");
+		}
+		const dismiss = () => onOpenChange(false);
+		window.addEventListener("popstate", dismiss);
+		return () => window.removeEventListener("popstate", dismiss);
+	}, [open, onOpenChange]);
+
+	// The mounted Logs dialog owns the accepted request, even with its panel closed.
+	useEffect(() => {
 		return () => {
 			const request = pending.current;
 			pending.current = null;
 			request?.abort();
 			request?.reset();
 		};
-	}, [open]);
+	}, []);
 
-	const activeFilters = useMemo(() => formatActiveFiltersSummary(filters), [filters]);
+	const displayFilters = acceptedView?.filters ?? filters;
+	const activeFilters = useMemo(() => formatActiveFiltersSummary(displayFilters), [displayFilters]);
+	const pageCount = acceptedView?.pageCount ?? currentPageLogs.length;
 
 	const handleCancel = () => {
 		const request = pending.current;
@@ -64,6 +77,7 @@ export function LogsExportDialog({
 			pending.current = null;
 			request.abort();
 			request.reset();
+			setAcceptedView(null);
 			toast.info(t("logs.export.toastCancelled"), { id: "logs-export-cancel" });
 		} else {
 			onOpenChange(false);
@@ -71,6 +85,7 @@ export function LogsExportDialog({
 	};
 
 	const handleExport = async () => {
+		if (pending.current) return;
 		if (exportScope === "current_page") {
 			if (currentPageLogs.length === 0) {
 				toast.info(t("logs.export.toastNoLogsOnPage"));
@@ -83,7 +98,6 @@ export function LogsExportDialog({
 			return;
 		}
 
-		if (pending.current) return;
 		const userCap = exportMaxLimit ? Number(exportMaxLimit) : DEFAULT_MAX_EXPORT_LIMIT;
 		if (!Number.isInteger(userCap) || userCap < 1) {
 			toast.error(t("logs.export.toastInvalidMax"));
@@ -97,6 +111,7 @@ export function LogsExportDialog({
 			order,
 		});
 		pending.current = request;
+		setAcceptedView({ filters, pageCount: currentPageLogs.length });
 		try {
 			const logs = await request.unwrap();
 			if (pending.current !== request) return;
@@ -117,6 +132,7 @@ export function LogsExportDialog({
 			if (pending.current === request) {
 				pending.current = null;
 				request.reset();
+				setAcceptedView(null);
 			}
 		}
 	};
@@ -147,7 +163,7 @@ export function LogsExportDialog({
 								)}
 							>
 								<span className="font-medium">{t("logs.export.currentPage")}</span>
-								<span className="text-muted-foreground text-xs">{t("logs.export.entriesCount", { count: currentPageLogs.length })}</span>
+								<span className="text-muted-foreground text-xs">{t("logs.export.entriesCount", { count: pageCount })}</span>
 							</button>
 
 							<button

@@ -65,11 +65,16 @@ function TopDimensionChart({
 		const top = sorted.slice(0, 10);
 		const total = sorted.reduce((sum, r) => sum + r.total_requests, 0);
 
+		// Server-computed totals (fan-out dimensions only); when absent, fall
+		// back to the client-side attributed sum.
+		const actual = attributed ? (data.total_actual_requests ?? null) : null;
+		const attributedSum = actual !== null ? (data.total_attributed_requests ?? total) : total;
+
 		const items = top.map((entry, idx) => ({
 			displayName: entry.name || entry.id,
 			id: entry.id,
 			total_requests: entry.total_requests,
-			pct: total > 0 ? (entry.total_requests / total) * 100 : 0,
+			pct: attributedSum > 0 ? (entry.total_requests / attributedSum) * 100 : 0,
 			colorIdx: idx,
 		}));
 
@@ -77,11 +82,6 @@ function TopDimensionChart({
 			...item,
 			fill: getModelColor(item.colorIdx),
 		}));
-
-		// Server-computed totals (fan-out dimensions only); when absent, fall
-		// back to the client-side attributed sum.
-		const actual = attributed ? (data.total_actual_requests ?? null) : null;
-		const attributedSum = actual !== null ? (data.total_attributed_requests ?? total) : total;
 
 		return { chartData: chart, grandTotal: total, rankedItems: items, actualTotal: actual, attributedTotal: attributedSum };
 	}, [data, attributed]);
