@@ -42,37 +42,62 @@ export function getLocale(): SupportedLocale {
 	return isSupportedLocale(current) ? current : DEFAULT_LOCALE;
 }
 
-let latestLocaleChoice: { locale: SupportedLocale; entered: boolean } | undefined;
+let latestLocaleChoice: { locale: SupportedLocale; entered: boolean; pending: boolean } | undefined;
+const localeSelectionListeners = new Set<() => void>();
 
-export async function changeLocale(locale: SupportedLocale, visibleNamespace?: I18nNamespace): Promise<SupportedLocale> {
-	const choice = { locale, entered: false };
+// Pickers track the requested choice while the page still uses its applied catalog.
+export function getLocaleSelection(): SupportedLocale {
+	return latestLocaleChoice?.pending ? latestLocaleChoice.locale : getLocale();
+}
+
+export function subscribeLocaleSelection(listener: () => void): () => void {
+	localeSelectionListeners.add(listener);
+	i18n.on("languageChanged", listener);
+	return () => {
+		localeSelectionListeners.delete(listener);
+		i18n.off("languageChanged", listener);
+	};
+}
+
+function publishLocaleSelection() {
+	for (const listener of localeSelectionListeners) listener();
+}
+
+export async function changeLocale(locale: SupportedLocale, visibleNamespaces: readonly I18nNamespace[] = []): Promise<SupportedLocale> {
+	const choice = { locale, entered: false, pending: true };
 	latestLocaleChoice = choice;
 	localeDetector.cacheUserLanguage(locale, ["localStorage"]);
+	publishLocaleSelection();
 
-	if (visibleNamespace) {
-		// Invalidate an older native change without replacing the displayed language.
-		if (changingLocale) void i18n.changeLanguage(getLocale());
-		try {
-			const namespaces = [...new Set<I18nNamespace>(["common", visibleNamespace])];
-			await Promise.all(
-				namespaces.map(async (namespace) => {
-					if (i18n.hasResourceBundle(locale, namespace)) return;
-					const catalog = await loadCatalog(locale, namespace);
-					if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
-						i18n.addResourceBundle(locale, namespace, catalog);
-					}
-				}),
-			);
-		} catch {
-			return getLocale();
+	try {
+		if (visibleNamespaces.length > 0) {
+			// Invalidate an older native change without replacing the displayed language.
+			if (changingLocale) void i18n.changeLanguage(getLocale());
+			try {
+				const namespaces = [...new Set<I18nNamespace>(["common", ...visibleNamespaces])];
+				await Promise.all(
+					namespaces.map(async (namespace) => {
+						if (i18n.hasResourceBundle(locale, namespace)) return;
+						const catalog = await loadCatalog(locale, namespace);
+						if (latestLocaleChoice === choice && !i18n.hasResourceBundle(locale, namespace)) {
+							i18n.addResourceBundle(locale, namespace, catalog);
+						}
+					}),
+				);
+			} catch {
+				return getLocale();
+			}
 		}
-	}
 
-	if (latestLocaleChoice === choice) {
-		choice.entered = true;
-		await i18n.changeLanguage(locale);
+		if (latestLocaleChoice === choice) {
+			choice.entered = true;
+			await i18n.changeLanguage(locale);
+		}
+		return getLocale();
+	} finally {
+		choice.pending = false;
+		if (latestLocaleChoice === choice) publishLocaleSelection();
 	}
-	return getLocale();
 }
 
 const CATALOG_WAIT_MS = 3000;

@@ -97,7 +97,12 @@ describe("document language", () => {
 		const russianRequested = Promise.withResolvers<void>();
 		const russianResponse = Promise.withResolvers<void>();
 		let russianReads = 0;
-		const { default: i18n, changeLocale, getLocale, i18nReady } = await loadI18n(async (lang, ns) => {
+		const {
+			default: i18n,
+			changeLocale,
+			getLocale,
+			i18nReady,
+		} = await loadI18n(async (lang, ns) => {
 			if (lang !== "ru" || ns !== "config") return;
 			russianReads++;
 			russianRequested.resolve();
@@ -110,13 +115,13 @@ describe("document language", () => {
 
 		vi.useFakeTimers();
 		try {
-			const russian = changeLocale("ru", "config");
+			const russian = changeLocale("ru", ["shell", "config"]);
 			await russianRequested.promise;
 			await vi.advanceTimersByTimeAsync(3000);
 			expect(getLocale()).toBe("fr");
 			expect(heading()).toBe("Paramètres client");
 
-			await expect(changeLocale("en", "config")).resolves.toBe("en");
+			await expect(changeLocale("en", ["shell", "config"])).resolves.toBe("en");
 			russianResponse.resolve();
 			await expect(russian).resolves.toBe("en");
 			expect(heading()).toBe("Client Settings");
@@ -145,9 +150,9 @@ describe("document language", () => {
 
 		vi.useFakeTimers();
 		try {
-			const slower = older.changeLocale("ru", "config");
+			const slower = older.changeLocale("ru", ["shell", "config"]);
 			await russianRequested.promise;
-			await expect(newer.changeLocale("en", "config")).resolves.toBe("en");
+			await expect(newer.changeLocale("en", ["shell", "config"])).resolves.toBe("en");
 			await vi.advanceTimersByTimeAsync(3000);
 			expect(older.getLocale()).toBe("fr");
 			russianResponse.resolve();

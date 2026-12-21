@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import type { WorkspaceLocaleRouteData } from "@/lib/i18n/useWorkspaceLocale";
 import { NoPermissionView } from "@/components/noPermissionView";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import DashboardPage from "./page";
@@ -12,5 +13,6 @@ function RouteComponent() {
 }
 
 export const Route = createFileRoute("/workspace/dashboard")({
+	staticData: { localeNamespaces: ["observability"] } satisfies WorkspaceLocaleRouteData,
 	component: RouteComponent,
 });
