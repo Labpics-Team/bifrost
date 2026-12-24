@@ -5,7 +5,7 @@ import { ArrowUpRight, Check, ChevronRight, CornerDownLeft, Link2, Search } from
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { preserveTimeFilters } from "@/components/navigation/navItem";
+import { preserveNavigationFilters } from "@/components/navigation/navItem";
 import { useNavItems } from "@/components/navigation/navItems";
 import { WarpIcon } from "@/components/ui/icons";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
@@ -196,7 +196,7 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
 			}
 			onOpenChange(false);
 			// router.navigate, not history.push: only the router applies server.base_path to the address bar.
-			void router.navigate({ href: preserveTimeFilters(command.href, command.href.split("?")[0], pathname, search) });
+			void router.navigate({ href: preserveNavigationFilters(command.href, command.href.split("?")[0], pathname, search) });
 		},
 		[onOpenChange, router, pathname, search],
 	);

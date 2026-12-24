@@ -2,12 +2,15 @@ package bifrost
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
@@ -566,6 +569,247 @@ func TestRequestWorkerCompletesEveryAbandonedTrace(t *testing.T) {
 	}
 }
 
+type abandonedTimingTracer struct {
+	*recordingTracer
+	exported chan map[string]any
+}
+
+func (r *abandonedTimingTracer) CompleteAndFlushTrace(traceID string) {
+	r.mu.Lock()
+	attrs := maps.Clone(r.attrs)
+	r.mu.Unlock()
+	r.recordingTracer.CompleteAndFlushTrace(traceID)
+	select {
+	case r.exported <- attrs:
+	default:
+	}
+}
+
+const abandonedTimingModel = "claude-sonnet-4-6"
+
+type abandonedTimingProvider struct {
+	*abandonedUpstreamProvider
+	stream chan *schemas.BifrostStreamChunk
+}
+
+func (p *abandonedTimingProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	response, requestErr := p.abandonedUpstreamProvider.ChatCompletion(ctx, key, req)
+	schemas.AddUpstreamLatency(ctx, 5*time.Second)
+	return response, requestErr
+}
+
+func (p *abandonedTimingProvider) ChatCompletionStream(ctx *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	// A previous attempt can publish partial timing before startup is cancelled.
+	schemas.AddStreamParse(ctx, time.Millisecond)
+	ctx.StampStreamOverhead()
+	p.started <- struct{}{}
+	<-p.release
+	if p.stream != nil {
+		return p.stream, nil
+	}
+	recordAbandonedStreamTail(ctx)
+	return nil, newBifrostCtxDoneError(ctx, "before the first stream chunk")
+}
+
+func recordAbandonedStreamTail(ctx *schemas.BifrostContext) {
+	schemas.AddUpstreamLatency(ctx, 5*time.Second)
+	schemas.AddStreamParse(ctx, 4*time.Millisecond)
+	schemas.AddStreamConvert(ctx, 2*time.Millisecond)
+	schemas.AddStreamBackpressure(ctx, 3*time.Millisecond)
+}
+
+func abandonedTimingRequest() *schemas.BifrostChatRequest {
+	req := chatRequest()
+	req.Provider = schemas.Anthropic
+	req.Model = abandonedTimingModel
+	return req
+}
+
+func startAbandonedTimingWorker(t testing.TB, tracer schemas.Tracer, stream chan *schemas.BifrostStreamChunk, fail bool) (*Bifrost, <-chan struct{}, func(), func() <-chan struct{}) {
+	t.Helper()
+	account := NewMockAccount()
+	account.AddProvider(schemas.Anthropic, 1, 1)
+	account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{{
+		ID: "test-key", Value: *schemas.NewSecretVar("sk-test"),
+		Models: schemas.WhiteList{abandonedTimingModel}, Weight: 1,
+	}})
+	logger := NewNoOpLogger()
+	client, err := Init(t.Context(), schemas.BifrostConfig{Account: account, Logger: logger, Tracer: tracer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+	originalQueue, err := client.getProviderQueue(schemas.Anthropic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := account.GetConfigForProvider(schemas.Anthropic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &abandonedTimingProvider{
+		abandonedUpstreamProvider: &abandonedUpstreamProvider{
+			Provider: anthropic.NewAnthropicProvider(cfg, logger),
+			started:  make(chan struct{}, 1),
+			release:  make(chan struct{}),
+			fail:     fail,
+		},
+		stream: stream,
+	}
+	queue := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	client.requestQueues.Store(schemas.Anthropic, queue)
+	var workers sync.WaitGroup
+	workers.Add(1)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		client.requestWorker(provider, cfg, queue, &workers, queue.providerRevision)
+	}()
+	release := sync.OnceFunc(func() { close(provider.release) })
+	stopWorker := func() <-chan struct{} {
+		queue.signalClosing()
+		return stopped
+	}
+	t.Cleanup(func() {
+		release()
+		<-stopWorker()
+		client.requestQueues.Store(schemas.Anthropic, originalQueue)
+	})
+	return client, provider.started, release, stopWorker
+}
+
+func TestAbandonedSDKRequestExportsWorkerTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		streaming bool
+		drains    bool
+		fail      bool
+	}{
+		{name: "unary"},
+		{name: "unary_provider_error", fail: true},
+		{name: "stream_before_first_chunk", streaming: true},
+		{name: "stream_drained_after_cancellation", streaming: true, drains: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var stream chan *schemas.BifrostStreamChunk
+				var closeStream func()
+				if tc.drains {
+					// A buffered first chunk wins over cancellation in the generic first-chunk check.
+					stream = make(chan *schemas.BifrostStreamChunk, 1)
+					stream <- &schemas.BifrostStreamChunk{}
+					closeStream = sync.OnceFunc(func() { close(stream) })
+					defer closeStream()
+				}
+				// The recording tracer inherits a no-op AwaitTransportHandoff.
+				tracer := &abandonedTimingTracer{recordingTracer: newRecordingTracer(), exported: make(chan map[string]any, 1)}
+				client, started, release, stopWorker := startAbandonedTimingWorker(t, tracer, stream, tc.fail)
+
+				ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+				defer cancel()
+				ctx.SetValue(schemas.BifrostContextKeyTraceID, tracer.CreateTrace(""))
+				if !tc.streaming {
+					// A reused context can still hold measurements from an earlier stream.
+					ctx.ResetStreamOverhead()
+					schemas.AddStreamParse(ctx, time.Millisecond)
+				}
+				returned := make(chan *schemas.BifrostError, 1)
+				go func() {
+					req := abandonedTimingRequest()
+					if tc.streaming {
+						_, requestErr := client.ChatCompletionStreamRequest(ctx, req)
+						returned <- requestErr
+						return
+					}
+					_, requestErr := client.ChatCompletionRequest(ctx, req)
+					returned <- requestErr
+				}()
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("provider did not start")
+				}
+				cancel()
+				select {
+				case requestErr := <-returned:
+					if requestErr == nil || requestErr.StatusCode == nil || *requestErr.StatusCode != 499 {
+						t.Fatalf("expected 499 while provider still parked, got %v", requestErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("caller did not return on cancellation")
+				}
+				if value, ok := tracer.get(schemas.AttrBifrostUpstreamDurationMs); ok {
+					t.Errorf("abandoned caller wrote upstream latency = %v ms", value)
+				}
+
+				release()
+				if tc.drains {
+					stopped := stopWorker()
+					synctest.Wait()
+					select {
+					case <-stopped:
+					default:
+						t.Fatal("worker did not hand off the open stream to the drainer")
+					}
+					select {
+					case <-tracer.exported:
+						t.Fatal("worker exported timing before the provider stream closed")
+					default:
+					}
+					recordAbandonedStreamTail(ctx)
+					closeStream()
+				}
+
+				var attrs map[string]any
+				select {
+				case attrs = <-tracer.exported:
+				case <-time.After(5 * time.Second):
+					t.Fatal("worker did not export the trace")
+				}
+				if value := attrs[schemas.AttrBifrostUpstreamDurationMs]; value != float64(5000) {
+					t.Errorf("upstream latency at export = %v, want 5000 ms", value)
+				}
+				for _, timing := range []struct {
+					attribute string
+					want      float64
+				}{
+					{schemas.AttrBifrostStreamParseMs, 5},
+					{schemas.AttrBifrostStreamConvertMs, 2},
+					{schemas.AttrBifrostStreamBackpressureMs, 3},
+				} {
+					value, ok := attrs[timing.attribute]
+					if tc.streaming && value != timing.want {
+						t.Errorf("%s at export = %v, want %v ms", timing.attribute, value, timing.want)
+					}
+					if !tc.streaming && ok {
+						t.Errorf("unary trace contains %s = %v ms", timing.attribute, value)
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkChatCompletionRequestWithTracing(b *testing.B) {
+	tracer := newRecordingTracer()
+	client, started, release, _ := startAbandonedTimingWorker(b, tracer, nil, false)
+	release()
+
+	parent := b.Context()
+	traceID := tracer.CreateTrace("")
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+		_, err := client.ChatCompletionRequest(ctx, abandonedTimingRequest())
+		ctx.Cancel()
+		if err != nil {
+			b.Fatal(err)
+		}
+		<-started
+	}
+}
+
 // TestDroppedRequestRunsPostHooks pins that a request rejected before it reaches a worker
 // (dropExcessRequests on a full queue) still runs the post-hooks its pre-hooks paired with.
 // Without them, plugin state opened in PreLLMHook (e.g. bifrost_active_requests) leaks per drop.
@@ -949,7 +1193,7 @@ func TestCompleteAbandonedTraceUsesFinalTimings(t *testing.T) {
 					schemas.AddStreamBackpressure(ctx, 4*time.Millisecond)
 				}
 			}
-			(&Bifrost{}).completeAbandonedTrace(ctx)
+			(&Bifrost{}).completeAbandonedTrace(ctx, streaming)
 
 			if got := tracer.snapshot[schemas.AttrBifrostUpstreamDurationMs]; got != float64(149) {
 				t.Errorf("exported upstream = %v ms, want 149: late provider wait must not become overhead", got)
@@ -1000,7 +1244,7 @@ func BenchmarkCompleteAbandonedTraceTimings(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				client.completeAbandonedTrace(ctx)
+				client.completeAbandonedTrace(ctx, streaming)
 			}
 		})
 	}
@@ -1091,8 +1335,14 @@ func TestCancelledRequestExportsLateProviderTime(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("caller waited for provider completion after cancellation")
 	}
-	if got, _ := tracer.get(schemas.AttrBifrostUpstreamDurationMs); got != float64(57) {
-		t.Fatalf("departing handler stamped %v ms, want the 57 ms recorded before cancellation", got)
+	// Delivery was abandoned, so only the worker may stamp and export the final timing.
+	if got, ok := tracer.get(schemas.AttrBifrostUpstreamDurationMs); ok {
+		t.Fatalf("departing handler stamped partial provider timing: %v ms", got)
+	}
+	select {
+	case <-tracer.exported:
+		t.Fatal("abandoned trace exported before the provider returned")
+	default:
 	}
 
 	release()
@@ -1211,7 +1461,7 @@ func TestChannelMessageAbandonTraceOwnership(t *testing.T) {
 		t.Cleanup(release)
 		done := make(chan struct{})
 		go func() {
-			(&Bifrost{}).completeAbandonedTrace(message.Context)
+			(&Bifrost{}).completeAbandonedTrace(message.Context, false)
 			close(done)
 		}()
 		select {

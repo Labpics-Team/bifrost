@@ -1,4 +1,5 @@
 import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
@@ -24,6 +25,7 @@ import { useLazyGetLogsQuery } from "@/lib/store/apis/logsApi";
 import type { DisplayLogEntry, LogEntry, LogFilters, Pagination } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
@@ -45,6 +47,7 @@ export default function LogsPage() {
 
 	const hasDeleteAccess = useRbac(RbacResource.Logs, RbacOperation.Delete);
 	const hasRevealAccess = useRbac(RbacResource.Logs, RbacOperation.Reveal);
+	const canSearchContent = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
 
 	const [deleteLogs] = useDeleteLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches adjacent pages on demand)
@@ -64,6 +67,11 @@ export default function LogsPage() {
 		}
 	}, []);
 	const [isChartOpen, setIsChartOpen] = useState(true);
+	const [chartZoom, setChartZoom] = useState<{
+		origin: { period: string; start_time: number; end_time: number };
+		startTime: number;
+		endTime: number;
+	} | null>(null);
 
 	// Track if user has manually modified the time range
 	const userModifiedTimeRange = useRef<boolean>(false);
@@ -148,9 +156,11 @@ export default function LogsPage() {
 	// session filter is active — that view is already scoped to one chain/session.
 	const grouped = urlState.grouped && !urlState.parent_request_id && !urlState.session_id;
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters and pagination for API calls
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			parent_request_id: urlState.parent_request_id,
 			providers: urlState.providers,
 			models: urlState.models,
@@ -177,7 +187,7 @@ export default function LogsPage() {
 			business_unit_ids: urlState.business_unit_ids,
 			project_ids: urlState.project_ids,
 			topic_ids: urlState.topic_ids,
-			content_search: urlState.content_search,
+			content_search: permittedContentSearch(urlState.content_search, canSearchContent),
 			request_id: urlState.request_id,
 			min_latency: urlState.min_latency ?? undefined,
 			max_latency: urlState.max_latency ?? undefined,
@@ -199,6 +209,7 @@ export default function LogsPage() {
 		}),
 		// Only re-derive filters when filter-related URL params change (not pagination)
 		[
+			timezone,
 			urlState.providers,
 			urlState.models,
 			urlState.aliases,
@@ -225,6 +236,7 @@ export default function LogsPage() {
 			urlState.project_ids,
 			urlState.topic_ids,
 			urlState.content_search,
+			canSearchContent,
 			urlState.request_id,
 			urlState.parent_request_id,
 			urlState.min_latency,
@@ -264,6 +276,7 @@ export default function LogsPage() {
 			const hasExplicitTime = !!newFilters.start_time && !!newFilters.end_time;
 			const timeChanged = hasExplicitTime && (newFilters.start_time !== filters.start_time || newFilters.end_time !== filters.end_time);
 			if (timeChanged) {
+				setChartZoom(null);
 				userModifiedTimeRange.current = true;
 			}
 
@@ -331,42 +344,28 @@ export default function LogsPage() {
 		[setUrlState],
 	);
 
-	// Handler for time range changes from the volume chart
+	// A chart zoom belongs to the range it selected, not to an arbitrary custom date range.
+	const activeZoom =
+		chartZoom && !period && chartZoom.startTime === urlState.start_time && chartZoom.endTime === urlState.end_time ? chartZoom : null;
+
 	const handleTimeRangeChange = useCallback(
 		(startTime: number, endTime: number) => {
 			userModifiedTimeRange.current = true;
-			setUrlState({
-				period: "",
-				start_time: startTime,
-				end_time: endTime,
-				offset: 0,
-				polling: false,
+			setChartZoom({
+				origin: activeZoom?.origin ?? { period, start_time: urlState.start_time, end_time: urlState.end_time },
+				startTime,
+				endTime,
 			});
+			setUrlState({ period: "", start_time: startTime, end_time: endTime, offset: 0, polling: false });
 		},
-		[setUrlState],
+		[activeZoom, period, setUrlState, urlState.start_time, urlState.end_time],
 	);
 
-	// Handler for resetting zoom to default 1h view
 	const handleResetZoom = useCallback(() => {
-		const now = Math.floor(Date.now() / 1000);
-		const oneHour = now - 1 * 60 * 60;
-		setUrlState({
-			period: "1h",
-			start_time: oneHour,
-			end_time: now,
-			offset: 0,
-			polling: true,
-		});
-	}, [setUrlState]);
-
-	// Zoomed only when a custom absolute range is active (period cleared) and
-	// the range is meaningfully narrower than 1h.
-	const isZoomed = useMemo(() => {
-		if (urlState.period) return false;
-		const currentRange = urlState.end_time - urlState.start_time;
-		const defaultRange = 1 * 60 * 60;
-		return currentRange < defaultRange * 0.9;
-	}, [urlState.start_time, urlState.end_time, urlState.period]);
+		if (!activeZoom) return;
+		setChartZoom(null);
+		setUrlState({ ...activeZoom.origin, offset: 0, polling: false });
+	}, [activeZoom, setUrlState]);
 
 	const {
 		data: logsData,
@@ -660,6 +659,7 @@ export default function LogsPage() {
 
 	const handlePollToggle = useCallback(
 		(enabled: boolean) => {
+			if (enabled) setChartZoom(null);
 			const next = getLiveToggleState(enabled, urlState.period);
 			setUrlState(next);
 			// A period change alters the query args, which fetches on its own.
@@ -675,12 +675,14 @@ export default function LogsPage() {
 	const handlePeriodChange = useCallback(
 		(p?: string, from?: Date, to?: Date) => {
 			if (p) {
+				setChartZoom(null);
 				setUrlState({
 					period: p,
 					offset: 0,
 					polling: true,
 				});
 			} else if (from && to) {
+				setChartZoom(null);
 				setUrlState({
 					start_time: Math.floor(from.getTime() / 1000),
 					end_time: Math.floor(to.getTime() / 1000),
@@ -986,7 +988,7 @@ export default function LogsPage() {
 								loading={histogramIsLoading}
 								onTimeRangeChange={handleTimeRangeChange}
 								onResetZoom={handleResetZoom}
-								isZoomed={isZoomed}
+								isZoomed={activeZoom !== null}
 								startTime={urlState.start_time}
 								endTime={urlState.end_time}
 								period={urlState.period}

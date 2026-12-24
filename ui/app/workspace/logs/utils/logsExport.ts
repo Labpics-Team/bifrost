@@ -6,7 +6,7 @@ import type { ParseKeys } from "i18next";
 
 import i18n from "@/lib/i18n";
 import { logAppDisplayName, mapAppToClientApp, mapUserAgentToApp } from "@/lib/constants/logs";
-import type { LogEntry, LogFilters } from "@/lib/types/logs";
+import type { LogCSVFields, LogEntry, LogFilters } from "@/lib/types/logs";
 import { buildCSV } from "@/lib/utils/csv";
 import { getRangeForPeriod } from "@/lib/utils/timeRange";
 
@@ -46,7 +46,7 @@ export const LOGS_CSV_HEADERS = [
  * @param log The LogEntry to extract app display name from.
  * @returns Human-readable application name string.
  */
-export function getLogApp(log: LogEntry): string {
+export function getLogApp(log: LogCSVFields): string {
 	if (log.app) {
 		const app = mapAppToClientApp(log.app);
 		return logAppDisplayName(app, log.user_agent);
@@ -64,7 +64,7 @@ export function getLogApp(log: LogEntry): string {
  * @param log The LogEntry containing token usage or batch debug breakdowns.
  * @returns Object with promptTokens, completionTokens, and totalTokens.
  */
-export function getLogTokenUsage(log: LogEntry): {
+export function getLogTokenUsage(log: LogCSVFields): {
 	promptTokens: number | "";
 	completionTokens: number | "";
 	totalTokens: number | "";
@@ -111,7 +111,7 @@ export function getLogTokenUsage(log: LogEntry): {
  * @param log The LogEntry to extract cost from.
  * @returns Numeric cost or empty string if unset.
  */
-export function getLogCost(log: LogEntry): number | "" {
+export function getLogCost(log: LogCSVFields): number | "" {
 	if (log.cost != null) {
 		return log.cost;
 	}
@@ -130,7 +130,7 @@ export function getLogCost(log: LogEntry): number | "" {
  * @param log The LogEntry to convert into CSV cells.
  * @returns Array of cell values in header order.
  */
-export function logEntryToCSVRow(log: LogEntry): unknown[] {
+export function logEntryToCSVRow(log: LogCSVFields): unknown[] {
 	const app = getLogApp(log);
 	const { promptTokens, completionTokens, totalTokens } = getLogTokenUsage(log);
 	const cost = getLogCost(log);
@@ -233,7 +233,7 @@ export function formatActiveFiltersSummary(filters: LogFilters): string[] {
  * @param logs Array of LogEntry records to serialize.
  * @returns RFC 4180 compliant CSV string with headers.
  */
-export function logsToCSV(logs: LogEntry[]): string {
+export function logsToCSV(logs: LogCSVFields[]): string {
 	const rows = logs.map(logEntryToCSVRow);
 	return buildCSV(LOGS_CSV_HEADERS, rows);
 }

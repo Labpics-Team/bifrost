@@ -864,6 +864,42 @@ func TestRecalculateLogCostsResolvesPeriodFilter(t *testing.T) {
 	}
 }
 
+// TestRecalculateLogCostsRejectsContentSearchWithoutAccess checks a body content_search cannot
+// be used to count matching logs by callers who may not read log content.
+func TestRecalculateLogCostsRejectsContentSearchWithoutAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		canView    bool
+		wantStatus int
+		wantJobs   int
+	}{
+		{name: "denied", canView: false, wantStatus: fasthttp.StatusForbidden, wantJobs: 0},
+		{name: "allowed", canView: true, wantStatus: fasthttp.StatusAccepted, wantJobs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			mgr := &dashboardLogManager{}
+			store := newFakeSidekiqStore()
+			h := &LoggingHandler{logManager: mgr}
+			h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
+			h.SetLogContentAccessChecker(staticContentAccess{llm: tc.canView})
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.SetRequestURI("/api/logs/recalculate-cost")
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(`{"filters":{"period":"1h","content_search":"secret"}}`)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+
+			h.recalculateLogCosts(ctx)
+
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Equal(t, tc.wantJobs, store.createdCount())
+		})
+	}
+}
+
 // TestRecalculateLogCostsResolvesCalendarPeriodInTimezone verifies a calendar
 // period in the body starts at midnight in the body's timezone.
 func TestRecalculateLogCostsResolvesCalendarPeriodInTimezone(t *testing.T) {
@@ -1301,6 +1337,10 @@ func (m *dashboardLogManager) GetLog(ctx context.Context, id string) (*logstore.
 func (m *dashboardLogManager) Search(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions) (*logstore.SearchResult, error) {
 	m.lastLLMFilters = *filters
 	return &logstore.SearchResult{Logs: m.searchLogs, Pagination: logstore.PaginationOptions{TotalCount: int64(len(m.searchLogs))}}, nil
+}
+
+func (m *dashboardLogManager) WalkLogExport(context.Context, *logstore.SearchFilters, *logstore.PaginationOptions, func(logstore.LogExportRow) error) error {
+	return errors.New("unexpected log export")
 }
 
 // GetSessionLogs implements the test double used by logging handler tests.
