@@ -67,6 +67,11 @@ export default function LogsPage() {
 		}
 	}, []);
 	const [isChartOpen, setIsChartOpen] = useState(true);
+	const [chartZoom, setChartZoom] = useState<{
+		origin: { period: string; start_time: number; end_time: number };
+		startTime: number;
+		endTime: number;
+	} | null>(null);
 
 	// Track if user has manually modified the time range
 	const userModifiedTimeRange = useRef<boolean>(false);
@@ -271,6 +276,7 @@ export default function LogsPage() {
 			const hasExplicitTime = !!newFilters.start_time && !!newFilters.end_time;
 			const timeChanged = hasExplicitTime && (newFilters.start_time !== filters.start_time || newFilters.end_time !== filters.end_time);
 			if (timeChanged) {
+				setChartZoom(null);
 				userModifiedTimeRange.current = true;
 			}
 
@@ -338,42 +344,28 @@ export default function LogsPage() {
 		[setUrlState],
 	);
 
-	// Handler for time range changes from the volume chart
+	// A chart zoom belongs to the range it selected, not to an arbitrary custom date range.
+	const activeZoom =
+		chartZoom && !period && chartZoom.startTime === urlState.start_time && chartZoom.endTime === urlState.end_time ? chartZoom : null;
+
 	const handleTimeRangeChange = useCallback(
 		(startTime: number, endTime: number) => {
 			userModifiedTimeRange.current = true;
-			setUrlState({
-				period: "",
-				start_time: startTime,
-				end_time: endTime,
-				offset: 0,
-				polling: false,
+			setChartZoom({
+				origin: activeZoom?.origin ?? { period, start_time: urlState.start_time, end_time: urlState.end_time },
+				startTime,
+				endTime,
 			});
+			setUrlState({ period: "", start_time: startTime, end_time: endTime, offset: 0, polling: false });
 		},
-		[setUrlState],
+		[activeZoom, period, setUrlState, urlState.start_time, urlState.end_time],
 	);
 
-	// Handler for resetting zoom to default 1h view
 	const handleResetZoom = useCallback(() => {
-		const now = Math.floor(Date.now() / 1000);
-		const oneHour = now - 1 * 60 * 60;
-		setUrlState({
-			period: "1h",
-			start_time: oneHour,
-			end_time: now,
-			offset: 0,
-			polling: true,
-		});
-	}, [setUrlState]);
-
-	// Zoomed only when a custom absolute range is active (period cleared) and
-	// the range is meaningfully narrower than 1h.
-	const isZoomed = useMemo(() => {
-		if (urlState.period) return false;
-		const currentRange = urlState.end_time - urlState.start_time;
-		const defaultRange = 1 * 60 * 60;
-		return currentRange < defaultRange * 0.9;
-	}, [urlState.start_time, urlState.end_time, urlState.period]);
+		if (!activeZoom) return;
+		setChartZoom(null);
+		setUrlState({ ...activeZoom.origin, offset: 0, polling: false });
+	}, [activeZoom, setUrlState]);
 
 	const {
 		data: logsData,
@@ -667,6 +659,7 @@ export default function LogsPage() {
 
 	const handlePollToggle = useCallback(
 		(enabled: boolean) => {
+			if (enabled) setChartZoom(null);
 			const next = getLiveToggleState(enabled, urlState.period);
 			setUrlState(next);
 			// A period change alters the query args, which fetches on its own.
@@ -682,12 +675,14 @@ export default function LogsPage() {
 	const handlePeriodChange = useCallback(
 		(p?: string, from?: Date, to?: Date) => {
 			if (p) {
+				setChartZoom(null);
 				setUrlState({
 					period: p,
 					offset: 0,
 					polling: true,
 				});
 			} else if (from && to) {
+				setChartZoom(null);
 				setUrlState({
 					start_time: Math.floor(from.getTime() / 1000),
 					end_time: Math.floor(to.getTime() / 1000),
@@ -993,7 +988,7 @@ export default function LogsPage() {
 								loading={histogramIsLoading}
 								onTimeRangeChange={handleTimeRangeChange}
 								onResetZoom={handleResetZoom}
-								isZoomed={isZoomed}
+								isZoomed={activeZoom !== null}
 								startTime={urlState.start_time}
 								endTime={urlState.end_time}
 								period={urlState.period}
