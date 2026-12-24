@@ -204,7 +204,8 @@ func TestModelGroupBy_PostgresMatView(t *testing.T) {
 	require.NoError(t, err)
 	assertPerProviderHistogram(t, hist)
 
-	cost, err := store.getCostHistogramFromMatView(ctx, filters, 3600)
+	store.matViewsReady.Store(true)
+	cost, err := store.GetCostHistogram(ctx, filters, 3600)
 	require.NoError(t, err)
 	assertCostHistogramNames(t, cost)
 }

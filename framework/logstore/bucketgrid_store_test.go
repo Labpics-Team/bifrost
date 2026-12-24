@@ -124,8 +124,8 @@ func postgresStoreInZone(t *testing.T, zone string) (*RDBLogStore, *gorm.DB) {
 	return &RDBLogStore{db: db, logger: testLogger{}}, db
 }
 
-// Postgres is checked on the raw table and through mv_logs_hourly, which serves whole-hour zones
-// and must hand half-hour zones back to the raw table.
+// Cost uses current log rows even when the hourly snapshot is eligible.
+// The requested zone still defines the buckets.
 func TestCostHistogramFollowsTimezonePostgres(t *testing.T) {
 	store, db := postgresStoreInZone(t, "UTC")
 	seedZoneSpend(t, store)
@@ -140,13 +140,26 @@ func TestCostHistogramFollowsTimezonePostgres(t *testing.T) {
 	require.True(t, store.canUseMatViewHistogram(WithBucketLocation(context.Background(), mustLoad(t, "America/New_York")), filters, secondsPerDay))
 	require.False(t, store.canUseMatViewHistogram(WithBucketLocation(context.Background(), mustLoad(t, "Asia/Kolkata")), filters, secondsPerDay))
 	for _, zone := range []string{"America/New_York", "Asia/Kolkata", "UTC"} {
-		t.Run("matview/"+zone, func(t *testing.T) { assertZoneDailySpend(t, store, zone) })
+		t.Run("snapshot enabled/"+zone, func(t *testing.T) { assertZoneDailySpend(t, store, zone) })
 	}
-	// Remove the raw rows: whole-hour zones must now be answered from the matview alone.
-	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+	// Normal retention deletes raw rows, not durable cost history. A populated
+	// materialized view is only a snapshot until its next ordinary refresh.
+	deleted, err := store.DeleteLogsBatch(context.Background(), end, 1000)
+	require.NoError(t, err)
+	require.Positive(t, deleted)
+	var before int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mv_logs_hourly").Scan(&before).Error)
+	require.Positive(t, before, "the older snapshot still contains the deleted rows")
 	for _, zone := range []string{"America/New_York", "UTC"} {
-		t.Run("matview only/"+zone, func(t *testing.T) { assertZoneDailySpend(t, store, zone) })
+		ctx := WithBucketLocation(context.Background(), mustLoad(t, zone))
+		data, err := store.GetCostHistogram(ctx, filters, secondsPerDay)
+		require.NoError(t, err)
+		require.Empty(t, data.Models, "the current logs are the source even before refresh")
 	}
+	refreshTestMatViews(t, db)
+	var after int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mv_logs_hourly").Scan(&after).Error)
+	require.Zero(t, after, "a normal refresh discards deleted rows; this view is not a history store")
 }
 
 // A Postgres session in a half-hour zone builds mv_logs_hourly on :30 boundaries, so even UTC days

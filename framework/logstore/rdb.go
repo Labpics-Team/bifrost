@@ -2841,14 +2841,10 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 }
 
 // GetCostHistogram returns time-bucketed cost data with model breakdown for the given filters.
+// Positive terminal costs and exact window edges cannot be recovered from hourly net sums.
 func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64) (*CostHistogramResult, error) {
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
-	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
-		if res, err := s.getCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
-			return res, err
-		}
 	}
 
 	dialect := s.db.Dialector.Name()
@@ -4106,11 +4102,6 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
-		if res, err := s.getProviderCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
-			return res, err
-		}
-	}
 
 	dialect := s.db.Dialector.Name()
 
@@ -4668,19 +4659,12 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 	dialect := s.db.Dialector.Name()
 	// Rollup dimensions bucket owner-less traffic as "unassigned"; team /
 	// customer / business unit additionally fan out to every id the row carries.
-	// Both force the raw path — the matview reader has neither the unassigned
-	// bucket nor the array columns.
 	src := s.dimensionReadSourceFor(dimCol, "")
 	dimValueExpr := src.IDExpr
 	groupCol := dimValueExpr
 	if !src.Bucketed {
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
-	}
-	if !src.Bucketed && dialect == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
-		if res, err := s.getDimensionCostHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
-			return res, err
-		}
 	}
 	baseQuery := src.base(s.scopedLogsDB(ctx))
 	baseQuery = s.applyFilters(baseQuery, filters)
@@ -4771,8 +4755,6 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 	dialect := s.db.Dialector.Name()
 	// Rollup dimensions bucket owner-less traffic as "unassigned"; team /
 	// customer / business unit additionally fan out to every id the row carries.
-	// Both force the raw path — the matview reader has neither the unassigned
-	// bucket nor the array columns.
 	src := s.dimensionReadSourceFor(dimCol, "")
 	dimValueExpr := src.IDExpr
 	groupCol := dimValueExpr
@@ -4894,8 +4876,6 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 	}
 	// Rollup dimensions bucket owner-less traffic as "unassigned"; team /
 	// customer / business unit additionally fan out to every id the row carries.
-	// Both force the raw path — the matview reader has neither the unassigned
-	// bucket nor the array columns.
 	src := s.dimensionReadSourceFor(dimCol, "")
 	dimValueExpr := src.IDExpr
 	groupCol := dimValueExpr
