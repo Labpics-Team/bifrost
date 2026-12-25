@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -368,9 +369,19 @@ var logstoreMigrationSteps = []migrationStep{
 	incNumberStep("relay_logs", &RelayLog{}),
 }
 
+func logstoreMigrationStepsForDialect(dialect string) []migrationStep {
+	if dialect != "sqlite" {
+		return logstoreMigrationSteps
+	}
+	return slices.Concat(logstoreMigrationSteps, []migrationStep{{
+		IDs: []string{sqliteTeamMembershipIndexMigrationID},
+		run: migrationAddSQLiteTeamMembershipIndex,
+	}})
+}
+
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
 func areThereAnyPendingMigrations(ctx context.Context, db *gorm.DB, logger schemas.Logger) bool {
-	pending, err := pendingMigrationStepIDs(ctx, db, logstoreMigrationSteps)
+	pending, err := pendingMigrationStepIDs(ctx, db, logstoreMigrationStepsForDialect(db.Dialector.Name()))
 	if err != nil {
 		logger.Warn("[logstore] migration preflight failed; acquiring migration lock and running migrations: %v", err)
 	}
@@ -427,7 +438,7 @@ func triggerMigrationsWithOptions(ctx context.Context, db *gorm.DB, logger schem
 	releasePause := pauseMatViewsForMigrations(ctx, db, logger, pauseOpts)
 	defer releasePause()
 
-	return runMigrationStepsWithRetry(ctx, db, logger, logstoreMigrationSteps, migrationStepLockRetry.WithBudgetFallback(retry))
+	return runMigrationStepsWithRetry(ctx, db, logger, logstoreMigrationStepsForDialect(db.Dialector.Name()), migrationStepLockRetry.WithBudgetFallback(retry))
 }
 
 // migrationInit creates the logs table if it does not exist.

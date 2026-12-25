@@ -298,7 +298,8 @@ func dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol string, ids []
 		// does not promise to short-circuit a guard written beside it, so the
 		// guard picks what json_each reads instead.
 		isArray := fmt.Sprintf("%[1]s IS NOT NULL AND json_valid(%[1]s) AND json_type(%[1]s) = 'array'", arrayCol)
-		return fmt.Sprintf("((%[1]s IN ? AND NOT (%[3]s)) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN %[3]s THEN %[2]s ELSE '[]' END) WHERE value IN ?))", scalarCol, arrayCol, isArray), []interface{}{ids, ids}
+		// Keep the non-null condition visible so SQLite can use the partial array index.
+		return fmt.Sprintf("((%[1]s IN ? AND NOT (%[3]s)) OR (%[2]s IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(CASE WHEN %[3]s THEN %[2]s ELSE '[]' END) WHERE value IN ?)))", scalarCol, arrayCol, isArray), []interface{}{ids, ids}
 	}
 	return scalarCol + " IN ?", []interface{}{ids}
 }
