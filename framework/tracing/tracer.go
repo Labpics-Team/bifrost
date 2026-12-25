@@ -974,8 +974,14 @@ func (t *Tracer) AddStreamingChunk(traceID string, response *schemas.BifrostResp
 	if traceID == "" || response == nil {
 		return
 	}
-	if firstChunk := t.store.appendStreamingChunk(traceID, response); !firstChunk.IsZero() {
+	firstChunk, firstOutput, attemptSpanID := t.store.appendStreamingChunk(traceID, response)
+	if !firstChunk.IsZero() {
 		t.stampTimeToFirstToken(traceID, firstChunk)
+	}
+	if attemptSpanID != "" {
+		if trace := t.store.GetTrace(traceID); trace != nil {
+			trace.GetSpan(attemptSpanID).SetAttributeIfMatch(attemptSpanID, firstOutputAttribute, float64(firstOutput.Nanoseconds())/1e6)
+		}
 	}
 }
 
