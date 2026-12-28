@@ -47,13 +47,19 @@ func filterableFieldTestInputs(storeType vectorstore.VectorStoreType, namespace 
 	return &Config{Provider: schemas.OpenAI, EmbeddingModel: "test-embedding", Dimension: dimension, VectorStoreNamespace: namespace}, embedding
 }
 
-func TestSemanticCache_FilterableFieldContract(t *testing.T) {
+func TestSemanticCacheFilterableFieldsChromem(t *testing.T) {
+	testSemanticCacheFilterableFields(t, vectorstore.VectorStoreTypeChromem, vectorstore.ChromemConfig{}, true)
+}
+
+func TestSemanticCacheFilterableFieldsExternalStores(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping external-server integration in short mode")
+	}
 	backends := []struct {
 		name   string
 		typeID vectorstore.VectorStoreType
 		config interface{}
 	}{
-		{"Chromem", vectorstore.VectorStoreTypeChromem, vectorstore.ChromemConfig{}},
 		{"Redis", vectorstore.VectorStoreTypeRedis, getRedisConfigFromEnv()},
 		{"Weaviate", vectorstore.VectorStoreTypeWeaviate, getWeaviateConfigFromEnv()},
 		{"Qdrant", vectorstore.VectorStoreTypeQdrant, getQdrantConfigFromEnv()},
@@ -71,112 +77,117 @@ func TestSemanticCache_FilterableFieldContract(t *testing.T) {
 	}
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
-			if testing.Short() && backend.typeID != vectorstore.VectorStoreTypeChromem {
-				t.Skip("Skipping external-server integration in short mode")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-			backendStore, err := vectorstore.NewVectorStore(ctx, &vectorstore.Config{Enabled: true, Type: backend.typeID, Config: backend.config}, logger)
-			if err != nil {
-				t.Skipf("Vector store %s not available or failed to connect: %v", backend.name, err)
-			}
-			t.Cleanup(func() { assert.NoError(t, backendStore.Close(context.Background(), "")) })
-			store := &filterableFieldStore{VectorStore: backendStore}
-			namespace := "CacheIndexPolicy" + strings.ReplaceAll(uuid.NewString(), "-", "")
-			t.Cleanup(func() { assert.NoError(t, store.DeleteNamespace(context.Background(), namespace)) })
-			initPlugin := func() *Plugin {
-				config, embedding := filterableFieldTestInputs(backend.typeID, namespace)
-				llmPlugin, err := Init(ctx, config, logger, store)
-				require.NoError(t, err)
-				plugin := llmPlugin.(*Plugin)
-				plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-					return &schemas.BifrostEmbeddingResponse{Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: embedding}}}}, nil
-				})
-				t.Cleanup(func() { assert.NoError(t, plugin.Cleanup()) })
-				return plugin
-			}
-			plugin := initPlugin()
-			filterFields := []string{}
-			for field, property := range store.properties {
-				if property.Filterable {
-					filterFields = append(filterFields, field)
-				}
-			}
-			findFields := []string{"cache_key", "provider", "model", "params_hash", "from_bifrost_semantic_cache_plugin"}
-			// Retention also filters on expiry, but the semantic lookup only
-			// filters by its cache identity and checks expiration after retrieval.
-			assert.ElementsMatch(t, append([]string{"expires_at"}, findFields...), filterFields)
-			for _, field := range []string{"response", "stream_chunks"} {
-				_, exists := store.properties[field]
-				require.True(t, exists, "payload fields must not be removed from the shared storage schema")
-				assert.False(t, store.properties[field].Filterable)
-			}
-			newContext := func(key string, cacheType CacheType) *schemas.BifrostContext {
-				requestCtx := withTestRequestID(schemas.NewBifrostContext(vectorstore.WithDisableScanFallback(ctx), schemas.NoDeadline))
-				requestCtx.SetValue(CacheKey, key)
-				if cacheType != "" {
-					requestCtx.SetValue(CacheTypeKey, cacheType)
-				}
-				t.Cleanup(requestCtx.Cancel)
-				return requestCtx
-			}
-			request := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: CreateBasicChatRequest("original request", 0.7, 100)}
-			writeCtx := newContext("tenant-a", "")
-			_, hit, err := plugin.PreLLMHook(writeCtx, request)
-			require.NoError(t, err)
-			require.Nil(t, hit)
-			queryFields := []string{}
-			for _, query := range store.queries {
-				assert.True(t, store.properties[query.Field].Filterable, "missing filter definition for %s", query.Field)
-				queryFields = append(queryFields, query.Field)
-			}
-			assert.ElementsMatch(t, findFields, queryFields)
-			content := strings.Repeat("cached payload, not an index ", 128)
-			response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
-				ID: "provider-response", Choices: []schemas.BifrostResponseChoice{{Index: 0, ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
-					Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &content}},
-				}}}, ExtraFields: schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, OriginalModelRequested: request.ChatRequest.Model, RequestType: request.RequestType},
-			}}
-			_, bifrostErr, err := plugin.PostLLMHook(writeCtx, response, nil)
-			require.NoError(t, err)
-			require.Nil(t, bifrostErr)
-			plugin.WaitForPendingOperations()
-			assertHit := func(cacheType CacheType) {
-				requestCtx := newContext("tenant-a", cacheType)
-				_, hit, err := plugin.PreLLMHook(requestCtx, request)
-				require.NoError(t, err)
-				require.NotNil(t, hit)
-				require.NotNil(t, hit.Response)
-				AssertCacheHit(t, hit.Response, string(cacheType))
-				assert.Equal(t, content, *hit.Response.ChatResponse.Choices[0].Message.Content.ContentStr)
-			}
-			// A write may reach reads by ID (Pinecone is eventually consistent)
-			// and searches only after Add returns.
-			waitForHit := func(cacheType CacheType) {
-				require.Eventually(t, func() bool {
-					_, hit, err := plugin.PreLLMHook(newContext("tenant-a", cacheType), request)
-					return err == nil && hit != nil
-				}, 5*time.Second, 20*time.Millisecond)
-			}
-			waitForHit(CacheTypeDirect)
-			assertHit(CacheTypeDirect)
-			waitForHit(CacheTypeSemantic)
-			assertHit(CacheTypeSemantic)
-			_, hit, err = plugin.PreLLMHook(newContext("tenant-b", CacheTypeSemantic), request)
-			require.NoError(t, err)
-			require.Nil(t, hit, "semantic filtering must isolate cache keys")
-			require.NoError(t, plugin.Cleanup())
-			plugin = initPlugin()
-			assertHit(CacheTypeDirect)
-			assertHit(CacheTypeSemantic)
-			require.NoError(t, plugin.ClearCacheForKey("tenant-a"))
-			require.Eventually(t, func() bool {
-				_, hit, err := plugin.PreLLMHook(newContext("tenant-a", CacheTypeSemantic), request)
-				return err == nil && hit == nil
-			}, 5*time.Second, 20*time.Millisecond)
+			testSemanticCacheFilterableFields(t, backend.typeID, backend.config, false)
 		})
 	}
+}
+
+func testSemanticCacheFilterableFields(t *testing.T, storeType vectorstore.VectorStoreType, storeConfig interface{}, testingStoreRequired bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	backendStore, err := vectorstore.NewVectorStore(ctx, &vectorstore.Config{Enabled: true, Type: storeType, Config: storeConfig}, logger)
+	if err != nil {
+		if testingStoreRequired {
+			t.Fatalf("Required vector store %s unavailable: %v", storeType, err)
+		}
+		t.Skipf("Optional vector store %s unavailable: %v", storeType, err)
+	}
+	t.Cleanup(func() { assert.NoError(t, backendStore.Close(context.Background(), "")) })
+	store := &filterableFieldStore{VectorStore: backendStore}
+	namespace := "CacheIndexPolicy" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Cleanup(func() { assert.NoError(t, store.DeleteNamespace(context.Background(), namespace)) })
+	initPlugin := func() *Plugin {
+		config, embedding := filterableFieldTestInputs(storeType, namespace)
+		llmPlugin, err := Init(ctx, config, logger, store)
+		require.NoError(t, err)
+		plugin := llmPlugin.(*Plugin)
+		plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+			return &schemas.BifrostEmbeddingResponse{Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: embedding}}}}, nil
+		})
+		t.Cleanup(func() { assert.NoError(t, plugin.Cleanup()) })
+		return plugin
+	}
+	plugin := initPlugin()
+	filterFields := []string{}
+	for field, property := range store.properties {
+		if property.Filterable {
+			filterFields = append(filterFields, field)
+		}
+	}
+	findFields := []string{"cache_key", "provider", "model", "params_hash", "from_bifrost_semantic_cache_plugin"}
+	// Retention also filters on expiry, but the semantic lookup only
+	// filters by its cache identity and checks expiration after retrieval.
+	assert.ElementsMatch(t, append([]string{"expires_at"}, findFields...), filterFields)
+	for _, field := range []string{"response", "stream_chunks"} {
+		_, exists := store.properties[field]
+		require.True(t, exists, "payload fields must not be removed from the shared storage schema")
+		assert.False(t, store.properties[field].Filterable)
+	}
+	newContext := func(key string, cacheType CacheType) *schemas.BifrostContext {
+		requestCtx := withTestRequestID(schemas.NewBifrostContext(vectorstore.WithDisableScanFallback(ctx), schemas.NoDeadline))
+		requestCtx.SetValue(CacheKey, key)
+		if cacheType != "" {
+			requestCtx.SetValue(CacheTypeKey, cacheType)
+		}
+		t.Cleanup(requestCtx.Cancel)
+		return requestCtx
+	}
+	request := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: CreateBasicChatRequest("original request", 0.7, 100)}
+	writeCtx := newContext("tenant-a", "")
+	_, hit, err := plugin.PreLLMHook(writeCtx, request)
+	require.NoError(t, err)
+	require.Nil(t, hit)
+	queryFields := []string{}
+	for _, query := range store.queries {
+		assert.True(t, store.properties[query.Field].Filterable, "missing filter definition for %s", query.Field)
+		queryFields = append(queryFields, query.Field)
+	}
+	assert.ElementsMatch(t, findFields, queryFields)
+	content := strings.Repeat("cached payload, not an index ", 128)
+	response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		ID: "provider-response", Choices: []schemas.BifrostResponseChoice{{Index: 0, ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+			Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &content}},
+		}}}, ExtraFields: schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, OriginalModelRequested: request.ChatRequest.Model, RequestType: request.RequestType},
+	}}
+	_, bifrostErr, err := plugin.PostLLMHook(writeCtx, response, nil)
+	require.NoError(t, err)
+	require.Nil(t, bifrostErr)
+	plugin.WaitForPendingOperations()
+	assertHit := func(cacheType CacheType) {
+		requestCtx := newContext("tenant-a", cacheType)
+		_, hit, err := plugin.PreLLMHook(requestCtx, request)
+		require.NoError(t, err)
+		require.NotNil(t, hit)
+		require.NotNil(t, hit.Response)
+		AssertCacheHit(t, hit.Response, string(cacheType))
+		assert.Equal(t, content, *hit.Response.ChatResponse.Choices[0].Message.Content.ContentStr)
+	}
+	// A write may reach reads by ID (Pinecone is eventually consistent)
+	// and searches only after Add returns.
+	waitForHit := func(cacheType CacheType) {
+		require.Eventually(t, func() bool {
+			_, hit, err := plugin.PreLLMHook(newContext("tenant-a", cacheType), request)
+			return err == nil && hit != nil
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	waitForHit(CacheTypeDirect)
+	assertHit(CacheTypeDirect)
+	waitForHit(CacheTypeSemantic)
+	assertHit(CacheTypeSemantic)
+	_, hit, err = plugin.PreLLMHook(newContext("tenant-b", CacheTypeSemantic), request)
+	require.NoError(t, err)
+	require.Nil(t, hit, "semantic filtering must isolate cache keys")
+	require.NoError(t, plugin.Cleanup())
+	plugin = initPlugin()
+	assertHit(CacheTypeDirect)
+	assertHit(CacheTypeSemantic)
+	require.NoError(t, plugin.ClearCacheForKey("tenant-a"))
+	require.Eventually(t, func() bool {
+		_, hit, err := plugin.PreLLMHook(newContext("tenant-a", CacheTypeSemantic), request)
+		return err == nil && hit == nil
+	}, 5*time.Second, 20*time.Millisecond)
 }
 
 // requiresVectors returns true if the vector store requires vectors for storage.
