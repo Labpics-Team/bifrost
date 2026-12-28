@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 90
     env:
       VERIFY_CONTAINER: bifrost-verify-${{ github.run_id }}-${{ github.run_attempt }}
-      GO_IMAGE: golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+      GO_IMAGE: golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
     services:
       qdrant:
         image: ${{ github.event_name != 'push' && 'qdrant/qdrant:v1.19.0@sha256:057ee3a8da769fe7310dd3537b4dc7583bf87a95ce8ac43c0af5a46bc580d1fc' || '' }}

@@ -1,6 +1,4 @@
-- feat: log rows record safeguards_sent and safeguard_results_received (only for a non-empty safeguard_results array)
-- feat: log rows mark client_disconnected in metadata when the upstream call completed after the client left, and OpenAI background creates save their tool context for settlement
-- feat: video_read_call_output frames and audio are logged as size placeholders instead of base64
-- fix: the processing region is written to inference_geo for normal requests, streams, batches and usage billed with an error, so recalculated costs keep the regional uplift
-- fix: content-hidden rows keep a trimmed error, and nothing is uploaded to object storage when hidden content is dropped
-- chore: upgraded core to v1.21.0 and framework to v1.18.0
+- feat: a log row of a request left out of budgets and rate limits carries `usage_not_charged: true` in its metadata; a caller-supplied key of that name is dropped
+- feat: safeguard review scores are written to the generation's log row
+- fix: error-path billing prices partial usage with the attempt's resolved alias
+- chore: upgraded core to v1.22.0 and framework to v1.19.0

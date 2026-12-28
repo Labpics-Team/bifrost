@@ -40,24 +40,28 @@ type wsWriter interface {
 // Each event is routed through the standard Bifrost inference pipeline (PreLLMHook, key selection,
 // provider call, PostLLMHook) via the HTTP bridge, with native WS upstream as an optimization.
 type WSResponsesHandler struct {
-	client       *bifrost.Bifrost
-	config       *lib.Config
-	handlerStore lib.HandlerStore
-	pool         *bfws.Pool
-	sessions     *bfws.SessionManager
-	upgrader     ws.FastHTTPUpgrader
+	client        *bifrost.Bifrost
+	config        *lib.Config
+	handlerStore  lib.HandlerStore
+	pool          *bfws.Pool
+	sessions      *bfws.SessionManager
+	upgrader      ws.FastHTTPUpgrader
+	resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)
 }
 
-// NewWSResponsesHandler creates a new WebSocket Responses handler.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSResponsesHandler {
+// NewWSResponsesHandler creates a new WebSocket Responses handler. resolveAccess records on a
+// context's grant what its caller may reach. It asks governance alone, so checking a caller runs no
+// other plugin.
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool, resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)) *WSResponsesHandler {
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSResponsesHandler{
-		client:       client,
-		config:       config,
-		handlerStore: config,
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(maxConns),
+		client:        client,
+		config:        config,
+		handlerStore:  config,
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(maxConns),
+		resolveAccess: resolveAccess,
 		upgrader: ws.FastHTTPUpgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -109,8 +113,16 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	h.sessions.Remove(conn)
 }
 
-// handleUpgrade upgrades the HTTP connection to WebSocket and starts the event loop.
+// handleUpgrade upgrades the HTTP connection to WebSocket and starts the event loop. While auth is
+// enforced on inference, a caller holding no usable credential is refused with a plain 401 first, so
+// it never takes a connection slot.
 func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
+	// Captured once, for the check below and for each event's context.
+	sessionHeaders := captureSessionHeaders(ctx)
+	if refusal := h.refuseUnusableCredential(sessionHeaders); refusal != nil {
+		SendBifrostError(ctx, refusal)
+		return
+	}
 	err := h.upgrader.Upgrade(ctx, func(conn *ws.Conn) {
 		defer conn.Close()
 		defer recoverWebSocketSession(conn)
@@ -122,14 +134,38 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		}
 		defer h.endSession(conn)
 
-		// Capture session headers from the upgrade request for per-event context creation
-		sessionHeaders := captureSessionHeaders(ctx)
-
 		h.eventLoop(conn, session, sessionHeaders)
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
 	}
+}
+
+// enforceAuthOnInference reads the setting under the config lock, because saving client settings
+// overwrites the live struct while connections are being served.
+func (h *WSResponsesHandler) enforceAuthOnInference() bool {
+	h.config.Mu.RLock()
+	defer h.config.Mu.RUnlock()
+	return h.config.ClientConfig.EnforceAuthOnInference
+}
+
+// refuseUnusableCredential returns the 401 for a handshake that presented no credential, or one that
+// does not exist or may no longer be used, while auth is enforced on inference. It returns nil when
+// the connection may be accepted. The model arrives with each event, so what the credential may
+// reach is checked by the shared routing/governance pipeline for every turn.
+func (h *WSResponsesHandler) refuseUnusableCredential(setupHeaders *sessionHeaders) *schemas.BifrostError {
+	if !h.enforceAuthOnInference() {
+		return nil
+	}
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
+	defer cancel()
+	if !governance.PresentedAnyCredential(ctx) {
+		return newBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", "authentication is required: provide a virtual key (x-bf-vk), API key, or user token")
+	}
+	if _, err := h.resolveAccess(ctx); err != nil || !governance.PresentedCredentialResolved(ctx) {
+		return newBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", realtimeUnresolvedCredentialMessage)
+	}
+	return nil
 }
 
 // sessionHeaders holds request headers and credentials captured during session setup.
@@ -143,6 +179,14 @@ type sessionHeaders struct {
 	headers       map[string][]string
 	query         map[string]string // lowercased query params of the upgrade request
 	clientIP      string            // forwarded client IP, else the TCP peer; stored only when capture_client_ip is on
+
+	// Who the auth middleware resolved the upgrade request to, such as the user behind an
+	// identity-provider bearer token. A token like that is not a credential the headers alone
+	// can name, so without these the connection would settle as anonymous.
+	userID         string
+	userName       string
+	userEmail      string
+	authCredential schemas.Credential
 }
 
 // captureSessionHeaders copies all request headers for use after the setup request ends.
@@ -173,6 +217,10 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 	} else if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
 		capturedHeaders.clientIP = ip.String()
 	}
+	capturedHeaders.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
+	capturedHeaders.userName, _ = ctx.UserValue(schemas.BifrostContextKeyUserName).(string)
+	capturedHeaders.userEmail, _ = ctx.UserValue(schemas.BifrostContextKeyUserEmail).(string)
+	capturedHeaders.authCredential, _ = ctx.UserValue(schemas.BifrostContextKeyAuthCredential).(schemas.Credential)
 	return capturedHeaders
 }
 
@@ -866,9 +914,6 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 		return ctx, cancel
 	}
 
-	if len(setupHeaders.query) > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyRequestQuery, setupHeaders.query)
-	}
 	if len(setupHeaders.headers) > 0 {
 		requestHeaders := make(map[string]string, len(setupHeaders.headers))
 		for name, values := range setupHeaders.headers {
@@ -919,6 +964,21 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 	}
 	if key, ok := lib.DirectKeyFromHeaders(handlerStore, directKey, setupHeaders.authorization, setupHeaders.apiKey, setupHeaders.googAPIKey); ok {
 		ctx.SetValue(schemas.BifrostContextKeyDirectKey, key)
+	}
+	// What the auth middleware resolved at upgrade is part of what the connection presented, and
+	// it must be on the context before the identity settles: realtime admission reads that identity
+	// before the session starts.
+	if setupHeaders.userID != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserID, setupHeaders.userID)
+	}
+	if setupHeaders.userName != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserName, setupHeaders.userName)
+	}
+	if setupHeaders.userEmail != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserEmail, setupHeaders.userEmail)
+	}
+	if setupHeaders.authCredential.Kind != "" {
+		ctx.SetValue(schemas.BifrostContextKeyAuthCredential, setupHeaders.authCredential)
 	}
 	// The headers captured at upgrade are all this connection will ever present, so the identity is
 	// settled here the way the HTTP path settles it, a connection that presented nothing included:

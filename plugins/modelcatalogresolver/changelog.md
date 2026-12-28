@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.21.0 and framework to v1.18.0, and mcp-go to the latest fork revision
+- fix: fallback access for direct key and OAuth requests under a wildcard virtual key
+- chore: upgraded core to v1.22.0 and framework to v1.19.0

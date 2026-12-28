@@ -1,8 +1,8 @@
 {
   "upstream": {
     "repository": "https://github.com/maximhq/bifrost.git",
-    "commit": "8dd4e5ce78e8571546a0020561ae66b141cc4ceb",
-    "version": "2.9.2"
+    "commit": "285b7e10fb13180c93c8d07d4aeba777c302dcbb",
+    "version": "2.10.0"
   },
   "required_tests": {
     "github.com/maximhq/bifrost/plugins/logging": [
@@ -48,7 +48,9 @@
       "TestCacheAvailabilityQdrantPointOperationsPreserveSchemaAndAccessErrors",
       "TestCacheAvailabilityIsUnavailable",
       "TestCacheRetentionQdrantRequiresIntegerFilters",
-      "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC"
+      "TestCacheRetentionQdrantUsesSingleFilteredDeleteRPC",
+      "TestQdrantStore_CreateNamespacePayloadIndexPolicy",
+      "TestQdrantStore_CreateNamespaceProvisioningErrors"
     ],
     "github.com/maximhq/bifrost/plugins/semanticcache": [
       "TestPlacedContinuationBypassesResponseCache",
@@ -71,7 +73,9 @@
       "TestCacheAvailabilityWriterAdmissionDuringRecovery",
       "TestCacheAvailabilityRecoveryKeepsConcurrentNamespaceLoss",
       "TestCacheRetentionExpiredHitWakesSerialWorker",
-      "TestCacheRetentionWakeBackoff"
+      "TestCacheRetentionWakeBackoff",
+      "TestResponsesRequestHashIgnoresItemIDs",
+      "TestResponsesRequestHashItemIdentity"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/lib": [
       "TestConvertToBifrostContextCancelsWhenClientDisconnects",
@@ -119,7 +123,11 @@
       "TestAdaptiveIncidentAPIReadsDurableLifecycle",
       "TestAdaptiveReleaseRejectsAmbiguousCondition",
       "TestMCPGateway_ListsCompleteArgumentSchema",
-      "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools"
+      "TestMCPGateway_ListsEachCallerTheirOwnPerCallerTools",
+      "TestResponsesWSRefusesUnusableCredentialsBeforeUpgrade",
+      "TestResponsesWSRefusesAnUngrantedTurnBeforeDialing",
+      "TestResponsesWSRefusesAKeyDeletedMidConnection",
+      "TestResponsesWSServesAdmittedCallers"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations": [
       "TestStreamErrorEventFramingPerRoute",
@@ -298,7 +306,8 @@
       "TestAdaptiveStoreIncidentWindowUsesLifetime",
       "TestAdaptiveStoreRejectsBrokenIncidentLinks",
       "TestAdaptiveStoreClosureWithoutRecovery",
-      "TestAdaptiveNativeConfigDurability"
+      "TestAdaptiveNativeConfigDurability",
+      "TestSafeguardThresholdColumnsRollback"
     ],
     "github.com/maximhq/bifrost/plugins/routing/adaptive": [
       "TestAdaptiveSharesTrafficAcrossUsableProviders",
@@ -428,6 +437,9 @@
       "TestStoreTTLExpiration",
       "TestStoreGetAndDelete",
       "TestStoreClose"
+    ],
+    "github.com/maximhq/bifrost/plugins/modelcatalogresolver": [
+      "TestKeySelectionBypass"
     ]
   }
 }

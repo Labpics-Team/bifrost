@@ -1,27 +1,27 @@
-- feat: on_client_disconnect provider setting stored in a new on_client_disconnect_json column (migration add_on_client_disconnect_json_column)
-- feat: regional processing uplift multipliers (regional_processing_uplift_multiplier_us / _eu) in pricing, datasheet sync and overrides (migration add_regional_processing_uplift_columns); cost and batch pricing apply them for the request's region
-- feat: deferred service tier rates in pricing, datasheet sync and overrides (migration add_deferred_tier_pricing_columns)
-- feat: OpenAI background responses settle through job accounting, with server tool usage priced at settlement
-- feat: Vertex keys persist use_native_structured_output (migration add_vertex_use_native_structured_output_column)
-- feat: MCP OAuth flows store a return_url, checked against a client-config allowlist (migration add_mcp_oauth_return_url_columns)
-- feat: per-user OAuth MCP discovery can fall back to the last signed-in user's credential (migration add_mcp_last_user_credential_columns)
+- fix: Redis/Valkey semantic cache entries now expire natively at their `expires_at` deadline, so entries that are never read again no longer accumulate; existing hashes need the one-time expiry repair described in the Redis docs
+- fix: vectorstore - Qdrant, Weaviate and Redis/Valkey index only filterable fields in annotated schemas; legacy schemas and existing indexes are unchanged
+- fix: vectorstore - Redis/Valkey searches read payload-only fields with HMGET, so engines whose FT.SEARCH RETURN covers only indexed fields (Amazon MemoryDB) still return semantic-cache responses
+- fix: vectorstore - a lost Redis/Valkey semantic-cache index is recreated on the next search
+- fix: vectorstore - valkey-search compatibility: DeleteNamespace without FT.DROPINDEX DD, FT.INFO dimensions, concurrent FT.CREATE, and scan-fallback matching of hex-encoded TAG filters
+- fix: vectorstore - Redis/Valkey DeleteAll no longer reports success with matching entries left behind (index still building, more matches than MAXSEARCHRESULTS, or a cluster), and DeleteNamespace works on clusters without FT.DROPINDEX DD
+- feat: logstore - `MetadataUsageNotCharged` (`usage_not_charged`) metadata key, listed in the metadata filter
+- fix: logstore - metadata filter values `true` and `false` match both JSON booleans and strings on SQLite, Postgres and ClickHouse
+- feat: `add_safeguard_threshold_columns` migration adds nullable `safeguards_classifier_threshold` and `safeguards_reviewer_threshold` to `config_client`; reversible, no lock table touched
+- feat: logstore - `LogSafeguards.Scores` records each review stage's score per tool call
   <Warning>
-  `configstore.ConfigStore` adds `GetLastSignedInOauthUserTokens`, `SetOauthStandInToken` and `GetOauthStandInTokensByMCPClientIDs`, and `GetGovernanceConfig`, `GetVirtualKeyProviderConfigs` and `GetVirtualKeyMCPConfigs` take an optional `tx ...*gorm.DB`. Custom implementations and mocks must be updated.
+  The `LogSafeguards.Await` callback now takes a `schemas.SafeguardReport`.
   </Warning>
-- feat: budgets and rate limits accept a "never" reset duration (ResetDurationNever), skipped by every reset path
+- feat: configstore - agent upstream auth stores AWS SigV4 settings
+- fix: partial usage on failed or cancelled requests is priced with the attempt's resolved alias
   <Warning>
-  During a rolling upgrade, older nodes log parse errors for a `"never"` row while still enforcing it. Upgrade every node before using `"never"`.
+  `CalculateCostForUsage` and `CalculateCostBreakdownForUsage` on `datasheet.Store` and `ModelCatalog` take a `schemas.RoutingInfo` in place of `provider, model`. Pass `schemas.RoutingInfo{Provider: provider, Model: model}`.
   </Warning>
-- feat: LogSafeguards records safeguards_sent and safeguard_results_received
-- feat: model and cost histogram results carry canonical_model_names, read from canonical_model_name in the existing raw and mv_logs_hourly queries
-- feat: configstore.LockRowsInIDOrder locks rows in id byte order so concurrent writers cannot deadlock
-- fix: histograms bucket in the request's timezone (WithBucketLocation); day and longer buckets start at local midnight and weeks start on Monday
+- fix: oauth2 - a repeated per-user OAuth start returns the pending attempt unchanged
   <Warning>
-  Weekly buckets start on Monday for every zone, UTC included (they started on Thursday). Histogram routes reject a zone that does not load, and `Local`, with 400.
+  `configstore.ConfigStore` gains `RecordOAuthFlowDestination`. Out-of-tree stores and mocks must implement it.
   </Warning>
-- fix: content-hidden log rows keep a trimmed error (SanitizeHiddenError, message capped at 2 KB)
-- fix: the matview refresh timeout cap is 4h instead of 30m
-- fix: the governance usage dump locks changed rows in id order before updating, avoiding Postgres deadlocks with the startup config sync
-- fix: TableBudget and TableRateLimit AdoptCalendarAlignment leave an already-ended window to the reset sweep
-- fix: the stream accumulator keeps each choice separate for chat and text streams with n>1, and carries the processing region
-- chore: upgraded core to v1.21.0
+- fix: modelcatalog - Typesafe versions from the datasheet are added to the live model list
+- chore: upgraded core to v1.22.0, moved to Go 1.27.5 and upgraded pgx to 5.14
+  <Warning>
+  With pgx 5.14, `sslmode=verify-ca` with no root certificate also checks the host name. Set `PGSSLROOTCERT` to keep CA-only checking.
+  </Warning>
