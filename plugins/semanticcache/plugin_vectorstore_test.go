@@ -103,8 +103,11 @@ func TestSemanticCache_FilterableFieldContract(t *testing.T) {
 					filterFields = append(filterFields, field)
 				}
 			}
-			assert.ElementsMatch(t, []string{"cache_key", "provider", "model", "params_hash", "from_bifrost_semantic_cache_plugin"}, filterFields)
-			for _, field := range []string{"response", "stream_chunks", "expires_at"} {
+			findFields := []string{"cache_key", "provider", "model", "params_hash", "from_bifrost_semantic_cache_plugin"}
+			// Retention also filters on expiry, but the semantic lookup only
+			// filters by its cache identity and checks expiration after retrieval.
+			assert.ElementsMatch(t, append([]string{"expires_at"}, findFields...), filterFields)
+			for _, field := range []string{"response", "stream_chunks"} {
 				_, exists := store.properties[field]
 				require.True(t, exists, "payload fields must not be removed from the shared storage schema")
 				assert.False(t, store.properties[field].Filterable)
@@ -128,7 +131,7 @@ func TestSemanticCache_FilterableFieldContract(t *testing.T) {
 				assert.True(t, store.properties[query.Field].Filterable, "missing filter definition for %s", query.Field)
 				queryFields = append(queryFields, query.Field)
 			}
-			assert.ElementsMatch(t, filterFields, queryFields)
+			assert.ElementsMatch(t, findFields, queryFields)
 			content := strings.Repeat("cached payload, not an index ", 128)
 			response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
 				ID: "provider-response", Choices: []schemas.BifrostResponseChoice{{Index: 0, ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{

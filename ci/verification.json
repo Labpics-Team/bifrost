@@ -75,7 +75,8 @@
       "TestCacheRetentionExpiredHitWakesSerialWorker",
       "TestCacheRetentionWakeBackoff",
       "TestResponsesRequestHashIgnoresItemIDs",
-      "TestResponsesRequestHashItemIdentity"
+      "TestResponsesRequestHashItemIdentity",
+      "TestSemanticCache_FilterableFieldContract"
     ],
     "github.com/maximhq/bifrost/transports/v2/bifrost-http/lib": [
       "TestConvertToBifrostContextCancelsWhenClientDisconnects",
