@@ -113,6 +113,9 @@ type HandlerStore interface {
 	// GetCustomProviderPassthrough returns a custom provider's base provider type and whether it
 	// opted in to HTTP passthrough; ok is false when provider is not a configured custom provider
 	GetCustomProviderPassthrough(provider schemas.ModelProvider) (baseProvider schemas.ModelProvider, enabled bool, ok bool)
+	// IsChatGPTPassthroughExcludedFromLimits reports whether the openai provider leaves ChatGPT sign-in
+	// passthrough calls out of budgets and rate limits (openai_config.exclude_chatgpt_passthrough_from_limits)
+	IsChatGPTPassthroughExcludedFromLimits() bool
 	// GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
 	// redirect_uri when acting as an OAuth client to upstream MCP servers, or empty string
 	// if not configured (falls back to dynamic Host-header-based URL).
@@ -446,8 +449,10 @@ func (a *AgentRegistrationFileConfig) validate() error {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return errors.New("agent_card_url must be an absolute HTTP(S) URL without user info")
 	}
-	_, err = agent.ValidateCredentialOrigins(a.CredentialOrigins)
-	return err
+	if _, err = agent.ValidateCredentialOrigins(a.CredentialOrigins); err != nil {
+		return err
+	}
+	return agent.ValidateAWSSigV4(a.toRegistration())
 }
 
 // toRegistration converts a file declaration into the domain model the
@@ -810,6 +815,7 @@ type Config struct {
 	muWebhooks            sync.RWMutex
 	muEnabledAgents       sync.RWMutex
 	client                *bifrost.Bifrost
+	FrameworkConfigMu     sync.Mutex // orders framework config store access with publication; take before Mu
 
 	configPath string
 
@@ -856,6 +862,8 @@ type Config struct {
 	warpFileIsSourceOfTruth bool
 	LoadBalancerConfig      *adaptive.Config
 	AdaptiveRouter          *adaptive.Controller
+	// SourceOfTruth is the config.json source_of_truth mode this process loaded: "split" or "config.json".
+	SourceOfTruth string
 	// HTTPClientFactory hands out outbound clients that honour ProxyConfig per purpose
 	// and follow its changes live (see network.HTTPClientFactory).
 	HTTPClientFactory *network.HTTPClientFactory
@@ -1540,6 +1548,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	config.warpFileConfig = configData.Warp
 	config.LoadBalancerConfig = configData.LoadBalancerConfig
 	config.warpFileIsSourceOfTruth = configData.isConfigJSONSourceOfTruth()
+	config.SourceOfTruth = normalizeSourceOfTruth(configData.SourceOfTruth)
 	// 10. Plugins
 	loadPlugins(ctx, config, &configData)
 	// 11. Skills registry (after plugins, before framework)
@@ -1592,6 +1601,10 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		config.ServerConfig = &ServerConfig{
 			ReadBufferSize: 1024 * 64,
 		}
+	}
+	// Every section the file has was synced over the store above, whatever its hash.
+	if config.ConfigStore != nil && configData.isConfigJSONSourceOfTruth() {
+		markConfigFileApplied()
 	}
 	return config, nil
 }
@@ -1885,6 +1898,9 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		if oc == nil || !oc.IssuerURL.IsSet() || oc.IssuerURL.GetValue() == "" {
 			return fmt.Errorf("oauth2_server_config.issuer_url must be set to a non-empty value when mcp_server_auth_mode is oauth or both")
 		}
+	}
+	if err := configstore.ValidateSafeguardThresholds(cc); err != nil {
+		return err
 	}
 	// Failing rather than ignoring it: falling back to the issuer would send
 	// browsers to a hostname they may not resolve.
@@ -2210,6 +2226,9 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
 			return err
 		}
+		if config.ConfigStore != nil && (configData.Client != nil || toolManagerFromFile != nil) {
+			markConfigFileApplied()
+		}
 		return nil
 	}
 	// Case 2: Config exists in DB
@@ -2238,6 +2257,7 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
 			return err
 		}
+		markConfigFileApplied()
 		return nil
 	}
 	// Case 2b: Both DB and file config exist - use hash-based reconciliation.
@@ -2261,6 +2281,7 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
 			return err
 		}
+		markConfigFileApplied()
 	} else {
 		// Full hash mismatch - file changed, sync from file (file takes precedence)
 		logger.Info("client config was updated in config.json, syncing. Note that: file config takes precedence.")
@@ -2275,11 +2296,22 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if config.ClientConfig.MCPServerMaxProtocolVersion == "" {
 			config.ClientConfig.MCPServerMaxProtocolVersion = clientConfig.MCPServerMaxProtocolVersion
 		}
+		// An omitted auth mode would drop /mcp back to headers and break OAuth clients, so it
+		// keeps the stored one unless the file owns the section.
+		if !forceClientSync {
+			if config.ClientConfig.MCPServerAuthMode == "" {
+				config.ClientConfig.MCPServerAuthMode = clientConfig.MCPServerAuthMode
+			}
+			if config.ClientConfig.OAuth2ServerConfig == nil {
+				config.ClientConfig.OAuth2ServerConfig = clientConfig.OAuth2ServerConfig
+			}
+		}
 		applyClientConfigDefaults(config.ClientConfig)
 		applyToolManagerToClientConfig(config.ClientConfig, toolManagerFromFile)
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
 			return err
 		}
+		markConfigFileApplied()
 	}
 	return nil
 }
@@ -2398,6 +2430,7 @@ func loadProviders(ctx context.Context, config *Config, configData *ConfigData) 
 		logger.Debug("no providers config found in store, processing from config file")
 		providersInConfigStore = make(map[schemas.ModelProvider]configstore.ProviderConfig)
 	}
+	fileApplied := false
 	existingProvidersForPrune := providersInConfigStore
 	providersSectionPresent := configData.sectionPresent("providers")
 	if configData.isConfigJSONSourceOfTruth() && providersSectionPresent {
@@ -2413,9 +2446,11 @@ func loadProviders(ctx context.Context, config *Config, configData *ConfigData) 
 		// Process provider configurations from file
 		if len(configData.Providers) > 0 {
 			for providerName, providerCfgInFile := range configData.Providers {
-				if err = processProvider(config, providerName, providerCfgInFile, providersInConfigStore); err != nil {
+				var applied bool
+				if applied, err = processProvider(config, providerName, providerCfgInFile, providersInConfigStore); err != nil {
 					logger.Warn("failed to process provider %s: %v", providerName, err)
 				}
+				fileApplied = fileApplied || applied
 			}
 		} else if len(providersInConfigStore) == 0 && (!configData.isConfigJSONSourceOfTruth() || providersSectionPresent) {
 			// No providers in file and none in DB — auto-detect from environment
@@ -2433,6 +2468,9 @@ func loadProviders(ctx context.Context, config *Config, configData *ConfigData) 
 		}
 		if err != nil {
 			logger.Fatal("failed to update providers config: %v", err)
+		}
+		if err == nil && fileApplied {
+			markConfigFileApplied()
 		}
 	}
 	config.Providers = providersInConfigStore
@@ -2477,26 +2515,27 @@ func syncAuthoritativeProvidersInStore(
 	return err
 }
 
-// processProvider processes a single provider configuration from config file
+// processProvider processes a single provider configuration from config file, and returns whether it or any of its keys
+// was taken from the file.
 func processProvider(
 	_ *Config,
 	providerName string,
 	providerCfgInFile configstore.ProviderConfig,
 	providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig,
-) error {
+) (bool, error) {
 	provider := schemas.ModelProvider(strings.ToLower(providerName))
 
 	if err := ValidateCustomProvider(providerCfgInFile, provider); err != nil {
-		return err
+		return false, err
 	}
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
-		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
+		return false, fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
 	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
-		return fmt.Errorf("invalid on_client_disconnect for provider %s: %w", provider, err)
+		return false, fmt.Errorf("invalid on_client_disconnect for provider %s: %w", provider, err)
 	}
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
-		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
+		return false, fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
 
 	baseProvider := provider
@@ -2510,10 +2549,10 @@ func processProvider(
 			providerCfgInFile.Keys[i].ID = uuid.NewString()
 		}
 		if err := providerKeyInFile.Aliases.Validate(baseProvider); err != nil {
-			return fmt.Errorf("invalid aliases for key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
+			return false, fmt.Errorf("invalid aliases for key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
 		}
 		if err := schemas.ValidateKeyServiceTier(baseProvider, providerKeyInFile.ServiceTier); err != nil {
-			return fmt.Errorf("invalid key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
+			return false, fmt.Errorf("invalid key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
 		}
 	}
 	// Generate hash from config.json provider config
@@ -2523,8 +2562,7 @@ func processProvider(
 	}
 	providerCfgInFile.ConfigHash = fileProviderConfigHash
 	// Merge with existing config using hash-based reconciliation
-	mergeProviderWithHash(provider, providerCfgInFile, providersInConfigStore)
-	return nil
+	return mergeProviderWithHash(provider, providerCfgInFile, providersInConfigStore), nil
 }
 
 // processAuthoritativeProvider adds one config.json provider to the authoritative provider set.
@@ -2576,18 +2614,19 @@ func processAuthoritativeProvider(
 	providers[provider] = providerCfgInFile
 }
 
-// mergeProviderWithHash merges provider config using hash-based reconciliation
+// mergeProviderWithHash merges provider config using hash-based reconciliation, and returns whether the provider or
+// any of its keys was taken from the file.
 func mergeProviderWithHash(
 	provider schemas.ModelProvider,
 	providerCfgInFile configstore.ProviderConfig,
 	providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig,
-) {
+) bool {
 	existingCfg, exists := providersInConfigStore[provider]
 	if !exists {
 		// New provider - add from config.json
 		providersInConfigStore[provider] = providerCfgInFile
 		noteConfigFileApplied("provider", string(provider))
-		return
+		return true
 	}
 	// Provider exists in DB - compare hashes
 	hashMatches := existingCfg.ConfigHash == providerCfgInFile.ConfigHash
@@ -2608,8 +2647,9 @@ func mergeProviderWithHash(
 		// only and later edits take the normal mismatch path below.
 		logger.Warn("provider %s has too many request_path_overrides to verify its stored config hash, syncing settings from config file and keeping API-added keys", provider)
 		noteConfigFileApplied("provider", string(provider))
-		providerCfgInFile.Keys = reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
+		providerCfgInFile.Keys, _ = reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
 		providersInConfigStore[provider] = providerCfgInFile
+		return true
 	} else if !hashMatches {
 		// Hash mismatch - config.json was changed, sync from file
 		logger.Debug("config hash mismatch for provider %s, syncing from config file", provider)
@@ -2617,13 +2657,14 @@ func mergeProviderWithHash(
 		mergedKeys := mergeProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
 		providerCfgInFile.Keys = mergedKeys
 		providersInConfigStore[provider] = providerCfgInFile
-	} else {
-		// Provider hash matches - but still check individual keys
-		logger.Debug("config hash matches for provider %s, checking individual keys", provider)
-		mergedKeys := reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
-		existingCfg.Keys = mergedKeys
-		providersInConfigStore[provider] = existingCfg
+		return true
 	}
+	// Provider hash matches - but still check individual keys
+	logger.Debug("config hash matches for provider %s, checking individual keys", provider)
+	mergedKeys, applied := reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
+	existingCfg.Keys = mergedKeys
+	providersInConfigStore[provider] = existingCfg
+	return applied
 }
 
 // mergeProviderKeys syncs keys when provider hash has changed (file is source of truth).
@@ -2712,8 +2753,10 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 	return mergedKeys
 }
 
-// reconcileProviderKeys reconciles keys when provider hash matches
-func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys []schemas.Key) []schemas.Key {
+// reconcileProviderKeys reconciles keys when provider hash matches. It returns the merged keys and whether any of
+// them was taken from the file.
+func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys []schemas.Key) ([]schemas.Key, bool) {
+	applied := false
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int) // name -> index in file keys
 	for i, fileKey := range keysInConfigJSON {
@@ -2746,6 +2789,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
+					applied = true
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
 					fileKey.Status = dbKey.Status
@@ -2788,6 +2832,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				if fileKeyHash != dbKeyHash {
 					// Key changed in file - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
+					applied = true
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
 					fileKey.Status = dbKey.Status
@@ -2806,6 +2851,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 	}
 	// Add keys only in file (new keys from config.json)
 	for _, idx := range fileKeysByName {
+		applied = true
 		fileKey := keysInConfigJSON[idx]
 		// Generate and assign ConfigHash for new keys from config.json
 		fileKeyHash, err := configstore.GenerateKeyHash(fileKey)
@@ -2816,7 +2862,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 		}
 		mergedKeys = append(mergedKeys, fileKey)
 	}
-	return mergedKeys
+	return mergedKeys, applied
 }
 
 // loadMCPConfig loads and merges MCP config from file
@@ -3706,7 +3752,10 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			update := clientConfigsToUpdate[i]
 			if err := config.ConfigStore.UpdateMCPClientConfig(ctx, update.ClientID, &update); err != nil {
 				logger.Warn("failed to update MCP client config %q: %v", update.Name, err)
-			} else if client := perUserDiscoveryChanged[update.ClientID]; client != nil {
+				continue
+			}
+			markConfigFileApplied()
+			if client := perUserDiscoveryChanged[update.ClientID]; client != nil {
 				readBackPerUserDiscoveryChange(ctx, config.ConfigStore, client)
 			}
 		}
@@ -3728,6 +3777,7 @@ func upgradeMCPClientConfigHashes(ctx context.Context, store configstore.ConfigS
 func createFileMCPClient(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
 	err := store.CreateMCPClientConfig(ctx, client)
 	if err == nil {
+		markConfigFileApplied()
 		return
 	}
 	if stored, getErr := store.GetMCPClientByName(ctx, client.Name); getErr == nil && stored != nil && stored.ClientID != "" {
@@ -3768,7 +3818,9 @@ func applyMCPGlobalSettingsToClientConfig(ctx context.Context, config *Config, m
 		if config.ConfigStore != nil {
 			if err := config.ConfigStore.UpdateClientConfig(ctx, config.ClientConfig); err != nil {
 				logger.Warn("failed to update client config with MCP global settings: %v", err)
+				return
 			}
+			markConfigFileApplied()
 		}
 	}
 	protocolVersionChanged := applyMCPMaxProtocolVersion(config.ClientConfig, mcpCfg)
@@ -5069,8 +5121,17 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 						logger.Warn("virtual key %s (%s): value in config.json differs from the active value; rotating - active value moves to previous (grace %s), config.json value is now active", existingVirtualKey.ID, existingVirtualKey.Name, cooldown)
 						now := time.Now().UTC()
 						configData.Governance.VirtualKeys[i].RotatedAt = &now
-						if cooldown > 0 {
-							configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.Value
+						switch {
+						case cooldown <= 0:
+						case currentVal == "":
+							// The active value is an env/vault ref that no longer resolves, so there
+							// is no value to keep for the grace period.
+							logger.Warn("virtual key %s (%s): active value %q could not be resolved; rotating with no grace period, so the previous value stops working now", existingVirtualKey.ID, existingVirtualKey.Name, existingVirtualKey.Value.GetRawRef())
+						default:
+							// Keep the resolved value, not its ref: a ref can stop resolving
+							// later, and every save of a row whose previous value does not
+							// resolve is refused.
+							configData.Governance.VirtualKeys[i].PreviousValue = *schemas.NewSecretVar(currentVal)
 							expiresAt := now.Add(cooldown)
 							configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = &expiresAt
 						}
@@ -5474,6 +5535,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	return func() {
 		if fileSync != nil {
 			config.GovernanceFileSync = *fileSync
+			markConfigFileApplied()
 		}
 		// Sync pricing overrides into the model catalog in one batch to avoid
 		// rebuilding the lookup map on every iteration.
@@ -9832,6 +9894,9 @@ func (c *Config) ShouldIntersectEntityAccessProfiles() bool {
 	return c.ClientConfig != nil && c.ClientConfig.EntityAccessProfileMode == configstoreTables.EntityAccessProfileModeIntersect
 }
 
+// SafeguardModels returns the classifier pair the provider sets, the client config's pair, and
+// whether the client config's compat setting converts decisions requests to responses, which makes
+// every stage 1 call use the decisions path.
 func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool) {
 	c.Mu.RLock()
 	defer c.Mu.RUnlock()
@@ -9839,6 +9904,24 @@ func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global 
 	if c.ClientConfig != nil {
 		global = c.ClientConfig.SafeguardsClassifier
 		emulate = c.ClientConfig.Compat.ConvertDecisionToResponses
+	}
+	return
+}
+
+// SafeguardThresholds returns the stage 1 and stage 2 thresholds from the client config, each
+// DefaultSafeguardThreshold when unset. Every provider and model reviews against the same two.
+func (c *Config) SafeguardThresholds() (classifier, reviewer int) {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	classifier, reviewer = schemas.DefaultSafeguardThreshold, schemas.DefaultSafeguardThreshold
+	if c.ClientConfig == nil {
+		return
+	}
+	if t := c.ClientConfig.SafeguardsClassifierThreshold; t != nil {
+		classifier = *t
+	}
+	if t := c.ClientConfig.SafeguardsReviewerThreshold; t != nil {
+		reviewer = *t
 	}
 	return
 }
@@ -9894,6 +9977,16 @@ func (c *Config) GetCustomProviderPassthrough(provider schemas.ModelProvider) (s
 		return "", false, false
 	}
 	return config.CustomProviderConfig.BaseProviderType, config.Passthrough != nil, true
+}
+
+// IsChatGPTPassthroughExcludedFromLimits reports whether the openai provider is configured to leave
+// ChatGPT sign-in passthrough calls out of budgets and rate limits. It reads the provider config on
+// every call, so a change to the provider applies to the next request.
+func (c *Config) IsChatGPTPassthroughExcludedFromLimits() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	config, exists := c.Providers[schemas.OpenAI]
+	return exists && config.OpenAIConfig != nil && config.OpenAIConfig.ExcludeChatGPTPassthroughFromLimits
 }
 
 // GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
@@ -13875,7 +13968,7 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
 // Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
-// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
+// a Gemini Decision model on Gemini or Vertex, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
 // Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
@@ -13899,9 +13992,15 @@ func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string)
 // UsesDecisionClassifier checks the model capability. A custom provider or a
 // vLLM server can expose a Decisions route while also hosting ordinary chat models.
 func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed string) bool {
+	return c.usesDecisionClassifier(provider, listed, c.customDecisionProviderConfig)
+}
+
+// usesDecisionClassifier is UsesDecisionClassifier reading each provider's custom configuration
+// through customOf, so a save can be checked against the configuration it has not stored yet.
+func (c *Config) usesDecisionClassifier(provider schemas.ModelProvider, listed string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
 	model := c.decisionAliasTarget(provider, listed)
 	base := provider
-	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+	if custom := customOf(provider); custom != nil {
 		base = custom.BaseProviderType
 		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
 			return false
@@ -13915,7 +14014,12 @@ func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed s
 
 // SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
 func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed string) bool {
-	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
+	return c.supportsClassifierScore(provider, listed, c.customDecisionProviderConfig)
+}
+
+// supportsClassifierScore is SupportsClassifierScore reading custom configurations through customOf.
+func (c *Config) supportsClassifierScore(provider schemas.ModelProvider, listed string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
+	return c.usesDecisionClassifier(provider, listed, customOf) || c.supportsClassifierText(provider, listed, customOf)
 }
 
 func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
@@ -13938,7 +14042,7 @@ func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) b
 		fallback = schemas.IsDatabricksDecisionModel(model)
 	case provider == schemas.Baseten:
 		fallback = schemas.IsBasetenDecisionModel(model)
-	case provider == schemas.Gemini:
+	case provider == schemas.Gemini || provider == schemas.Vertex:
 		fallback = schemas.IsGeminiDecisionModel(model)
 	case provider == schemas.Fireworks:
 		fallback = schemas.IsFireworksDecisionModel(model)
@@ -13980,13 +14084,52 @@ func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model strin
 	return model
 }
 
+// ValidateSafeguardModels refuses a classifier pair whose models cannot serve their stages, so a
+// save fails instead of review being skipped on every request: the classifier needs a decisions
+// or chat model, and the reviewer a chat model, since it reasons and names the rule it applies.
+// A nil pair clears the setting and is accepted.
+func (c *Config) ValidateSafeguardModels(pair *schemas.SafeguardsClassifier) error {
+	return c.validateSafeguardModels(pair, c.customDecisionProviderConfig)
+}
+
+// ValidateProviderSafeguardModels checks a provider save's classifier pair as
+// ValidateSafeguardModels does, reading custom (nil for none) as the saved provider's custom
+// configuration and the stored one for every other provider, since the save has not stored it yet.
+func (c *Config) ValidateProviderSafeguardModels(provider schemas.ModelProvider, custom *schemas.CustomProviderConfig, pair *schemas.SafeguardsClassifier) error {
+	return c.validateSafeguardModels(pair, func(p schemas.ModelProvider) *schemas.CustomProviderConfig {
+		if p == provider {
+			return custom
+		}
+		return c.customDecisionProviderConfig(p)
+	})
+}
+
+// validateSafeguardModels checks the pair, reading each provider's custom configuration through customOf.
+func (c *Config) validateSafeguardModels(pair *schemas.SafeguardsClassifier, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) error {
+	if pair == nil {
+		return nil
+	}
+	if !c.supportsClassifierScore(pair.Classifier.Provider, pair.Classifier.Model, customOf) {
+		return fmt.Errorf("classifier %s cannot score tool calls: use a decisions or chat model", pair.Classifier.QualifiedName())
+	}
+	if !c.supportsClassifierText(pair.Reviewer.Provider, pair.Reviewer.Model, customOf) {
+		return fmt.Errorf("reviewer %s cannot review tool calls: the reviewer must be a chat model, not a decisions or completion-only model", pair.Reviewer.QualifiedName())
+	}
+	return nil
+}
+
 // SupportsClassifierText permits uncatalogued deployments and known conversational models.
 func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model string) bool {
+	return c.supportsClassifierText(provider, model, c.customDecisionProviderConfig)
+}
+
+// supportsClassifierText is SupportsClassifierText reading custom configurations through customOf.
+func (c *Config) supportsClassifierText(provider schemas.ModelProvider, model string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
 	// Classifier prompts are chat requests.
-	if custom := c.customDecisionProviderConfig(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+	if custom := customOf(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
 		return false
 	}
-	if c.UsesDecisionClassifier(provider, model) {
+	if c.usesDecisionClassifier(provider, model, customOf) {
 		return false
 	}
 	if c.ModelCatalog == nil {

@@ -1,2 +1,1 @@
-- fix: rebuilt chat choices keep stop_sequence, stop_details and content_filter_results
-- chore: upgraded core to v1.21.0 and framework to v1.18.0
+- chore: upgraded core to v1.22.0 and framework to v1.19.0, and moved to Go 1.27.5

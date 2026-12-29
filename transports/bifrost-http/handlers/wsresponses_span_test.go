@@ -164,11 +164,12 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
@@ -254,11 +255,12 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
@@ -344,12 +346,13 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	h := &WSResponsesHandler{
 		client: client,
 		// 1s idle timeout so the stalled upstream trips the read deadline quickly.
-		config: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		config: &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 1}},
 		}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")

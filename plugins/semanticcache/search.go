@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -218,7 +219,24 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 // generateRequestHash hashes the exact native input. Parameters are already
 // hashed once in paramsHash; the direct ID includes both digests.
 func (plugin *Plugin) generateRequestHash(state *cacheState, req *schemas.BifrostRequest) (string, error) {
-	data, err := json.Marshal(plugin.getInputForCaching(state, req))
+	input := plugin.getInputForCaching(state, req)
+	if msgs, ok := input.([]schemas.ResponsesMessage); ok {
+		// Inbound converters may assign fresh IDs to items already identified
+		// by their payload. Never normalize the payload or drop reference IDs.
+		var projected []schemas.ResponsesMessage
+		for i, msg := range msgs {
+			if msg.ID != nil && !msg.RecoveredID && responsesItemIdentifiedWithoutID(msg) {
+				if projected == nil {
+					projected = slices.Clone(msgs)
+				}
+				projected[i].ID = nil
+			}
+		}
+		if projected != nil {
+			input = projected
+		}
+	}
+	data, err := json.Marshal(input)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal request input: %w", err)
 	}
@@ -341,7 +359,7 @@ func isExpiredEntry(properties map[string]interface{}) (bool, bool) {
 	default:
 		return false, true
 	}
-	return expiresAt < time.Now().Unix(), false
+	return expiresAt <= time.Now().Unix(), false
 }
 
 // buildNonStreamingResponseFromResult constructs a single response from cached data.

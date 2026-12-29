@@ -1,1 +1,5 @@
-- chore: upgraded core to v1.21.0 and framework to v1.18.0, and mcp-go to the latest fork revision
+- fix: fallbacks for direct key and OAuth requests follow the virtual key's access under a wildcard
+  <Warning>
+  The `routing.Governance` interface gains `ResolveFallbackAccess`. Out-of-tree implementations must add it.
+  </Warning>
+- chore: upgraded core to v1.22.0 and framework to v1.19.0

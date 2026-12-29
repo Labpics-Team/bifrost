@@ -41,7 +41,9 @@ func (s *QdrantStore) Ping(ctx context.Context) error {
 	return err
 }
 
-// CreateNamespace creates a new collection in the Qdrant vector store.
+// CreateNamespace ensures a collection and its payload indexes exist. Schemas
+// with Filterable fields index only those fields; unannotated legacy schemas
+// retain index-all behavior. Existing indexes are never removed.
 func (s *QdrantStore) CreateNamespace(ctx context.Context, namespace string, dimension int, properties map[string]VectorStoreProperties) error {
 	if dimension <= 0 {
 		return fmt.Errorf("collection %q dimension must be positive", namespace)
@@ -81,8 +83,9 @@ func (s *QdrantStore) CreateNamespace(ctx context.Context, namespace string, dim
 	// Validate every existing index before creating missing ones. A schema
 	// mismatch must leave the collection and its operator-selected indexes intact.
 	var missingIndexes []*qdrant.CreateFieldIndexCollection
+	selectiveIndexing := hasFilterableProperties(properties)
 	for fieldName, prop := range properties {
-		if !prop.Filterable {
+		if !isIndexedField(prop, selectiveIndexing) {
 			continue
 		}
 		var fieldType qdrant.FieldType

@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.21.0 and framework to v1.18.0, and mcp-go to the latest fork revision
+- fix: Gemini Decision models on Vertex are no longer emulated now that Vertex serves them natively
+- chore: upgraded core to v1.22.0 and framework to v1.19.0
